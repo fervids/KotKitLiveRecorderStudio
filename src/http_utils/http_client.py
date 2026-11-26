@@ -16,6 +16,7 @@ import requests
 from http_utils.fingerprint import (
     BrowserProfile,
     KIND_NAV,
+    KIND_XHR,
     is_tiktok_host,
 )
 from utils.enums import StatusCode
@@ -223,7 +224,14 @@ class HttpClient:
     # Per-request helpers
     # ------------------------------------------------------------------
     def headers_for(self, kind, url=None, referer=None) -> dict:
-        return self.profile.headers_for(kind, url=url, referer=referer)
+        headers = self.profile.headers_for(kind, url=url, referer=referer)
+        # .headers is a compatibility view that is never installed on a
+        # session, so the device hint has to travel with first-party requests
+        # themselves. Keep it off media/third-party calls and hosts entirely.
+        if kind in (KIND_NAV, KIND_XHR) and is_tiktok_host(url):
+            headers = dict(headers)
+            headers["X-Device-Id"] = self.device_id
+        return headers
 
     def pause(self, context: str = "api") -> float:
         """Return the pacer's next gap without sleeping (caller waits)."""

@@ -16,7 +16,6 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from gui.webapp.state import (
     STATE,
-    STATE_PATH,
     _cookie_profile,
     read_cookie_profiles,
     cookie_profiles_public,
@@ -568,10 +567,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/backup":
                 backup = STATE.output_folder() / "tiktok-recorder-backup.json"
                 backup.parent.mkdir(parents=True, exist_ok=True)
-                # The state file is only created on the first save(), so a
-                # backup requested before any change must still work.
-                source = STATE_PATH.read_text(encoding="utf-8") if STATE_PATH.exists() else "{}"
-                backup.write_text(source, encoding="utf-8")
+                # The database may be empty on a fresh install; export the
+                # live state as JSON so a backup always has a valid payload.
+                backup.write_text(STATE.export_json(), encoding="utf-8")
                 return self._json({"path": str(backup)})
 
             # /api/accounts/<name>/<action>

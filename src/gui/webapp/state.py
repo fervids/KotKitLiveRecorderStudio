@@ -21,6 +21,7 @@ from gui.recorder_service import RecordingJob
 from utils.notifier import notify_async
 from utils.encoder import resolve_encoder, encoder_args
 from utils.request_metrics import bump
+from gui.webapp.storage import StateStorage
 
 # Politeness helpers are optional during staged rollout: keep the app working
 # (and old settings files loadable) even if a helper module is not present.
@@ -65,6 +66,10 @@ class _PacedLiveInfoFetcher(LiveInfoFetcher):
 
 
 ROOT = Path(__file__).resolve().parents[3]
+# Embedded SQLite database is the live state store, created and managed by the
+# app itself. The old JSON file is kept only as a one-time migration source and
+# as a human-readable backup format; it is never written again.
+STATE_DB_PATH = ROOT / "gui_state.sqlite3"
 STATE_PATH = ROOT / "gui_state.json"
 COOKIES_PATH = ROOT / "src" / "cookies.json"
 
@@ -411,6 +416,7 @@ def delete_cookie_profile(index: int) -> list[dict] | None:
 class AppState:
     def __init__(self):
         self.lock = threading.RLock()
+        self.storage = StateStorage(STATE_DB_PATH)
         self.subscribers: set[queue.Queue] = set()
         self.logs = deque(maxlen=600)
         self.accounts: dict[str, dict] = {}
@@ -536,10 +542,28 @@ class AppState:
         return raw
 
     def _load(self):
+        """Load from the embedded database, migrating legacy JSON once.
+
+        Existing installations have a gui_state.json with accounts/settings.
+        On the first run after upgrading we import it into SQLite, leaving the
+        original file untouched as a backup, and never write JSON again.
+        """
         try:
-            raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            raw = self.storage.load() or {}
         except Exception:
             raw = {}
+        # A fresh database may still return an empty-but-structured payload.
+        # Only import the legacy JSON when the database has no real data.
+        if not any(raw.get(key) for key in ("accounts", "order", "settings")):
+            try:
+                raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                raw = {}
+            if raw:
+                try:
+                    self.storage.save(self._migrate(dict(raw)))
+                except Exception:
+                    pass
         raw = self._migrate(raw)
         for k, v in (raw.get("settings") or {}).items():
             if k in DEFAULT_SETTINGS:
@@ -585,16 +609,17 @@ class AppState:
             self.stats.setdefault(name, {"samples": [], "sessions": 0, "seconds": 0.0})
         self.log("info", "State loaded.")
 
-    def save(self):
+    def _payload(self) -> dict:
+        """Current state in the storage schema (also used for JSON backups)."""
         with self.lock:
-            payload = {
+            return {
                 "schema_version": 1,
-                "settings": self.settings,
-                "order": self.order,
+                "settings": dict(self.settings),
+                "order": list(self.order),
                 "stats": {
                     k: v for k, v in self.stats.items() if k in self.accounts
                 },
-                "sessions_log": self.sessions_log[-200:],
+                "sessions_log": list(self.sessions_log[-200:]),
                 "accounts": [
                     {
                         "username": a["username"],
@@ -609,12 +634,21 @@ class AppState:
                     for a in self.accounts.values()
                 ],
             }
+
+    def save(self):
+        """Persist atomically through the embedded SQLite store."""
         try:
-            tmp = STATE_PATH.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            tmp.replace(STATE_PATH)
+            self.storage.save(self._payload())
         except Exception:
+            # A storage error must never take down a recording session.
             pass
+
+    def export_json(self) -> str:
+        """Human-readable JSON snapshot for the backup endpoint."""
+        try:
+            return json.dumps(self._payload(), indent=2, ensure_ascii=False)
+        except Exception:
+            return "{}"
 
     # ----------------------------------------------------------------- events
     def subscribe(self) -> queue.Queue:
@@ -1727,6 +1761,10 @@ class AppState:
             watcher.join(timeout=2.0)
         self.stop_all()
         self.save()
+        try:
+            self.storage.close()
+        except Exception:
+            pass
 
 
 STATE = AppState()

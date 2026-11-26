@@ -40,8 +40,14 @@ def _new_device_id() -> str:
 
 def _version_parts(version: str) -> tuple[str, str]:
     raw = str(version or "136").strip()
-    if raw.lower().startswith("chrome/"):
+    lowered = raw.lower()
+    # Accept the same "chrome136" spelling used by settings and callers as
+    # well as the "chrome/136" form, otherwise the major becomes "chrome136"
+    # and both the UA build and the derived impersonation target are mangled.
+    if lowered.startswith("chrome/"):
         raw = raw[7:]
+    elif lowered.startswith("chrome"):
+        raw = raw[6:]
     parts = raw.split(".")
     major = parts[0] or "136"
     build = raw if len(parts) > 1 else _CHROME_BUILDS.get(major, f"{major}.0.0.0")
@@ -122,13 +128,17 @@ class BrowserProfile:
         self,
         version: str = "136",
         locale: str = "en-US",
-        impersonate: str = "chrome136",
+        impersonate: str | None = None,
         http2_enabled: bool = True,
         tls_version: str = "auto",
         device_id: str | None = None,
     ) -> None:
         self.version, self.build = _version_parts(version)
         self.locale = str(locale or "en-US").replace("_", "-")
+        # Derive the impersonation target from the same version as the UA and
+        # the client hints unless the caller explicitly pins a different one,
+        # so BrowserProfile("135") cannot advertise Chrome 135 with a Chrome
+        # 136 TLS/TLS-header template.
         self.impersonate = str(impersonate or f"chrome{self.version}")
         self.http2_enabled = bool(http2_enabled)
         self.tls_version = str(tls_version or "auto").lower()

@@ -9,7 +9,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/)
 [![License](https://img.shields.io/badge/License-MIT-4cb782)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-69%20passing-4cb782)](tests/)
+[![Tests](https://img.shields.io/badge/tests-107%20passing-4cb782)](tests/)
 [![Local only](https://img.shields.io/badge/network-localhost%20only-5e6ad2)](#security-and-privacy)
 
 </div>
@@ -407,7 +407,7 @@ h264_nvenc  →  h264_qsv  →  h264_amf  →  h264_mf  →  libx264
 
 ## Settings reference
 
-All settings live in `gui_state.json` and are editable in the **Settings** page. Defaults:
+All settings live in the embedded `gui_state.sqlite3` database and are editable in the **Settings** page (a JSON snapshot can be exported from **Settings → Backup**). Defaults:
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -461,7 +461,8 @@ All settings live in `gui_state.json` and are editable in the **Settings** page.
 
 | File | Purpose |
 |---|---|
-| `gui_state.json` | Accounts, settings, stats, and session log — managed by the app |
+| `gui_state.sqlite3` | **Live state**: accounts, settings, stats and session log in a small embedded SQLite database created and managed by the app itself |
+| `gui_state.json` | Legacy state file, imported once into SQLite on first launch after upgrading; kept only as a backup and never written again |
 | `src/cookies.json`, `src/cookies-*.json` | TikTok cookie profiles for restricted streams |
 | `src/telegram.json` | Optional Telegram credentials |
 | `%USERPROFILE%\Videos\TikTokRecorder\` | Recordings, `.json` sidecars, `.jpg` thumbnails |
@@ -589,6 +590,7 @@ jargon/
 │   │   └── webapp/
 │   │       ├── server.py          # Local HTTP API, Range serving, SSE, proxies
 │   │       ├── state.py           # Accounts, settings, stats, jobs, maintenance
+│   │       ├── storage.py         # Embedded SQLite state store (thread-safe, atomic)
 │   │       ├── stream.py          # FLV/HLS same-origin proxying
 │   │       ├── launcher.py        # WebView2 window + server startup
 │   │       └── web/
@@ -605,7 +607,8 @@ jargon/
 │   ├── http_utils/http_client.py  # Lean HTTP client
 │   └── upload/telegram.py         # Optional Telegram upload
 ├── tests/                         # 69 standard-library unittest cases
-└── gui_state.json                 # Local state (git-ignored)
+├── gui_state.sqlite3              # Live state database (git-ignored)
+└── gui_state.json                 # Legacy state / migration source (git-ignored)
 ```
 
 ---
@@ -678,7 +681,7 @@ The suite uses only the Python standard library (`unittest`) — no pytest requi
 .venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-**69 tests pass.** Coverage:
+**107 tests pass.** Coverage:
 
 | File | Area |
 |---|---|
@@ -691,6 +694,9 @@ The suite uses only the Python standard library (`unittest`) — no pytest requi
 | `test_new_features.py` | Faststart detection, webhook formatting |
 | `test_links.py` | Link/URL handling |
 | `test_bugfixes.py` | Bug-hunt regressions: stop/duration status, rate-limit accounting, safe paths, avatar parsing, reconnect tag retention |
+| `test_http_humanize.py` | Offline contract checks for browser identity, request pacing, Retry-After and metrics (stdlib `unittest`, no pytest) |
+| `test_storage.py` | Embedded SQLite state store: round-trips, migrations, corrupt-file recovery and concurrent writes |
+| `test_player_ui.py` | Player transport and zoom UI behaviour |
 
 ---
 

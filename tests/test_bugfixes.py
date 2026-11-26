@@ -1,5 +1,6 @@
 """Regression tests for bugs found during the bug hunt."""
 import http.client
+import json
 import tempfile
 import time
 import unittest
@@ -162,9 +163,13 @@ class RecordingStatusTests(unittest.TestCase):
 class StateBugTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.path = Path(self.tmp.name) / "gui_state.json"
-        self.patcher = patch.object(state_mod, "STATE_PATH", self.path)
-        self.patcher.start()
+        self.path = Path(self.tmp.name) / "gui_state.sqlite3"
+        self.db_patcher = patch.object(state_mod, "STATE_DB_PATH", self.path)
+        self.json_patcher = patch.object(
+            state_mod, "STATE_PATH", Path(self.tmp.name) / "gui_state.json"
+        )
+        self.db_patcher.start()
+        self.json_patcher.start()
         self.app = state_mod.AppState()
 
     def tearDown(self):
@@ -172,7 +177,8 @@ class StateBugTests(unittest.TestCase):
         # before shutdown so no background thread touches the temp directory.
         self.app.jobs.clear()
         self.app.shutdown()
-        self.patcher.stop()
+        self.json_patcher.stop()
+        self.db_patcher.stop()
         self.tmp.cleanup()
 
     def test_public_account_includes_details_fields(self):
@@ -252,16 +258,19 @@ class ServerBugTests(unittest.TestCase):
         self.assertEqual(res.status, 200)
         self.assertEqual(res.getheader("Content-Length"), "0")
 
-    def test_backup_works_before_state_file_exists(self):
-        target = self.folder / "missing_state.json"
-        with patch.object(server_mod, "STATE_PATH", target):
-            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-            conn.request("POST", "/api/backup", body="{}", headers={"Content-Type": "application/json"})
-            res = conn.getresponse()
-            res.read()
-            conn.close()
+    def test_backup_writes_valid_json_snapshot(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("POST", "/api/backup", body="{}", headers={"Content-Type": "application/json"})
+        res = conn.getresponse()
+        res.read()
+        conn.close()
         self.assertEqual(res.status, 200)
-        self.assertEqual((self.folder / "tiktok-recorder-backup.json").read_text(), "{}")
+        raw = json.loads(
+            (self.folder / "tiktok-recorder-backup.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(raw["schema_version"], 1)
+        self.assertIn("settings", raw)
+        self.assertIn("accounts", raw)
 
 
 if __name__ == "__main__":

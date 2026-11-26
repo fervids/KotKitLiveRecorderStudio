@@ -95,16 +95,17 @@ class UrlResolutionTests(unittest.TestCase):
 class AddAccountTests(unittest.TestCase):
     def test_both_links_add_the_same_account(self):
         with tempfile.TemporaryDirectory() as folder:
-            with patch.object(state_mod, "STATE_PATH", Path(folder) / "state.json"):
-                app = state_mod.AppState()
-                try:
-                    first = app.add_account(LIVE_LINK)
-                    second = app.add_account(PROFILE_LINK)
-                    self.assertEqual(first["username"], "the.whimsy.house")
-                    self.assertEqual(second["username"], "the.whimsy.house")
-                    self.assertEqual(len(app.accounts), 1)
-                finally:
-                    app.shutdown()
+            with patch.object(state_mod, "STATE_DB_PATH", Path(folder) / "state.sqlite3"):
+                with patch.object(state_mod, "STATE_PATH", Path(folder) / "state.json"):
+                    app = state_mod.AppState()
+                    try:
+                        first = app.add_account(LIVE_LINK)
+                        second = app.add_account(PROFILE_LINK)
+                        self.assertEqual(first["username"], "the.whimsy.house")
+                        self.assertEqual(second["username"], "the.whimsy.house")
+                        self.assertEqual(len(app.accounts), 1)
+                    finally:
+                        app.shutdown()
 
 
 if __name__ == "__main__":

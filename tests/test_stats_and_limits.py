@@ -22,15 +22,20 @@ class MetricsTests(unittest.TestCase):
 class StatsEnrichmentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.patcher = patch.object(
+        self.db_patcher = patch.object(
+            state_mod, "STATE_DB_PATH", Path(self.tmp.name) / "gui_state.sqlite3"
+        )
+        self.json_patcher = patch.object(
             state_mod, "STATE_PATH", Path(self.tmp.name) / "gui_state.json"
         )
-        self.patcher.start()
+        self.db_patcher.start()
+        self.json_patcher.start()
         self.app = state_mod.AppState()
 
     def tearDown(self):
         self.app.shutdown()
-        self.patcher.stop()
+        self.json_patcher.stop()
+        self.db_patcher.stop()
         self.tmp.cleanup()
 
     def test_peak_viewers_and_session_log(self):
