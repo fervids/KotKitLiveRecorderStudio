@@ -25,3 +25,11 @@ tiktok-live-recorder = "gui.webapp.launcher:launch"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# The web UI, its vendored players and the root config files are not Python
+# modules, so setuptools omits them from wheels unless they are declared here.
+# Without this, the installed `tiktok-live-recorder` entry point has no UI to
+# serve (server.py resolves WEB_DIR next to its own module).
+[tool.setuptools.package-data]
+"gui.webapp" = ["web/*", "web/vendor/*"]
+"upload" = ["../telegram.json"]

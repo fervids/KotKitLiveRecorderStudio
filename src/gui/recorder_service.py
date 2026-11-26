@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -77,18 +77,28 @@ class FlvTimestampNormalizer:
             self.buffer.clear()
             return bytes(out)
 
+        # Drain complete tags first: the reconnect scan below discards bytes up
+        # to a header and must not eat tags that were already complete.
+        self._drain_tags(out)
+
         # A CDN reconnect opens a fresh connection whose bytes start with
         # another FLV header. An IncompleteRead can leave a partial tag pending
         # in the buffer, so the new header lands *inside* that tag's data and a
-        # tag-boundary check misses it. Find it anywhere in the pending bytes,
-        # discard the orphaned partial tag and skip the header: parsing it as a
-        # tag yields a bogus ~5 MB size that swallows the whole new connection
-        # and silently freezes the recording.
+        # tag-boundary check misses it. Find it in the remaining (incomplete)
+        # bytes, discard the orphaned partial tag and skip the header: parsing
+        # it as a tag yields a bogus ~5 MB size that swallows the whole new
+        # connection and silently freezes the recording. Validate the full
+        # 9-byte header plus PreviousTagSize0 so payload bytes that happen to
+        # look like "FLV\x01" are not mistaken for a reconnect.
         idx = self.buffer.find(b"FLV\x01")
         while idx >= 0 and idx + 13 <= len(self.buffer):
             if (
                 self.buffer[idx + 4] in (1, 4, 5)  # audio/video flags
-                and self.buffer[idx + 8] == 9  # 9-byte header
+                and self.buffer[idx + 5] == 0
+                and self.buffer[idx + 6] == 0
+                and self.buffer[idx + 7] == 0
+                and self.buffer[idx + 8] == 9  # header length
+                and self.buffer[idx + 9:idx + 13] == b"\x00\x00\x00\x00"
             ):
                 del self.buffer[:idx + 13]
                 self.reconnects += 1
@@ -96,6 +106,11 @@ class FlvTimestampNormalizer:
                 break
             idx = self.buffer.find(b"FLV\x01", idx + 1)
 
+        self._drain_tags(out)
+        return bytes(out)
+
+    def _drain_tags(self, out: bytearray):
+        """Rewrite and emit every complete tag currently in the buffer."""
         while len(self.buffer) >= 11:
             data_size = (self.buffer[1] << 16) | (self.buffer[2] << 8) | self.buffer[3]
             total = 11 + data_size + 4  # tag header + data + PreviousTagSize
@@ -120,8 +135,8 @@ class FlvTimestampNormalizer:
                 and (adjusted < self.last_ts or adjusted - self.last_ts > self.gap_ms)
             ):
                 # Shift this whole segment by a constant offset rather than
-                # rewriting every tag to last_ts + step_ms: the latter keeps
-                # the timeline continuous but stretches playback to ~half
+                # rewriting every tag to last_ts + step_ms: the latter keeps the
+                # timeline continuous but stretches playback to ~half
                 # speed when TikTok starts a stream with a large timestamp.
                 self.ts_offset = self.last_ts + self.step_ms - ts
                 adjusted = self.last_ts + self.step_ms
@@ -136,7 +151,6 @@ class FlvTimestampNormalizer:
             tag[7] = (adjusted >> 24) & 0xFF
             out.extend(tag)
             self.tag_count += 1
-        return bytes(out)
 
     def finish(self) -> bytes:
         """Return any trailing bytes (only meaningful in passthrough mode)."""
@@ -278,6 +292,20 @@ class RecordingJob:
             payload["file"] = file
         self._emit("finished", **payload)
 
+    def _session_done(self, file: str | None = None):
+        """One recording session ended.
+
+        In automatic mode the job keeps watching after a session, so emitting
+        ``finished`` here would make the UI think the whole job is done after
+        the first recording. Emit a per-session event instead; ``finished`` is
+        reserved for the job actually exiting.
+        """
+        if self.mode != "automatic":
+            self._finish(file=file)
+            return
+        payload = {"stats": self.stats, "file": file}
+        self._emit("session_saved", **payload)
+
     # -- main loop -------------------------------------------------------
     def _run(self):
         self.stats.status = "starting"
@@ -300,7 +328,12 @@ class RecordingJob:
                 self.stats.status = "stopped" if stopped else "error"
                 self.stats.message = "Stopped" if stopped else "Recording ended unexpectedly"
             self._push_stats()
-            self._finish()
+            if self.mode == "automatic":
+                # Sessions were already reported via session_saved; a final
+                # "finished" here would be counted as one extra recording.
+                self._emit("job_ended", stats=self.stats)
+            else:
+                self._finish()
 
     def _run_automatic(self):
         import sys
@@ -331,7 +364,6 @@ class RecordingJob:
             self.stats.status = "stopped"
             self.stats.message = "Stopped"
             self._push_stats()
-        self._finish()
 
     def _run_once(self):
         import sys
@@ -401,6 +433,8 @@ class RecordingJob:
         self.stats.elapsed = 0
         self.stats.bytes_written = 0
         last_disk_check = 0.0
+        # A duration/disk limit ends the whole job; a stall only rotates CDNs.
+        abort_job = False
 
         for index, live_url in enumerate(live_urls, start=1):
             if self.stop_event.is_set():
@@ -458,7 +492,9 @@ class RecordingJob:
                                 self._push_stats_throttled()
                                 if self.duration and (time.time() - start_time) >= self.duration:
                                     self._emit("log", message=f"Duration limit reached ({self.duration}s).")
+                                    self.stats.message = "Stopped: duration limit reached"
                                     stop_this = True
+                                    abort_job = True
                                     break
                             else:
                                 stream_ended = True
@@ -471,7 +507,7 @@ class RecordingJob:
                                 stop_this = True
                             if stream_ended or stop_this:
                                 break
-                        except (ConnectionError,):
+                        except ConnectionError:
                             self._emit("log", message="Connection hiccup — retrying in 2s…")
                             if time.time() - last_chunk_ts >= self.stall_timeout:
                                 self._emit("log", message="Stream stalled — trying next stream…")
@@ -532,6 +568,12 @@ class RecordingJob:
                 self._emit("log", message=f"Recording stopped: {Path(output).name}")
                 break
 
+            if abort_job:
+                self.stats.status = "stopped"
+                self._push_stats()
+                self._emit("log", message=f"Recording stopped: {Path(output).name}")
+                break
+
             if bytes_written >= min_stream_bytes:
                 break
             self._emit("log", message=f"Stream {index} returned only {bytes_written} bytes — trying next…")
@@ -544,6 +586,14 @@ class RecordingJob:
 
         # Convert + optional telegram upload
         if Path(output).exists() and Path(output).stat().st_size >= min_stream_bytes:
+            # Converting a partial capture is useful, but it must not rewrite a
+            # user/disk/duration stop into a successful "done" recording.
+            stopped = self.stop_event.is_set() or abort_job
+            stop_reason = (
+                self.stats.message
+                if self.stats.message.startswith("Stopped:")
+                else "Stopped by user"
+            )
             self.stats.status = "converting"
             self.stats.message = "Converting to MP4…"
             self._push_stats()
@@ -551,12 +601,16 @@ class RecordingJob:
             final, converted = self._convert(output)
             self.stats.output_file = final
             if converted:
-                self.stats.status = "done"
-                self.stats.message = f"Saved: {Path(final).name}"
+                self.stats.status = "stopped" if stopped else "done"
+                self.stats.message = (
+                    f"{stop_reason} — saved: {Path(final).name}"
+                    if stopped
+                    else f"Saved: {Path(final).name}"
+                )
                 self._push_stats()
-                self._finish(file=final)
+                self._session_done(file=final)
                 self._emit("log", message=f"Recording finished: {final}")
-                if self.use_telegram:
+                if self.use_telegram and not stopped:
                     self._telegram_upload(final)
             else:
                 # Never report a raw FLV as a successful MP4.
@@ -564,7 +618,7 @@ class RecordingJob:
                 self.stats.message = f"Conversion failed; raw capture kept: {Path(final).name}"
                 self._push_stats()
                 self._emit("error", message=self.stats.message)
-                self._finish(file=final)
+                self._session_done(file=final)
         else:
             try:
                 Path(output).unlink(missing_ok=True)
@@ -635,7 +689,9 @@ class RecordingJob:
             sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
             from upload.telegram import Telegram
             self._emit("log", message="Uploading to Telegram…")
-            Telegram().upload(file_path)
-            self._emit("log", message="Telegram upload finished.")
+            if Telegram().upload(file_path):
+                self._emit("log", message="Telegram upload finished.")
+            else:
+                self._emit("log", message="Telegram upload did not complete.")
         except Exception as e:
             self._emit("log", message=f"Telegram upload failed: {e}")

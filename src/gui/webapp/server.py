@@ -10,7 +10,6 @@ import re
 import subprocess
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -115,6 +114,18 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_file_range(self, path: Path, size: int, ctype: str):
         """Serve a recording with real Range support, without loading it into RAM."""
         header = (self.headers.get("Range") or "").strip()
+        if size == 0:
+            # An empty file is a complete, zero-length response. The generic
+            # path below would advertise Content-Length: 1 and hang the client.
+            if header:
+                return self._send_range_error(size)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
         start, end = 0, max(0, size - 1)
         partial = False
         if header:
@@ -204,6 +215,8 @@ class Handler(BaseHTTPRequestHandler):
                 recording = STATE.safe_recording_path(
                     qs.get("path", [""])[0], must_exist=True
                 )
+                if recording and recording.suffix.lower() != ".mp4":
+                    recording = None
                 thumb = recording.with_suffix(".jpg") if recording else None
                 if not thumb or not thumb.is_file():
                     return self._error("Thumbnail not found", 404)
@@ -300,19 +313,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "version": VERSION, **STATE.health_public()})
             if path == "/api/request-stats":
                 counts = request_snapshot()
+                # "Saved" means requests that were avoided, not work that was
+                # performed. Full checks are reported separately below.
                 saved = (
                     counts.get("batch_skipped", 0)
                     + counts.get("batch_skipped_recording", 0)
-                    + counts.get("checks_full", 0)
+                    + counts.get("batch_skipped_scheduled", 0)
                 )
                 return self._json(
                     {
                         "counts": counts,
                         "full_checks": counts.get("checks_full", 0),
-                        "skipped_checks": (
-                            counts.get("batch_skipped", 0)
-                            + counts.get("batch_skipped_recording", 0)
-                        ),
+                        "skipped_checks": saved,
                         "estimated_saved": saved,
                     }
                 )
@@ -354,8 +366,10 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             return
         except Exception as e:
+            # Don't expose filesystem paths or internal details to the client.
+            STATE.log("error", f"Request failed: {e}")
             try:
-                return self._error(f"{e}", 500)
+                return self._error("Internal server error", 500)
             except Exception:
                 return
 
@@ -409,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/recordings/reveal":
                 data = self._body()
                 p = STATE.safe_recording_path(data.get("path", ""), must_exist=True)
-                if not p:
+                if not p or p.suffix.lower() != ".mp4":
                     return self._error("File not found", 404)
                 if sys.platform.startswith("win"):
                     subprocess.Popen(["explorer", "/select,", str(p)])
@@ -421,7 +435,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/recordings/play":
                 data = self._body()
                 p = STATE.safe_recording_path(data.get("path", ""), must_exist=True)
-                if not p:
+                if not p or p.suffix.lower() != ".mp4":
                     return self._error("File not found", 404)
                 if sys.platform.startswith("win"):
                     os.startfile(str(p))  # noqa: S606
@@ -475,7 +489,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/backup":
                 backup = STATE.output_folder() / "tiktok-recorder-backup.json"
                 backup.parent.mkdir(parents=True, exist_ok=True)
-                backup.write_text(STATE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+                # The state file is only created on the first save(), so a
+                # backup requested before any change must still work.
+                source = STATE_PATH.read_text(encoding="utf-8") if STATE_PATH.exists() else "{}"
+                backup.write_text(source, encoding="utf-8")
                 return self._json({"path": str(backup)})
 
             # /api/accounts/<name>/<action>
@@ -497,8 +514,10 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             return
         except Exception as e:
+            # Don't expose filesystem paths or internal details to the client.
+            STATE.log("error", f"Request failed: {e}")
             try:
-                return self._error(f"{e}", 500)
+                return self._error("Internal server error", 500)
             except Exception:
                 return
 
@@ -590,18 +609,22 @@ class Handler(BaseHTTPRequestHandler):
 
     # --------------------------------------------------------------- helpers
     def _bootstrap(self):
+        recordings = STATE.recordings()
         return {
             "version": VERSION,
             "accounts": STATE.accounts_public(),
             "settings": STATE.settings,
             "stats": STATE.stats_public(),
-            "recordings": STATE.recordings()[:60],
+            "recordings": recordings[:60],
+            # The UI only receives the first 60 recordings, so give it the
+            # true total here instead of undercounting storage usage.
+            "storage_bytes": sum(r.get("size") or 0 for r in recordings),
             "logs": list(STATE.logs)[-150:],
         }
 
     def _static(self, rel: str):
         target = (WEB_DIR / rel).resolve()
-        if not str(target).startswith(str(WEB_DIR.resolve())) or not target.exists():
+        if not target.is_relative_to(WEB_DIR.resolve()) or not target.exists():
             return self._error("Not found", 404)
         ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         if target.suffix == ".js":
@@ -653,7 +676,6 @@ class Handler(BaseHTTPRequestHandler):
             idx = 0
         idx = max(0, min(idx, len(streams) - 1))
         sel = streams[idx]
-        profile = _cookie_profile(acc.get("cookie_profile"))
         if sel.get("format") == "hls":
             url = f"/hls/{quote(acc['username'])}/playlist.m3u8?q={idx}"
             mode = "hls"

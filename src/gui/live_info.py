@@ -32,6 +32,18 @@ def _pick(*values):
     return None
 
 
+def _avatar_url(value) -> str | None:
+    """TikTok avatar objects may carry an empty url_list; never index it blind."""
+    if isinstance(value, dict):
+        urls = value.get("url_list") or []
+        if urls:
+            return urls[0]
+        return value.get("url")
+    if isinstance(value, str):
+        return value
+    return None
+
+
 def _int(v, default=0) -> int:
     try:
         if v is None:
@@ -73,9 +85,9 @@ def parse_room_payload(data: dict, room_id: str | None = None) -> LiveInfo:
         ))
         info.likes = _int(_pick(stats.get("like_count"), room.get("like_count")))
         info.avatar_url = _pick(
-            (owner.get("avatar_large") or {}).get("url_list", [None])[0] if isinstance(owner.get("avatar_large"), dict) else None,
-            (owner.get("avatar_medium") or {}).get("url_list", [None])[0] if isinstance(owner.get("avatar_medium"), dict) else None,
-            (owner.get("avatar_thumb") or {}).get("url_list", [None])[0] if isinstance(owner.get("avatar_thumb"), dict) else None,
+            _avatar_url(owner.get("avatar_large")),
+            _avatar_url(owner.get("avatar_medium")),
+            _avatar_url(owner.get("avatar_thumb")),
             owner.get("avatar_url"),
         )
         cover = room.get("cover") or room.get("cover_url") or {}

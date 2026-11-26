@@ -15,6 +15,14 @@ from utils.custom_exceptions import (
 )
 
 
+def _safe_level(value) -> int:
+    """TikTok sometimes sends non-numeric quality levels; never crash sorting."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 class TikTokAPI:
     def __init__(self, proxy, cookies, device_id=None, use_tikrec: bool = True):
         self.use_tikrec = bool(use_tikrec)
@@ -82,7 +90,7 @@ class TikTokAPI:
                     sd = {}
                 ordered = sorted(
                     sd.keys(),
-                    key=lambda k: (level_map.get(k) or {}).get("level", -1),
+                    key=lambda k: _safe_level((level_map.get(k) or {}).get("level", -1)),
                     reverse=True,
                 )
                 for key in ordered:
@@ -102,7 +110,7 @@ class TikTokAPI:
         except Exception:
             pass
 
-        out.sort(key=lambda s: (s["format"] != "flv", -int(s.get("level") or 0)))
+        out.sort(key=lambda s: (s["format"] != "flv", -_safe_level(s.get("level"))))
         return out
 
     def _room_info_payload(self, room_id: str) -> dict:
@@ -202,7 +210,10 @@ class TikTokAPI:
         """Check whether a restricted room response still exposes stream data."""
         room_data = room_info.get("data") or {}
         stream_url = room_data.get("stream_url") or {}
-        return self._has_playable_stream_from_room_data(stream_url, None)
+        sdk = (stream_url.get("live_core_sdk_data") or {}).get("pull_data") or {}
+        return self._has_playable_stream_from_room_data(
+            stream_url, sdk.get("stream_data")
+        )
 
     def _has_playable_stream_from_room_data(
         self, stream_url: dict, sdk_stream_data: str | None
@@ -272,10 +283,10 @@ class TikTokAPI:
         if "Follow the creator to watch their LIVE" in json.dumps(data):
             raise UserLiveError(TikTokError.ACCOUNT_PRIVATE_FOLLOW)
 
-        if "This account is private" in data:
+        if "This account is private" in json.dumps(data):
             raise UserLiveError(TikTokError.ACCOUNT_PRIVATE)
 
-        display_id = data.get("data", {}).get("owner", {}).get("display_id")
+        display_id = (data.get("data") or {}).get("owner", {}).get("display_id")
         if display_id is None:
             raise TikTokRecorderError(TikTokError.USERNAME_ERROR)
 
@@ -388,6 +399,8 @@ class TikTokAPI:
             except (ValueError, TypeError):
                 continue
 
+            if not isinstance(data, dict):
+                continue
             room = data.get("room") or data.get("data") or {}
             if not isinstance(room, dict):
                 continue
@@ -487,8 +500,12 @@ class TikTokAPI:
                 )
                 return self._legacy_room_id(user)
 
-            response = self.http_client.get(signed_url)
-            content = response.text
+            try:
+                response = self.http_client.get(signed_url)
+                content = response.text
+            except Exception as e:
+                logger.warning(f"[!] Signed room lookup failed ({e}); using legacy API.")
+                return self._legacy_room_id(user)
 
             if not content or "Please wait" in content:
                 logger.warning(
@@ -530,7 +547,7 @@ class TikTokAPI:
             "screen_height=1080&screen_width=1920&tz_name=Europe%2FRome&user_is_login=true&"
             "verifyFp=verify_mh4yf0uq_rdjp1Xwt_OoTk_4Jrf_AS8H_sp31opbnJFre&webcast_language=it-IT&"
             "msToken=GphHoLvRR4QxA5AWVwDkrs3AbumoK5H8toE8LVHtj6cce3ToGdXhMfvDWzOXG-0GXUWoaGVHrwGNA4k_NnjuFFnHgv2S5eMjsvtkAhwMPa13xLmvP7tumx0KreFjPwTNnOj-BvAkPdO5Zrev3hoFBD9lHVo=&X-Bogus=&X-Gnarly="
-        ).cookies["msToken"]
+        ).cookies.get("msToken", "")
 
         while has_more:
             url = (
@@ -540,7 +557,8 @@ class TikTokAPI:
                 "&browser_platform=Linux%20x86_64&browser_version=5.0%20%28X11%3B%20Linux%20x86_64%29%20AppleWebKit%2F537.36%20%28KHTML%2C%20like%20Gecko%29%20Chrome%2F140.0.0.0%20Safari%2F537.36&channel=tiktok_web&"
                 f"cookie_enabled=true&count=5&data_collection_enabled=true&device_id={self.device_id}"
                 "&device_platform=web_pc&focus_state=true&from_page=user&history_len=3&"
-                f"is_fullscreen=false&is_page_visible=true&maxCursor={cursor}&minCursor={cursor}&"
+                # Forward pagination advances maxCursor; minCursor stays 0.
+                f"is_fullscreen=false&is_page_visible=true&maxCursor={cursor}&minCursor=0&"
                 "odinId=7246312836442604570&os=linux&priority_region=IT&referer=&"
                 "region=IT&scene=21&screen_height=1080&screen_width=1920"
                 "&tz_name=Europe%2FRome&user_is_login=true&"
@@ -565,9 +583,9 @@ class TikTokAPI:
                     followers.append(username)
 
             has_more = data.get("hasMore", False)
-            new_cursor = data.get("minCursor", 0)
+            new_cursor = data.get("maxCursor", 0)
 
-            if new_cursor == cursor:
+            if not new_cursor or new_cursor == cursor:
                 break
 
             cursor = new_cursor
@@ -619,7 +637,7 @@ class TikTokAPI:
         if not isinstance(data, dict):
             data = {}
 
-        if "This account is private" in data:
+        if "This account is private" in json.dumps(data):
             raise UserLiveError(TikTokError.ACCOUNT_PRIVATE)
 
         status_code = data.get("status_code", 0)

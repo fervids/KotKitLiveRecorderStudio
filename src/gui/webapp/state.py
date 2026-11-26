@@ -20,7 +20,7 @@ from gui.live_info import LiveInfoFetcher
 from gui.recorder_service import RecordingJob
 from utils.notifier import notify_async
 from utils.encoder import resolve_encoder, encoder_args
-from utils.request_metrics import bump, snapshot as request_snapshot, reset as reset_request_metrics
+from utils.request_metrics import bump
 
 ROOT = Path(__file__).resolve().parents[3]
 STATE_PATH = ROOT / "gui_state.json"
@@ -279,6 +279,9 @@ class AppState:
             version = int(raw.get("schema_version") or 1)
         except (TypeError, ValueError):
             version = 1
+        # Normalise an invalid/missing version so future migrations can rely
+        # on this field being an int.
+        raw["schema_version"] = version
         # if version < 2:
         #     ... migrate v1 -> v2 ...
         return raw
@@ -438,6 +441,10 @@ class AppState:
             "bytes": job.stats.bytes_written if job else 0,
             "job_status": status,
             "cookie_profile": a.get("cookie_profile"),
+            # The account details editor reads these from every public payload.
+            "tags": a.get("tags", []),
+            "notes": a.get("notes", ""),
+            "priority": a.get("priority", 0),
         }
 
     def accounts_public(self) -> list[dict]:
@@ -551,7 +558,6 @@ class AppState:
     # ------------------------------------------------------------------- check
     def check_account(self, name: str, respect_schedule: bool = False) -> dict | None:
         key = name.lower()
-        bump("checks_full")
         with self.lock:
             acc = self.accounts.get(key)
             if not acc:
@@ -561,6 +567,9 @@ class AppState:
             if key in self._checking:
                 return self.public_account(key)
             self._checking.add(key)
+        # Count only checks that actually perform a network request, so the
+        # "Full checks" metric (and the savings estimate) stays honest.
+        bump("checks_full")
         try:
             profile = _cookie_profile(acc.get("cookie_profile"))
             cookies = profile["cookies"]
@@ -721,20 +730,23 @@ class AppState:
             return names
 
         candidates: list[tuple[str, str]] = []
+        excluded: set[str] = set()
         for name in names:
             account = self.accounts.get(name, {})
             job = self.jobs.get(name)
             if job and job.is_running():
                 bump("batch_skipped_recording")
-                continue  # we already know this account is live and recording
+                excluded.add(name)  # the stream itself is the liveness signal
+                continue
             if self._next_check.get(name, 0) > time.time():
                 bump("batch_skipped_scheduled")
-                continue  # already backed off; no request of any kind needed
+                excluded.add(name)  # already backed off; no request needed
+                continue
             if account.get("live") or not account.get("room_id"):
                 continue  # live accounts need a full check to detect stream end
             candidates.append((name, str(account["room_id"])))
         if not candidates:
-            return names
+            return [name for name in names if name not in excluded]
 
         try:
             from core.tiktok_api import TikTokAPI
@@ -757,7 +769,8 @@ class AppState:
                 skipped.add(name)
                 self.mark_offline(name)
         bump("batch_skipped", len(skipped))
-        return [name for name in names if name not in skipped]
+        excluded.update(skipped)
+        return [name for name in names if name not in excluded]
 
     def _check_all_cycle(self, automatic: bool = False):
         """Check accounts in small staggered batches with bounded concurrency."""
@@ -883,8 +896,10 @@ class AppState:
             job.on_stats = lambda stats, _k=key, _j=job: self._on_job_stats(_k, stats, _j)
             self.jobs[key] = job
             acc["recording"] = True
+            # Start before releasing the lock: a concurrent stop must never see
+            # a registered job that is not running yet and discard it.
+            job.start()
         self.log("info", f"Recording started for @{acc['username']}.")
-        job.start()
         self.broadcast("job", {"username": acc["username"], "job": asdict(job.stats)})
         self.broadcast("accounts", {"accounts": self.accounts_public()})
         self._notify(
@@ -966,7 +981,18 @@ class AppState:
             self.log("info", payload.get("message", ""))
         elif kind == "error":
             self.log("error", f"@{acc.get('username', key)}: {payload.get('message', '')}")
-        elif kind == "finished":
+        elif kind == "job_ended":
+            # Terminal event for an automatic job. Its sessions were already
+            # accounted for individually by session_saved.
+            with self.lock:
+                if key in self.accounts and not superseded:
+                    self.accounts[key]["recording"] = False
+            self.save()
+            self.broadcast("accounts", {"accounts": self.accounts_public()})
+            self.broadcast("stats", {"stats": self.stats_public()})
+        elif kind in ("finished", "session_saved"):
+            # session_saved is one completed session of a still-running
+            # automatic job; both need identical accounting/sidecar work.
             stats = payload.get("stats")
             session = None
             with self.lock:
@@ -1266,7 +1292,9 @@ class AppState:
         return fixed
 
     def recordings(self) -> list[dict]:
-        folder = Path(self.settings.get("output_dir") or ".")
+        # Match output_folder()/safe_recording_path() so a "~" path resolves the
+        # same way everywhere and recordings don't vanish from the UI.
+        folder = self.output_folder()
         files: dict[str, dict] = {}
         for base in {folder, ROOT}:
             try:
@@ -1303,7 +1331,12 @@ class AppState:
         try:
             path = Path(value).expanduser().resolve()
             root = self.output_folder()
-            allowed = path == root or root in path.parents or path.parent == ROOT
+            allowed = path == root or root in path.parents
+            # Recordings made before the output folder was configured land next
+            # to the app, but only actual video files count — never state,
+            # cookies or other files that happen to live in the project root.
+            if not allowed and path.parent == ROOT:
+                allowed = path.suffix.lower() == ".mp4"
             if not allowed:
                 return None
             if must_exist and not path.is_file():
@@ -1325,7 +1358,7 @@ class AppState:
             "total_bytes": total,
             "free_gb": round(free / (1024 ** 3), 2),
             "ffmpeg_available": shutil.which(ffmpeg) is not None,
-            "encoder": resolve_encoder("auto", ffmpeg),
+            "encoder": resolve_encoder(str(self.settings.get("encoder") or "auto"), ffmpeg),
             "recording_jobs": sum(1 for job in self.jobs.values() if job.is_running()),
             "accounts": len(self.accounts),
             "live_accounts": sum(1 for a in self.accounts.values() if a.get("live")),

@@ -9,7 +9,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/)
 [![License](https://img.shields.io/badge/License-MIT-4cb782)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-52%20passing-4cb782)](tests/)
+[![Tests](https://img.shields.io/badge/tests-69%20passing-4cb782)](tests/)
 [![Local only](https://img.shields.io/badge/network-localhost%20only-5e6ad2)](#security-and-privacy)
 
 </div>
@@ -569,7 +569,7 @@ jargon/
 │   │   └── ...                    # Logging, config, request metrics
 │   ├── http_utils/http_client.py  # Lean HTTP client
 │   └── upload/telegram.py         # Optional Telegram upload
-├── tests/                         # 52 standard-library unittest cases
+├── tests/                         # 69 standard-library unittest cases
 └── gui_state.json                 # Local state (git-ignored)
 ```
 
@@ -643,7 +643,7 @@ The suite uses only the Python standard library (`unittest`) — no pytest requi
 .venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-**52 tests pass.** Coverage:
+**69 tests pass.** Coverage:
 
 | File | Area |
 |---|---|
@@ -655,6 +655,7 @@ The suite uses only the Python standard library (`unittest`) — no pytest requi
 | `test_stats_and_limits.py` | Metrics, batch gate, stats enrichment and CSV export |
 | `test_new_features.py` | Faststart detection, webhook formatting |
 | `test_links.py` | Link/URL handling |
+| `test_bugfixes.py` | Bug-hunt regressions: stop/duration status, rate-limit accounting, safe paths, avatar parsing, reconnect tag retention |
 
 ---
 

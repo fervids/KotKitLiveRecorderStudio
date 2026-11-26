@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 import tempfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -44,7 +45,7 @@ class LoggerManager:
             fmt_datefmt = "%Y-%m-%d %H:%M:%S"
 
             # 1) Console INFO handler (stdout)
-            info_handler = logging.StreamHandler()
+            info_handler = logging.StreamHandler(sys.stdout)
             info_handler.setLevel(logging.INFO)
             info_handler.setFormatter(
                 logging.Formatter("[*] %(asctime)s - %(message)s", fmt_datefmt)

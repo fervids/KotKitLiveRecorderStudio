@@ -25,12 +25,16 @@ class Telegram:
             api_hash=self.api_hash,
         )
 
-    def upload(self, file_path: str):
+    def upload(self, file_path: str) -> bool:
         """
         Upload a file to the user's Saved Messages via Telethon.
+
+        Returns True only when the file was actually sent, so callers can
+        report an honest result instead of claiming success after an error.
         """
 
         async def _upload():
+            sent = False
             try:
                 await self.client.connect()
 
@@ -76,12 +80,17 @@ class Telegram:
                     force_document=True,
                 )
 
+                sent = True
                 logger.info("File successfully uploaded to Telegram.\n")
 
             except Exception as e:
                 logger.error(f"Error during Telegram upload: {e}\n", exc_info=True)
 
             finally:
-                await self.client.disconnect()
+                try:
+                    await self.client.disconnect()
+                except Exception as e:
+                    logger.error(f"Error disconnecting Telegram: {e}\n")
+            return sent
 
-        asyncio.run(_upload())
+        return asyncio.run(_upload())

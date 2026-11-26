@@ -38,7 +38,7 @@ class VideoManagement:
         try:
             output_args = {
                 "c": "copy",
-                "y": "-y",
+                "y": None,  # ffmpeg-python emits a bare -y for None
                 "movflags": "+faststart",
             }
             output_file = file.replace("_flv.mp4", ".mp4")
@@ -55,7 +55,8 @@ class VideoManagement:
 
         except ffmpeg.Error as e:
             logger.error(
-                f"ffmpeg conversion failed: {e.stderr.decode() if hasattr(e, 'stderr') else str(e)}"
+                f"ffmpeg conversion failed: "
+                f"{e.stderr.decode() if getattr(e, 'stderr', None) else str(e)}"
             )
             return
 

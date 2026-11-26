@@ -8,7 +8,6 @@ from tests._path import *  # noqa: F401,F403
 from gui.webapp import state as state_mod
 from gui.webapp.server import serve_background
 from utils.request_metrics import bump, reset, snapshot
-from utils import request_metrics
 
 
 class MetricsTests(unittest.TestCase):

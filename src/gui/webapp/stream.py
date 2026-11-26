@@ -82,9 +82,15 @@ def fetch_streams(
     if payload is None:
         try:
             api = _api(cookies=cookies, proxy=proxy, device_id=device_id)
-            payload = api.http_client.get(
+            response = api.http_client.get(
                 f"{api.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
-            ).json()
+            )
+            try:
+                payload = response.json()
+            finally:
+                close = getattr(response, "close", None)
+                if close:
+                    close()
         except Exception:
             payload = {}
 

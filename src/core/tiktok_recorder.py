@@ -231,12 +231,15 @@ class TikTokRecorder:
             bytes_written = 0
 
             logger.info("[PRESS CTRL + C ONCE TO STOP]")
+            Path(output).parent.mkdir(parents=True, exist_ok=True)
             with open(output, "wb") as out_file:
                 stop_recording = False
                 stream_ended = False
                 while not stop_recording:
                     try:
-                        if not self.tiktok.is_room_alive(room_id):
+                        # Keep the username: restricted rooms can be confirmed
+                        # live only through the /@user/live fallback.
+                        if not self.tiktok.resolve_stream(room_id, user=user)[0]:
                             logger.info("User is no longer live. Stopping recording.")
                             break
 
@@ -259,9 +262,14 @@ class TikTokRecorder:
                             break
 
                     except ConnectionError:
+                        # Always back off: without this the retry loop spins as
+                        # fast as the CPU allows and hammers the CDN.
                         if self.mode == Mode.AUTOMATIC:
                             logger.error(Error.CONNECTION_CLOSED_AUTOMATIC)
                             time.sleep(TimeOut.CONNECTION_CLOSED * TimeOut.ONE_MINUTE)
+                        else:
+                            logger.warning("Connection closed — retrying in 2s.")
+                            time.sleep(2)
 
                     except (RequestException, HTTPException) as ex:
                         logger.warning(f"Network hiccup, retrying: {ex}")
@@ -297,19 +305,31 @@ class TikTokRecorder:
 
         logger.info(f"Recording finished: {Path(output).resolve()}\n")
         VideoManagement.convert_flv_to_mp4(output, self.bitrate, self.ffmpeg_path)
+        if self.use_telegram:
+            final = output.replace("_flv.mp4", ".mp4")
+            if Path(final).exists():
+                try:
+                    from upload.telegram import Telegram
+
+                    if Telegram().upload(final):
+                        logger.info("Uploaded recording to Telegram.")
+                    else:
+                        logger.warning("Telegram upload did not complete.")
+                except Exception as e:
+                    logger.error(f"Telegram upload failed: {e}")
 
     def check_country_blacklisted(self):
         is_blacklisted = self.tiktok.is_country_blacklisted()
         if not is_blacklisted:
             return False
 
-        if self.room_id is None:
-            raise TikTokRecorderError(TikTokError.COUNTRY_BLACKLISTED)
-
+        # Check the mode first: FOLLOWERS never resolves a room_id, so the old
+        # room_id guard made every mode-specific message unreachable.
+        if self.mode == Mode.FOLLOWERS:
+            raise TikTokRecorderError(TikTokError.COUNTRY_BLACKLISTED_FOLLOWERS_MODE)
         if self.mode == Mode.AUTOMATIC:
             raise TikTokRecorderError(TikTokError.COUNTRY_BLACKLISTED_AUTO_MODE)
-
-        elif self.mode == Mode.FOLLOWERS:
-            raise TikTokRecorderError(TikTokError.COUNTRY_BLACKLISTED_FOLLOWERS_MODE)
+        if self.room_id is None:
+            raise TikTokRecorderError(TikTokError.COUNTRY_BLACKLISTED)
 
         return is_blacklisted

@@ -27,8 +27,12 @@ def read_telegram_config():
     """
     script_dir = os.path.dirname(os.path.abspath(__file__))
     config_path = os.path.join(script_dir, "..", "telegram.json")
-    with open(config_path, "r") as f:
-        return json.load(f)
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        # The bundled template may be absent in an installed wheel.
+        return {"api_id": "", "api_hash": "", "chat_id": "me"}
 
 
 def is_termux() -> bool:

@@ -64,9 +64,21 @@ class HttpClient:
         logger.info(f"Testing {self.proxy}...")
         proxies = {"http": self.proxy, "https": self.proxy}
 
-        response = requests.get("https://ifconfig.me/ip", proxies=proxies, timeout=10)
+        try:
+            response = requests.get(
+                "https://ifconfig.me/ip", proxies=proxies, timeout=10
+            )
+        except requests.RequestException as e:
+            # A dead proxy must not prevent the app from starting; fall back
+            # to a direct connection instead of crashing the constructor.
+            logger.warning(f"Proxy test failed ({e}); continuing without proxy.")
+            return
 
         if response.status_code == StatusCode.OK:
             self.req.proxies.update(proxies)
+            self.req_stream.proxies.update(proxies)
             logger.info("Proxy set up successfully")
             return
+        logger.warning(
+            f"Proxy test returned HTTP {response.status_code}; continuing without proxy."
+        )

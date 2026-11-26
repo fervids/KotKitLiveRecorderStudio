@@ -13,6 +13,7 @@ const state = {
   jobs: {},
   page: "studio",
   hero: null,
+  heroToken: 0,
   quality: 0,
   player: null,
   hls: null,
@@ -173,6 +174,7 @@ function go(page) {
 
 /* ------------------------------------------------------------------ player */
 function destroyPlayer() {
+  state.heroToken++;  // invalidate any preview request still in flight
   try { if (state.player) { state.player.pause(); state.player.unload(); state.player.detachMediaElement(); state.player.destroy(); } } catch (_) {}
   try { if (state.hls) { state.hls.destroy(); } } catch (_) {}
   state.player = null;
@@ -206,7 +208,11 @@ function startFlv(url) {
   player.on(mpegts.Events.ERROR, (type, detail) => {
     if (type === mpegts.ErrorTypes.NETWORK_ERROR) {
       $("#heroHint").textContent = "Stream error · retrying…";
-      setTimeout(() => { if (state.player === player) startFlv(url); }, 2500);
+      setTimeout(() => {
+        if (state.player !== player) return;
+        destroyPlayer();  // detach the old loader before creating a new one
+        startFlv(url);
+      }, 2500);
     }
   });
 }
@@ -237,24 +243,35 @@ function startHls(url) {
   }
 }
 
+// FLV stores its player in state.player, HLS in state.hls (or on the <video>
+// itself for native HLS). Checking only state.player restarts HLS on every
+// account broadcast.
+function heroStreamActive() {
+  return !!(state.player || state.hls || $("#hero")?.currentSrc);
+}
+
 async function playHero(acc, quality = 0, force = false) {
   if (!acc) return;
-  if (!force && state.hero && state.hero.username === acc.username && state.player) return;
+  if (!force && state.hero && state.hero.username === acc.username && heroStreamActive()) return;
   state.hero = acc;
   state.quality = quality;
-  destroyPlayer();
+  destroyPlayer();  // bumps heroToken, invalidating earlier requests
+  const gen = state.heroToken;
   renderHero();
   renderStrip();
   $("#heroSpinner").classList.add("on");
   $("#heroHint").textContent = "Connecting…";
   try {
     const res = await api(`/api/preview/${encodeURIComponent(acc.username)}?q=${quality}`);
+    // A newer tile/quality click (or a stop) superseded this request.
+    if (gen !== state.heroToken) return;
     if (res.error) throw new Error(res.error);
     if (res.mode === "flv") startFlv(res.url);
     else startHls(res.url);
     $("#heroHint").textContent = `${res.quality || "Auto"} · ${res.mode.toUpperCase()} · ${state.audioEnabled ? "audio on" : "muted"}`;
     if (res.qualities) renderQualities(res.qualities, quality);
   } catch (e) {
+    if (gen !== state.heroToken) return;
     $("#heroSpinner").classList.remove("on");
     $("#heroHint").textContent = "No playable stream";
     toast(`Preview: ${e.message}`, "warn");
@@ -459,7 +476,9 @@ function renderStrip() {
 
 function renderGrid(live) {
   const strip = $("#strip");
-  const sig = live.map((a) => a.username).join("|");
+  // Viewer counts reorder the live list constantly; only membership changes
+  // should tear down and recreate the tile players.
+  const sig = live.map((a) => a.username).sort().join("|");
   if (sig === gridSignature && strip.querySelector(".tile.video")) {
     updateGridMeta(live);
     applyGridLayout();
@@ -532,8 +551,11 @@ function updateGridMeta(live) {
 }
 
 async function startTilePlayer(acc, video, tile) {
+  const gen = gridSignature;
   try {
     const res = await api(`/api/preview/${encodeURIComponent(acc.username)}?q=0`);
+    // The strip may have been rebuilt while the preview request was in flight.
+    if (gen !== gridSignature || !tile.isConnected) return;
     if (res.error) throw new Error(res.error);
     if (res.mode === "hls") {
       if (window.Hls && Hls.isSupported()) {
@@ -573,6 +595,7 @@ async function startTilePlayer(acc, video, tile) {
       if (fb) fb.style.display = "none";
     });
   } catch (e) {
+    if (gen !== gridSignature || !tile.isConnected) return;
     const fb = tile.querySelector(".tile-fallback");
     if (fb) fb.textContent = "no signal";
   }
@@ -638,19 +661,28 @@ function renderAccounts() {
 
     row.querySelector('[data-act="check"]').addEventListener("click", async () => {
       toast(`Checking @${acc.username}…`);
-      await api(`/api/accounts/${encodeURIComponent(acc.username)}/check`, { method: "POST" });
+      try {
+        await api(`/api/accounts/${encodeURIComponent(acc.username)}/check`, { method: "POST" });
+      } catch (e) { toast(e.message, "error"); }
     });
     row.querySelector('[data-act="record"]').addEventListener("click", () => toggleRecord(acc));
     row.querySelector('[data-act="remove"]').addEventListener("click", async () => {
-      await api(`/api/accounts/${encodeURIComponent(acc.username)}`, { method: "DELETE" });
+      try {
+        await api(`/api/accounts/${encodeURIComponent(acc.username)}`, { method: "DELETE" });
+      } catch (e) { toast(e.message, "error"); return; }
       if (state.hero?.username === acc.username) { destroyPlayer(); state.hero = null; renderHero(); }
       toast(`Removed @${acc.username}`);
     });
     row.querySelector("[data-auto]").addEventListener("change", async (e) => {
-      await api(`/api/accounts/${encodeURIComponent(acc.username)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ auto_record: e.target.checked }),
-      });
+      try {
+        await api(`/api/accounts/${encodeURIComponent(acc.username)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ auto_record: e.target.checked }),
+        });
+      } catch (err) {
+        toast(err.message, "error");
+        e.target.checked = !e.target.checked;  // keep the toggle in sync
+      }
     });
     row.querySelector(".account-details").addEventListener("dblclick", async () => {
       const tags = prompt("Tags (comma separated):", (acc.tags || []).join(", "));
@@ -703,7 +735,9 @@ function wireDragAndDrop() {
       renderAccounts();
       renderStrip();
       renderWatchlist();
-      await api("/api/accounts/reorder", { method: "POST", body: JSON.stringify({ order }) });
+      try {
+        await api("/api/accounts/reorder", { method: "POST", body: JSON.stringify({ order }) });
+      } catch (e) { toast(e.message, "error"); }
     });
   });
 }
@@ -719,9 +753,11 @@ async function toggleRecord(acc) {
     return;
   }
   const recording = isRecording(acc);
+  let previous = null;
   try {
     if (recording) {
       // optimistic: never leave the button saying "Stop" after a stop click
+      previous = { recording: acc.recording, job_status: acc.job_status };
       acc.recording = false;
       acc.job_status = "stopping";
       renderAll();
@@ -738,6 +774,7 @@ async function toggleRecord(acc) {
       }
     }
   } catch (e) {
+    if (previous) Object.assign(acc, previous);  // the server never stopped it
     toast(e.message, "error");
   } finally {
     renderAll();
@@ -954,12 +991,17 @@ function renderRecordings() {
     row.querySelector("[data-play]").addEventListener("click", () =>
       openRecordingPlayer(rec)
     );
-    row.querySelector("[data-reveal]").addEventListener("click", () =>
-      api("/api/recordings/reveal", { method: "POST", body: JSON.stringify({ path: rec.path }) })
-    );
+    row.querySelector("[data-reveal]").addEventListener("click", async () => {
+      try {
+        await api("/api/recordings/reveal", { method: "POST", body: JSON.stringify({ path: rec.path }) });
+      } catch (e) { toast(e.message, "error"); }
+    });
     row.querySelector("[data-del]").addEventListener("click", async () => {
       if (!confirm(`Delete ${rec.name}?`)) return;
-      await api("/api/recordings/delete", { method: "POST", body: JSON.stringify({ path: rec.path }) });
+      try {
+        await api("/api/recordings/delete", { method: "POST", body: JSON.stringify({ path: rec.path }) });
+      } catch (e) { toast(e.message, "error"); return; }
+      state.selectedRecordings.delete(rec.path);  // don't keep a deleted path selected
       toast("Deleted", "success");
       loadRecordings();
     });
@@ -1386,8 +1428,10 @@ async function onScrubHover(ev) {
 }
 
 /* ------------------------------------------------------------------- stats */
+let sparkId = 0;
 function sparkline(samples) {
   if (!samples || samples.length < 2) return null;
+  const gid = `spark-${++sparkId}`;  // duplicate gradient ids break url(#id)
   const vals = samples.map((s) => Number(s[1]) || 0);
   const max = Math.max(...vals, 1);
   const min = Math.min(...vals, 0);
@@ -1401,10 +1445,10 @@ function sparkline(samples) {
   const line = pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
   const area = `${pad},${H} ${line} ${W - pad},${H}`;
   return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-    <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+    <defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#6e79e0"/><stop offset="1" stop-color="#6e79e0" stop-opacity="0"/>
     </linearGradient></defs>
-    <polygon points="${area}" fill="url(#g)" opacity=".28"/>
+    <polygon points="${area}" fill="url(#${gid})" opacity=".28"/>
     <polyline points="${line}" fill="none" stroke="#7d88ea" stroke-width="1.6"/>
   </svg>`;
 }
@@ -1501,7 +1545,7 @@ function renderStats() {
   $("#statSessions").textContent = fmtNum(state.stats.total_sessions || 0);
   $("#statPeak").textContent = fmtNum(state.stats.peak_viewers || 0);
   $("#statAccounts").textContent = fmtNum(state.accounts.length);
-  const storage = state.recordings.reduce((s, r) => s + (r.size || 0), 0);
+  const storage = state.storageBytes ?? state.recordings.reduce((s, r) => s + (r.size || 0), 0);
   $("#statStorage").textContent = fmtBytes(storage);
   renderComparison(per);
   renderSessionTimeline();
@@ -1546,7 +1590,8 @@ function renderLogs() {
   const wrap = $("#logList");
   if (!wrap) return;
   const logs = state.logs || [];
-  $("#logCount").textContent = `${logs.length} event${logs.length === 1 ? "" : "s"}`;
+  const shown = Math.min(logs.length, 400);
+  $("#logCount").textContent = `${shown} event${shown === 1 ? "" : "s"}`;
   if (!logs.length) {
     wrap.innerHTML = '<div class="empty-mini">No activity yet. Checks, recordings and errors show up here.</div>';
     return;
@@ -1712,7 +1757,7 @@ function handleEvent(msg) {
       renderSessions();
       renderEngine();
       renderHero();
-      if (state.hero?.username === acc.username && acc.live && !state.player && state.view === "hero") playHero(acc, 0);
+      if (state.hero?.username === acc.username && acc.live && !heroStreamActive() && state.view === "hero") playHero(acc, 0);
       break;
     }
     case "job": {
@@ -1760,6 +1805,7 @@ async function bootstrap() {
     state.settings = data.settings || {};
     state.stats = data.stats || state.stats;
     state.recordings = data.recordings || [];
+    state.storageBytes = data.storage_bytes;
     state.logs = data.logs || [];
     $("#version").textContent = data.version || "7.7.1";
     fillSettings();
@@ -1891,7 +1937,10 @@ async function checkAllAccounts(button) {
 }
 $("#checkAllBtn").addEventListener("click", (e) => checkAllAccounts(e.currentTarget));
 $("#checkAllBtn2").addEventListener("click", (e) => checkAllAccounts(e.currentTarget));
-$("#openFolder").addEventListener("click", () => api("/api/open-folder", { method: "POST" }));
+$("#openFolder").addEventListener("click", async () => {
+  try { await api("/api/open-folder", { method: "POST" }); }
+  catch (e) { toast(e.message, "error"); }
+});
 $("#recOptimizeAll").addEventListener("click", async () => {
   try {
     await api("/api/recordings/optimize-all", { method: "POST" });
@@ -2060,7 +2109,8 @@ document.addEventListener("keydown", (e) => {
     document.activeElement?.blur();
   }
   if (e.altKey && e.key >= "1" && e.key <= "7") {
-    const pages = ["studio", "accounts", "recordings", "stats", "activity", "settings", "cookies"];
+    // Keep in sync with the nav order in index.html (Alt+3 = Cookies).
+    const pages = ["studio", "accounts", "cookies", "recordings", "stats", "activity", "settings"];
     go(pages[Number(e.key) - 1]);
   }
 });

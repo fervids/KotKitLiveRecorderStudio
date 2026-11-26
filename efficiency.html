@@ -260,7 +260,7 @@
     animate($("mHour"), parseInt($("mHour").textContent.replace(/,/g, "")) || 0, perHour);
     animate($("heroReduction"), parseInt($("heroReduction").textContent) || 0, on ? 95 : 0, "%");
 
-    document.querySelectorAll(".chart .slot").forEach((slot, i) => {
+    document.querySelectorAll("#chart .slot").forEach((slot, i) => {
       const base = slot.querySelector(".bar.base");
       const old = slot.querySelector(".bar.old");
       base.style.height = on ? `${6.5 + (i % 2) * 1.5}px` : "130px";
