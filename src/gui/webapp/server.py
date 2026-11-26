@@ -1,0 +1,791 @@
+"""Local HTTP API + static file server for the web UI."""
+from __future__ import annotations
+
+import json
+import csv
+import io
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+from gui.webapp.state import (
+    STATE,
+    STATE_PATH,
+    _cookie_profile,
+    read_cookie_profiles,
+    cookie_profiles_public,
+    add_cookie_profile,
+    update_cookie_profile,
+    delete_cookie_profile,
+)
+from gui.webapp import stream as stream_mod
+from utils.enums import Info
+from utils.request_metrics import snapshot as request_snapshot, reset as reset_request_metrics
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+VERSION = str(Info.VERSION)
+
+
+def _json_bytes(obj) -> bytes:
+    return json.dumps(obj, default=str).encode("utf-8")
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "TikTokRecorderUI"
+
+    # ------------------------------------------------------------- utilities
+    def log_message(self, fmt, *args):  # silence noisy request logs
+        return
+
+    def _send(self, code: int, body: bytes, ctype="application/json", extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _json(self, obj, code=200):
+        self._send(code, _json_bytes(obj))
+
+    def _error(self, message: str, code=400):
+        self._json({"error": message}, code)
+
+    def _body(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not length:
+                return {}
+            return json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        except Exception:
+            return {}
+
+    def _chunk_start(self, ctype: str, extra=None):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+
+    def _chunk(self, data: bytes):
+        if not data:
+            return
+        self.wfile.write(f"{len(data):X}\r\n".encode("ascii"))
+        self.wfile.write(data)
+        self.wfile.write(b"\r\n")
+        self.wfile.flush()
+
+    def _chunk_end(self):
+        try:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except Exception:
+            pass
+
+    # -------------------------------------------------------- file streaming
+    def _send_range_error(self, size: int):
+        body = _json_bytes({"error": "Invalid Range"})
+        self.send_response(416)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Range", f"bytes */{size}")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _serve_file_range(self, path: Path, size: int, ctype: str):
+        """Serve a recording with real Range support, without loading it into RAM."""
+        header = (self.headers.get("Range") or "").strip()
+        start, end = 0, max(0, size - 1)
+        partial = False
+        if header:
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", header)
+            if not match or (not match.group(1) and not match.group(2)):
+                return self._send_range_error(size)
+            first, last = match.group(1), match.group(2)
+            if first:
+                start = int(first)
+                end = int(last) if last else size - 1
+            else:
+                # suffix range: bytes=-N means "last N bytes"
+                count = int(last)
+                if count <= 0:
+                    return self._send_range_error(size)
+                start = max(0, size - count)
+            if start >= size or start > end:
+                return self._send_range_error(size)
+            end = min(end, size - 1)
+            partial = True
+        length = end - start + 1
+        self.send_response(206 if partial else 200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if partial:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            pass
+
+    # ------------------------------------------------------------------ HEAD
+    def do_HEAD(self):
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/recordings/file":
+            return self._error("Not found", 404)
+        recording = STATE.safe_recording_path(
+            parse_qs(parsed.query).get("path", [""])[0], must_exist=True
+        )
+        if not recording or recording.suffix.lower() != ".mp4":
+            return self._error("File not found", 404)
+        try:
+            size = recording.stat().st_size
+        except OSError:
+            return self._error("Unable to read recording", 500)
+        ctype = mimetypes.guess_type(str(recording))[0] or "video/mp4"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    # ------------------------------------------------------------------ GET
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+        try:
+            if path == "/" or path == "/index.html":
+                return self._static("index.html")
+            if path.startswith("/vendor/") or path in ("/app.js", "/styles.css", "/favicon.svg"):
+                return self._static(path.lstrip("/"))
+            if path == "/api/bootstrap":
+                return self._json(self._bootstrap())
+            if path == "/api/accounts":
+                return self._json({"accounts": STATE.accounts_public()})
+            if path == "/api/settings":
+                return self._json({"settings": STATE.settings})
+            if path == "/api/recordings":
+                return self._json({"recordings": STATE.recordings()})
+            if path == "/api/recordings/thumb":
+                recording = STATE.safe_recording_path(
+                    qs.get("path", [""])[0], must_exist=True
+                )
+                thumb = recording.with_suffix(".jpg") if recording else None
+                if not thumb or not thumb.is_file():
+                    return self._error("Thumbnail not found", 404)
+                try:
+                    body = thumb.read_bytes()
+                except OSError:
+                    return self._error("Unable to read thumbnail", 500)
+                return self._send(200, body, "image/jpeg")
+            if path == "/api/recordings/metadata":
+                recording = STATE.safe_recording_path(
+                    qs.get("path", [""])[0], must_exist=True
+                )
+                if not recording or recording.suffix.lower() != ".mp4":
+                    return self._error("File not found", 404)
+                return self._json(STATE.recording_metadata(recording))
+            if path == "/api/recordings/file":
+                recording = STATE.safe_recording_path(
+                    qs.get("path", [""])[0], must_exist=True
+                )
+                if not recording or recording.suffix.lower() != ".mp4":
+                    return self._error("File not found", 404)
+                try:
+                    size = recording.stat().st_size
+                except OSError:
+                    return self._error("Unable to read recording", 500)
+                ctype = mimetypes.guess_type(str(recording))[0] or "video/mp4"
+                return self._serve_file_range(recording, size, ctype)
+            if path == "/api/stats":
+                return self._json(STATE.stats_public())
+            if path == "/api/stats/export":
+                kind = qs.get("kind", ["summary"])[0]
+                stats = STATE.stats_public()
+                output = io.StringIO()
+                writer = csv.writer(output)
+                if kind == "sessions":
+                    writer.writerow(
+                        ["username", "start", "end", "seconds", "status", "output"]
+                    )
+                    for session in stats.get("sessions_log", []):
+                        writer.writerow(
+                            [
+                                session.get("username"),
+                                session.get("start"),
+                                session.get("end"),
+                                session.get("seconds"),
+                                session.get("status"),
+                                session.get("output"),
+                            ]
+                        )
+                elif kind == "samples":
+                    writer.writerow(["username", "timestamp", "viewers"])
+                    for name, data in stats.get("per_account", {}).items():
+                        for sample in data.get("samples") or []:
+                            if len(sample) > 1:
+                                writer.writerow([name, sample[0], sample[1]])
+                else:
+                    writer.writerow(
+                        [
+                            "username", "sessions", "seconds", "peak_viewers",
+                            "last_viewers", "samples",
+                        ]
+                    )
+                    for name, data in stats.get("per_account", {}).items():
+                        writer.writerow(
+                            [
+                                name,
+                                data.get("sessions", 0),
+                                data.get("seconds", 0),
+                                data.get("peak_viewers", 0),
+                                data.get("last_viewers", 0),
+                                data.get("sample_count", 0),
+                            ]
+                        )
+                filename = f"stats-{kind}.csv"
+                return self._send(
+                    200,
+                    output.getvalue().encode("utf-8-sig"),
+                    "text/csv; charset=utf-8",
+                    {"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+            if path == "/api/logs":
+                return self._json({"logs": list(STATE.logs)})
+            if path == "/api/events":
+                return self._events()
+            if path.startswith("/api/preview/"):
+                name = unquote(path[len("/api/preview/"):])
+                return self._preview(name, qs)
+            if path.startswith("/stream/"):
+                name = unquote(path[len("/stream/"):])
+                return self._stream(name, qs)
+            if path.startswith("/hls/"):
+                return self._hls(path, qs)
+            if path == "/api/health":
+                return self._json({"ok": True, "version": VERSION, **STATE.health_public()})
+            if path == "/api/request-stats":
+                counts = request_snapshot()
+                saved = (
+                    counts.get("batch_skipped", 0)
+                    + counts.get("batch_skipped_recording", 0)
+                    + counts.get("checks_full", 0)
+                )
+                return self._json(
+                    {
+                        "counts": counts,
+                        "full_checks": counts.get("checks_full", 0),
+                        "skipped_checks": (
+                            counts.get("batch_skipped", 0)
+                            + counts.get("batch_skipped_recording", 0)
+                        ),
+                        "estimated_saved": saved,
+                    }
+                )
+            if path == "/api/cookie-profiles":
+                return self._json({"profiles": cookie_profiles_public()})
+            if path.startswith("/api/cookie-profiles/"):
+                try:
+                    index = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    return self._error("Invalid profile index")
+                profiles = read_cookie_profiles()
+                if not 0 <= index < len(profiles):
+                    return self._error("Profile not found", 404)
+                return self._json(
+                    {
+                        "profile": {
+                            "index": index,
+                            "name": profiles[index]["name"],
+                            "cookies": profiles[index]["cookies"],
+                            "device_id": profiles[index]["device_id"],
+                        }
+                    }
+                )
+            if path == "/api/recordings/export":
+                output = io.StringIO()
+                writer = csv.DictWriter(output, fieldnames=["name", "path", "size", "mtime", "status"])
+                writer.writeheader()
+                writer.writerows(
+                    {key: item.get(key, "") for key in writer.fieldnames}
+                    for item in STATE.recordings()
+                )
+                return self._send(
+                    200,
+                    output.getvalue().encode("utf-8-sig"),
+                    "text/csv; charset=utf-8",
+                    {"Content-Disposition": 'attachment; filename="recordings.csv"'},
+                )
+            return self._error("Not found", 404)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
+        except Exception as e:
+            try:
+                return self._error(f"{e}", 500)
+            except Exception:
+                return
+
+    # ----------------------------------------------------------------- POST
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            if path == "/api/accounts":
+                data = self._body()
+                acc = STATE.add_account(data.get("username", ""))
+                if not acc:
+                    return self._error("Invalid username")
+                threading.Thread(target=STATE.check_account, args=(acc["username"],), daemon=True).start()
+                return self._json({"account": acc})
+            if path == "/api/accounts/reorder":
+                data = self._body()
+                STATE.reorder(data.get("order") or [])
+                return self._json({"ok": True})
+            if path == "/api/check-all":
+                if not STATE.check_all():
+                    return self._error(
+                        "Check all is cooling down. Please wait 65 seconds.",
+                        429,
+                    )
+                return self._json({"ok": True})
+            if path == "/api/stop-all":
+                STATE.stop_all()
+                return self._json({"ok": True})
+            if path == "/api/retry":
+                data = self._body()
+                account = STATE.start_recording(str(data.get("username") or ""))
+                if not account:
+                    return self._error("Account not found", 404)
+                return self._json({"account": account})
+            if path == "/api/logs/clear":
+                with STATE.lock:
+                    STATE.logs.clear()
+                return self._json({"ok": True})
+            if path == "/api/request-stats/reset":
+                reset_request_metrics()
+                return self._json({"ok": True})
+            if path == "/api/recordings/delete":
+                data = self._body()
+                p = STATE.safe_recording_path(data.get("path", ""), must_exist=True)
+                if p and p.suffix.lower() == ".mp4":
+                    p.unlink()
+                    STATE.log("info", f"Deleted {p.name}")
+                    return self._json({"ok": True})
+                return self._error("File not found", 404)
+            if path == "/api/recordings/reveal":
+                data = self._body()
+                p = STATE.safe_recording_path(data.get("path", ""), must_exist=True)
+                if not p:
+                    return self._error("File not found", 404)
+                if sys.platform.startswith("win"):
+                    subprocess.Popen(["explorer", "/select,", str(p)])
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", "-R", str(p)])
+                else:
+                    subprocess.Popen(["xdg-open", str(p.parent)])
+                return self._json({"ok": True})
+            if path == "/api/recordings/play":
+                data = self._body()
+                p = STATE.safe_recording_path(data.get("path", ""), must_exist=True)
+                if not p:
+                    return self._error("File not found", 404)
+                if sys.platform.startswith("win"):
+                    os.startfile(str(p))  # noqa: S606
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(p)])
+                else:
+                    subprocess.Popen(["xdg-open", str(p)])
+                return self._json({"ok": True})
+            if path == "/api/open-folder":
+                folder = Path(STATE.settings.get("output_dir") or ".")
+                folder.mkdir(parents=True, exist_ok=True)
+                if sys.platform.startswith("win"):
+                    os.startfile(str(folder))  # noqa: S606
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(folder)])
+                else:
+                    subprocess.Popen(["xdg-open", str(folder)])
+                return self._json({"ok": True})
+            if path == "/api/maintenance/retention":
+                return self._json({"deleted": STATE.cleanup_retention()})
+            if path == "/api/recordings/optimize":
+                data = self._body()
+                if not STATE.optimize_recording(data.get("path", "")):
+                    return self._error("Could not optimize recording", 500)
+                return self._json({"ok": True})
+            if path == "/api/recordings/optimize-all":
+                threading.Thread(
+                    target=STATE.optimize_all_recordings,
+                    daemon=True,
+                    name="optimize-all",
+                ).start()
+                return self._json({"ok": True})
+            if path == "/api/recordings/repair":
+                data = self._body()
+                threading.Thread(
+                    target=STATE.repair_timestamps,
+                    args=(data.get("path", ""),),
+                    daemon=True,
+                    name="repair-timestamps",
+                ).start()
+                return self._json({"ok": True})
+            if path == "/api/cookie-profiles":
+                data = self._body()
+                profiles = add_cookie_profile(
+                    str(data.get("name") or ""), data.get("cookies")
+                )
+                if profiles is None:
+                    return self._error("Invalid profile: provide a non-empty cookies object")
+                STATE.log("info", "Added a cookie profile.")
+                return self._json({"profiles": profiles})
+            if path == "/api/backup":
+                backup = STATE.output_folder() / "tiktok-recorder-backup.json"
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                backup.write_text(STATE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+                return self._json({"path": str(backup)})
+
+            # /api/accounts/<name>/<action>
+            if path.startswith("/api/accounts/"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 4:
+                    name = unquote(parts[2])
+                    action = parts[3]
+                    if action == "check":
+                        info = STATE.check_account(name)
+                        return self._json({"account": info})
+                    if action == "record":
+                        info = STATE.start_recording(name)
+                        return self._json({"account": info})
+                    if action == "stop":
+                        STATE.stop_recording(name)
+                        return self._json({"ok": True, "account": STATE.public_account(name)})
+            return self._error("Not found", 404)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
+        except Exception as e:
+            try:
+                return self._error(f"{e}", 500)
+            except Exception:
+                return
+
+    # ----------------------------------------------------------------- PATCH
+    def do_PATCH(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            if path.startswith("/api/cookie-profiles/"):
+                try:
+                    index = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    return self._error("Invalid profile index")
+                try:
+                    profiles = update_cookie_profile(index, self._body())
+                except ValueError as e:
+                    return self._error(str(e))
+                if profiles is None:
+                    return self._error("Profile not found", 404)
+                STATE.log("info", f"Updated cookie profile {index}.")
+                return self._json({"profiles": profiles})
+            if path.startswith("/api/accounts/"):
+                name = unquote(path[len("/api/accounts/"):])
+                data = self._body()
+                if "auto_record" in data:
+                    STATE.set_auto_record(name, bool(data["auto_record"]))
+                account = STATE.update_account(name, data)
+                return self._json({"ok": True, "account": account})
+            return self._error("Not found", 404)
+        except Exception as e:
+            return self._error(f"{e}", 500)
+
+    # ----------------------------------------------------------------- DELETE
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            if path.startswith("/api/cookie-profiles/"):
+                try:
+                    index = int(path.rsplit("/", 1)[-1])
+                except ValueError:
+                    return self._error("Invalid profile index")
+                profiles = delete_cookie_profile(index)
+                if profiles is None:
+                    return self._error("Profile not found", 404)
+                STATE.log("info", f"Deleted cookie profile {index}.")
+                return self._json({"profiles": profiles})
+            if path.startswith("/api/accounts/"):
+                name = unquote(path[len("/api/accounts/"):])
+                STATE.remove_account(name)
+                return self._json({"ok": True})
+            return self._error("Not found", 404)
+        except Exception as e:
+            return self._error(f"{e}", 500)
+
+    # ------------------------------------------------------------------- PUT
+    def do_PUT(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/settings":
+            data = self._body()
+            bool_keys = (
+                "auto_record", "notify_all_live", "telegram", "use_tikrec",
+                "notify_on_live", "notify_on_start", "notify_on_finish",
+                "notify_on_error", "notify_sound", "rate_saver",
+            )
+            for k, v in data.items():
+                if k in STATE.settings:
+                    if k in bool_keys and not isinstance(v, bool):
+                        v = str(v).lower() in ("1", "true", "yes", "on")
+                    STATE.settings[k] = v
+            STATE.settings["poll_interval"] = max(
+                65, int(STATE.settings.get("poll_interval") or 90)
+            )
+            STATE.settings["check_concurrency"] = max(
+                1, min(8, int(STATE.settings.get("check_concurrency") or 3))
+            )
+            STATE.settings["offline_backoff_max"] = max(
+                65, min(7200, int(STATE.settings.get("offline_backoff_max") or 900))
+            )
+            STATE.settings["min_free_gb"] = max(0, float(STATE.settings.get("min_free_gb") or 0))
+            STATE.settings["retention_days"] = max(0, int(STATE.settings.get("retention_days") or 0))
+            STATE.settings["max_recording_seconds"] = max(0, int(STATE.settings.get("max_recording_seconds") or 0))
+            if STATE.settings.get("theme") not in ("dark", "light"):
+                STATE.settings["theme"] = "dark"
+            STATE.save()
+            STATE.log("info", "Settings saved.")
+            return self._json({"settings": STATE.settings})
+        return self._error("Not found", 404)
+
+    # --------------------------------------------------------------- helpers
+    def _bootstrap(self):
+        return {
+            "version": VERSION,
+            "accounts": STATE.accounts_public(),
+            "settings": STATE.settings,
+            "stats": STATE.stats_public(),
+            "recordings": STATE.recordings()[:60],
+            "logs": list(STATE.logs)[-150:],
+        }
+
+    def _static(self, rel: str):
+        target = (WEB_DIR / rel).resolve()
+        if not str(target).startswith(str(WEB_DIR.resolve())) or not target.exists():
+            return self._error("Not found", 404)
+        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        if target.suffix == ".js":
+            ctype = "application/javascript"
+        try:
+            body = target.read_bytes()
+        except Exception:
+            return self._error("Read error", 500)
+        return self._send(200, body, ctype)
+
+    def _events(self):
+        q = STATE.subscribe()
+        self._chunk_start("text/event-stream", {"Connection": "keep-alive"})
+        try:
+            self._chunk(b"retry: 2000\n\n")
+            self._chunk(
+                b"event: hello\ndata: "
+                + _json_bytes({"ok": True, "version": VERSION})
+                + b"\n\n"
+            )
+            while True:
+                try:
+                    msg = q.get(timeout=15)
+                    self._chunk(b"data: " + _json_bytes(msg) + b"\n\n")
+                except Exception:
+                    self._chunk(b": ping\n\n")
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            pass
+        finally:
+            STATE.unsubscribe(q)
+            self._chunk_end()
+
+    def _preview(self, name: str, qs: dict):
+        key = name.lower()
+        acc = STATE.accounts.get(key)
+        if not acc:
+            return self._error("Unknown account", 404)
+        streams = acc.get("streams") or []
+        if not streams:
+            # try to refresh once
+            STATE.check_account(key)
+            acc = STATE.accounts.get(key) or acc
+            streams = acc.get("streams") or []
+        if not streams:
+            return self._error("No stream available", 409)
+        try:
+            idx = int((qs.get("q") or ["0"])[0])
+        except Exception:
+            idx = 0
+        idx = max(0, min(idx, len(streams) - 1))
+        sel = streams[idx]
+        profile = _cookie_profile(acc.get("cookie_profile"))
+        if sel.get("format") == "hls":
+            url = f"/hls/{quote(acc['username'])}/playlist.m3u8?q={idx}"
+            mode = "hls"
+        else:
+            url = f"/stream/{quote(acc['username'])}?q={idx}"
+            mode = "flv"
+        return self._json(
+            {
+                "mode": mode,
+                "url": url,
+                "quality": sel.get("label"),
+                "qualities": [
+                    {"label": s.get("label"), "format": s.get("format")}
+                    for s in streams
+                ],
+                "username": acc["username"],
+            }
+        )
+
+    def _stream(self, name: str, qs: dict):
+        key = name.lower()
+        acc = STATE.accounts.get(key)
+        if not acc:
+            return self._error("Unknown account", 404)
+        streams = acc.get("streams") or []
+        if not streams:
+            return self._error("No stream", 409)
+        try:
+            idx = int((qs.get("q") or ["0"])[0])
+        except Exception:
+            idx = 0
+        idx = max(0, min(idx, len(streams) - 1))
+        url = streams[idx].get("url")
+        if not url:
+            return self._error("No stream", 409)
+
+        self._chunk_start("video/x-flv")
+        profile = _cookie_profile(acc.get("cookie_profile"))
+        try:
+            stream_mod.pipe_flv(
+                url,
+                write=self._chunk,
+                cookies=profile["cookies"],
+                device_id=profile["device_id"],
+                should_stop=lambda: False,
+                proxy=STATE.settings.get("proxy") or None,
+                on_splice=lambda n: STATE.log(
+                    "info",
+                    f"Preview: repaired {n} timestamp jump(s) — live picture stays continuous.",
+                ),
+            )
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+        finally:
+            self._chunk_end()
+
+    def _hls(self, path: str, qs: dict):
+        # /hls/<name>/playlist.m3u8  or  /hls/<name>/asset?u=...
+        parts = [p for p in path.split("/") if p]
+        if len(parts) < 3:
+            return self._error("Bad HLS path", 400)
+        name = unquote(parts[1])
+        kind = parts[2]
+        acc = STATE.accounts.get(name.lower())
+        if not acc:
+            return self._error("Unknown account", 404)
+        try:
+            idx = int((qs.get("q") or ["0"])[0])
+        except Exception:
+            idx = 0
+        streams = acc.get("streams") or []
+        idx = max(0, min(idx, len(streams) - 1)) if streams else 0
+
+        if kind == "playlist.m3u8":
+            if not streams:
+                return self._error("No stream", 409)
+            url = streams[idx].get("url")
+            try:
+                profile = _cookie_profile(acc.get("cookie_profile"))
+                text = stream_mod.fetch_playlist(
+                    url,
+                    acc["username"],
+                    idx,
+                    profile["cookies"],
+                    profile["device_id"],
+                    proxy=STATE.settings.get("proxy") or None,
+                )
+            except Exception as e:
+                return self._error(f"Playlist error: {e}", 502)
+            return self._send(200, text.encode("utf-8"), "application/vnd.apple.mpegurl")
+
+        if kind == "asset":
+            target = (qs.get("u") or [""])[0]
+            if not target:
+                return self._error("Missing url", 400)
+            self._chunk_start("video/mp2t")
+            try:
+                profile = _cookie_profile(acc.get("cookie_profile"))
+                stream_mod.pipe_asset(
+                    target,
+                    write=self._chunk,
+                    cookies=profile["cookies"],
+                    device_id=profile["device_id"],
+                    proxy=STATE.settings.get("proxy") or None,
+                )
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                pass
+            finally:
+                self._chunk_end()
+            return
+        return self._error("Not found", 404)
+
+
+class _QuietServer(ThreadingHTTPServer):
+    """Preview streams get aborted all the time; that is not an error worth logging."""
+
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def create_server(host="127.0.0.1", port=0):
+    httpd = _QuietServer((host, port), Handler)
+    return httpd
+
+
+def serve_background(host="127.0.0.1", port=0):
+    httpd = create_server(host, port)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="webui")
+    thread.start()
+    return httpd, httpd.server_address[1]

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tiktok-live-recorder"
+version = "7.7.1"
+description = "Local web UI for previewing and recording TikTok live streams"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "ffmpeg-python>=0.2.0",
+    "telethon>=1.42.0",
+    "distro>=1.9.0",
+    "curl_cffi>=0.12.0",
+    "requests>=2.32.0",
+]
+
+[project.scripts]
+tiktok-live-recorder = "gui.webapp.launcher:launch"
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+[tool.setuptools.packages.find]
+where = ["src"]

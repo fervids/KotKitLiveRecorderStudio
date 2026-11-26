@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local data
+gui_state.json
+src/cookies.json
+src/cookies-*.json
+*.log
+
+# Recordings
+*.mp4
+*.flv
+*.session
+
+# Editor / OS
+.env
+.idea/
+.vscode/
+.DS_Store

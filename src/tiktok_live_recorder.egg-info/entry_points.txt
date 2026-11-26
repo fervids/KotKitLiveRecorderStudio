@@ -1,0 +1,2 @@
+[console_scripts]
+tiktok-live-recorder = gui.webapp.launcher:launch

@@ -1,0 +1,670 @@
+import html
+import json
+import re
+import secrets
+
+from http_utils.http_client import HttpClient
+from utils.enums import StatusCode, TikTokError
+from utils.logger_manager import logger
+from utils.request_metrics import bump
+from utils.custom_exceptions import (
+    UserLiveError,
+    TikTokRecorderError,
+    LiveNotFound,
+    TikRecUnavailableError,
+)
+
+
+class TikTokAPI:
+    def __init__(self, proxy, cookies, device_id=None, use_tikrec: bool = True):
+        self.use_tikrec = bool(use_tikrec)
+        self.BASE_URL = "https://www.tiktok.com"
+        self.WEBCAST_URL = "https://webcast.tiktok.com"
+        self.API_URL = "https://www.tiktok.com/api-live/user/room/"
+        self.EULER_API = "https://tiktok.eulerstream.com"
+        self.TIKREC_API = "https://tikrec.com"
+
+        self.device_id = str(device_id or secrets.randbelow(9_000_000_000_000_000_000) + 1_000_000_000_000_000_000)
+        self.http_client = HttpClient(proxy, cookies, self.device_id).req
+        self._http_client_stream = HttpClient(proxy, cookies, self.device_id).req_stream
+
+    def _is_authenticated(self) -> bool:
+        response = self.http_client.get(f"{self.BASE_URL}/foryou")
+        response.raise_for_status()
+
+        content = response.text
+        return "login-title" not in content
+
+    def is_country_blacklisted(self) -> bool:
+        """
+        Checks if the user is in a blacklisted country that requires login
+        """
+        response = self.http_client.get(f"{self.BASE_URL}/live", allow_redirects=False)
+
+        return response.status_code == StatusCode.REDIRECT
+
+    @staticmethod
+    def parse_room_streams(data: dict) -> list[dict]:
+        """Parse quality-labelled stream URLs out of a room/info payload.
+
+        Pure function (no I/O) so callers can reuse one payload for live state,
+        metadata and playback URLs. Returns dicts of {label, url, format,
+        level}, best-first, with FLV ahead of HLS because it starts sooner.
+        """
+        out: list[dict] = []
+        seen: set[str] = set()
+
+        def add(label, url, fmt, level=0):
+            if not url or not isinstance(url, str) or url in seen:
+                return
+            seen.add(url)
+            out.append(
+                {
+                    "label": label or "Stream",
+                    "url": url,
+                    "format": fmt,
+                    "level": level,
+                }
+            )
+
+        try:
+            room = (data or {}).get("data") or {}
+            stream_url = room.get("stream_url") or {}
+            sdk = (stream_url.get("live_core_sdk_data") or {}).get("pull_data") or {}
+            raw = sdk.get("stream_data")
+            qualities = ((sdk.get("options") or {}).get("qualities")) or []
+            level_map = {q.get("sdk_key"): q for q in qualities if isinstance(q, dict)}
+
+            if raw:
+                try:
+                    sd = json.loads(raw).get("data", {})
+                except Exception:
+                    sd = {}
+                ordered = sorted(
+                    sd.keys(),
+                    key=lambda k: (level_map.get(k) or {}).get("level", -1),
+                    reverse=True,
+                )
+                for key in ordered:
+                    meta = level_map.get(key) or {}
+                    entry = sd.get(key) or {}
+                    main = entry.get("main") or {}
+                    label = meta.get("name") or meta.get("sdk_key") or key
+                    lvl = meta.get("level", 0) or 0
+                    add(label, main.get("flv"), "flv", lvl)
+                    add(label, main.get("hls") or main.get("m3u8"), "hls", lvl)
+
+            flv_pull = stream_url.get("flv_pull_url") or {}
+            if isinstance(flv_pull, dict):
+                for key in ("FULL_HD1", "HD1", "SD2", "SD1"):
+                    add(key, flv_pull.get(key), "flv")
+            add("HLS", stream_url.get("hls_pull_url"), "hls")
+        except Exception:
+            pass
+
+        out.sort(key=lambda s: (s["format"] != "flv", -int(s.get("level") or 0)))
+        return out
+
+    def _room_info_payload(self, room_id: str) -> dict:
+        """Fetch the room/info payload once (the single source of live state)."""
+        bump("room_info")
+        response = self.http_client.get(
+            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+        )
+        return response.json()
+
+    def check_alive_batch(self, room_ids: list[str], chunk_size: int = 50) -> set[str]:
+        """Check many rooms for liveness in one request per chunk.
+
+        Used as a cheap gate before fetching full room info for each account.
+        """
+        alive: set[str] = set()
+        for start in range(0, len(room_ids), chunk_size):
+            chunk = room_ids[start:start + chunk_size]
+            try:
+                bump("check_alive_batch")
+                data = self.http_client.get(
+                    f"{self.WEBCAST_URL}/webcast/room/check_alive/"
+                    f"?aid=1988&region=CH&room_ids={','.join(chunk)}"
+                    f"&user_is_login=true"
+                ).json()
+            except Exception:
+                continue
+            entries = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(entries, list):
+                continue
+            for index, entry in enumerate(entries):
+                if not isinstance(entry, dict) or not entry.get("alive"):
+                    continue
+                room_id = str(
+                    entry.get("room_id")
+                    or entry.get("roomId")
+                    or entry.get("id")
+                    or ""
+                )
+                if not room_id and len(entries) == len(chunk):
+                    # Some responses omit the id but preserve request order.
+                    room_id = chunk[index]
+                if room_id:
+                    alive.add(room_id)
+        return alive
+
+    def resolve_stream(
+        self, room_id: str, user: str | None = None
+    ) -> tuple[bool, dict, list[dict]]:
+        """Resolve live state, payload and stream URLs in one pass.
+
+        Uses a single room/info request in the normal case. The restricted-room
+        (4003110) branch keeps the page/CDN fallback, which may add one probe.
+        """
+        if not room_id:
+            return False, {}, []
+
+        # room/info alone is authoritative: status_code + status + stream URLs.
+        # Dropping the separate check_alive call halves every full check.
+        try:
+            payload = self._room_info_payload(room_id)
+        except Exception:
+            return False, {}, []
+        if not isinstance(payload, dict):
+            return False, {}, []
+
+        status_code = payload.get("status_code", 0)
+        streams = self.parse_room_streams(payload)
+        room_data = payload.get("data") or {}
+        owner = room_data.get("owner") or {}
+
+        if status_code == 4003110:
+            # 4003110 can mean a restricted room or a stale room id. The
+            # check_alive gate alone is not enough to keep ended streams live.
+            if self._has_playable_stream_from_page(payload):
+                return True, payload, streams
+            page_user = owner.get("display_id") or owner.get("unique_id") or user
+            page_room_id = self._get_room_id_from_live_page(page_user) if page_user else None
+            return bool(page_room_id and str(page_room_id) == str(room_id)), payload, streams
+
+        if status_code != 0:
+            return False, payload, []
+        room_status = room_data.get("status")
+        if room_status is not None and str(room_status) != "2":
+            return False, payload, []
+        if not streams:
+            return False, payload, []
+        return True, payload, streams
+
+    def is_room_alive(self, room_id: str) -> bool:
+        """Check whether the user is live (thin wrapper around resolve_stream)."""
+        if not room_id:
+            raise UserLiveError(TikTokError.USER_NOT_CURRENTLY_LIVE)
+        return self.resolve_stream(room_id)[0]
+
+    def _has_playable_stream_from_page(self, room_info: dict) -> bool:
+        """Check whether a restricted room response still exposes stream data."""
+        room_data = room_info.get("data") or {}
+        stream_url = room_data.get("stream_url") or {}
+        return self._has_playable_stream_from_room_data(stream_url, None)
+
+    def _has_playable_stream_from_room_data(
+        self, stream_url: dict, sdk_stream_data: str | None
+    ) -> bool:
+        """Probe one current CDN URL so stale room metadata is not considered live."""
+        bump("cdn_probe")
+        candidates: list[str] = []
+        if sdk_stream_data:
+            try:
+                sdk_data = json.loads(sdk_stream_data).get("data", {})
+                for entry in sdk_data.values():
+                    url = (entry.get("main") or {}).get("flv") or (
+                        entry.get("main") or {}
+                    ).get("hls")
+                    if url:
+                        candidates.append(url)
+            except (TypeError, ValueError, AttributeError):
+                pass
+
+        flv_pull_url = stream_url.get("flv_pull_url") or {}
+        if isinstance(flv_pull_url, dict):
+            candidates.extend(flv_pull_url.values())
+        for key in ("hls_pull_url", "rtmp_pull_url"):
+            url = stream_url.get(key)
+            if isinstance(url, str):
+                candidates.append(url)
+
+        for url in candidates:
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                continue
+            try:
+                response = self.http_client.get(
+                    url, stream=True, timeout=(5, 8), allow_redirects=True
+                )
+                try:
+                    if response.status_code != StatusCode.OK:
+                        continue
+                    first_chunk = next(response.iter_content(chunk_size=1), b"")
+                    if first_chunk:
+                        return True
+                finally:
+                    response.close()
+            except Exception:
+                continue
+        return False
+
+    def get_sec_uid(self):
+        """
+        Returns the sec_uid of the authenticated user.
+        """
+        response = self.http_client.get(f"{self.BASE_URL}/foryou")
+
+        sec_uid = re.search('"secUid":"(.*?)",', response.text)
+        if sec_uid:
+            sec_uid = sec_uid.group(1)
+
+        return sec_uid
+
+    def get_user_from_room_id(self, room_id) -> str:
+        """
+        Given a room_id, I get the username
+        """
+        data = self.http_client.get(
+            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+        ).json()
+
+        if "Follow the creator to watch their LIVE" in json.dumps(data):
+            raise UserLiveError(TikTokError.ACCOUNT_PRIVATE_FOLLOW)
+
+        if "This account is private" in data:
+            raise UserLiveError(TikTokError.ACCOUNT_PRIVATE)
+
+        display_id = data.get("data", {}).get("owner", {}).get("display_id")
+        if display_id is None:
+            raise TikTokRecorderError(TikTokError.USERNAME_ERROR)
+
+        return display_id
+
+    def get_room_and_user_from_url(self, live_url: str, depth: int = 0):
+        """Resolve a creator from any TikTok URL: profile, /live, or short link."""
+        response = self.http_client.get(live_url, allow_redirects=False)
+        content = response.text or ""
+        status = response.status_code
+
+        if status == StatusCode.REDIRECT:
+            location = ""
+            try:
+                location = response.headers.get("Location", "")
+            except Exception:
+                pass
+            if location and "tiktok.com" in location and depth < 5:
+                # vm.tiktok.com and region redirects land on the real profile.
+                return self.get_room_and_user_from_url(location, depth + 1)
+            raise UserLiveError(TikTokError.COUNTRY_BLACKLISTED)
+
+        user = None
+        # /live URLs, profile URLs, and URLs with query strings all work.
+        for source in (live_url, content):
+            match = re.search(
+                r"(?:https?://)?(?:www\.|vm\.|vt\.)?tiktok\.com/@([^/?#\s\"'<>]+)",
+                source,
+                re.IGNORECASE,
+            )
+            if match:
+                user = match.group(1).strip("/")
+                break
+
+        if not user and status == StatusCode.MOVED:  # legacy mobile redirect
+            matches = re.findall(r"com/@(.*?)/live", content)
+            if matches:
+                user = matches[0].strip("/")
+
+        if not user:
+            raise LiveNotFound(TikTokError.INVALID_TIKTOK_LIVE_URL)
+
+        return user, self.get_room_id_from_user(user)
+
+    def _old_get_room_id_from_user(self, user: str) -> str:
+        bump("room_lookup_legacy")
+        params = {"uniqueId": user, "giftInfo": "false"}
+
+        response = self.http_client.get(
+            f"{self.EULER_API}/webcast/room_info",
+            params=params,
+            headers={"x-api-key": ""},
+        )
+
+        if response.status_code != 200:
+            raise UserLiveError(TikTokError.ROOM_ID_ERROR)
+
+        data = response.json()
+
+        room_id = data.get("data", {}).get("room_info", {}).get("id")
+        if not room_id:
+            raise UserLiveError(TikTokError.ROOM_ID_ERROR)
+
+        return room_id
+
+    def _get_room_id_from_tiktok_api(self, user: str) -> str | None:
+        """Resolve a live room through TikTok's own user-room endpoints."""
+        bump("room_lookup_tiktok")
+        web_params = {
+            "aid": 1988,
+            "app_language": "en-US",
+            "app_name": "tiktok_web",
+            "browser_language": "en-US",
+            "browser_name": "Mozilla",
+            "browser_online": "true",
+            "browser_platform": "Win32",
+            "browser_version": "5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/136.0.0.0 Safari/537.36",
+            "channel": "tiktok_web",
+            "cookie_enabled": "true",
+            "device_platform": "web_pc",
+            "focus_state": "true",
+            "from_page": "user",
+            "history_len": "4",
+            "is_fullscreen": "false",
+            "is_page_visible": "true",
+            "os": "windows",
+            "priority_region": "US",
+            "region": "US",
+            "user_is_login": "false",
+            "webcast_language": "en",
+            "uniqueId": user,
+            "sourceType": 54,
+        }
+        endpoints = (
+            (self.API_URL, web_params),
+            (
+                f"{self.WEBCAST_URL}/webcast/user/room/",
+                web_params,
+            ),
+        )
+
+        for endpoint, params in endpoints:
+            try:
+                response = self.http_client.get(endpoint, params=params)
+                if response.status_code != StatusCode.OK:
+                    continue
+                data = response.json()
+            except (ValueError, TypeError):
+                continue
+
+            room = data.get("room") or data.get("data") or {}
+            if not isinstance(room, dict):
+                continue
+
+            room_id = (
+                room.get("room_id")
+                or room.get("roomId")
+                or (room.get("room_info") or {}).get("id")
+                or (room.get("room_info") or {}).get("room_id")
+                or (room.get("user") or {}).get("roomId")
+                or (room.get("user") or {}).get("room_id")
+            )
+            if room_id:
+                return str(room_id)
+
+        return None
+
+    def _get_room_id_from_live_page(self, user: str) -> str | None:
+        """Extract a room ID embedded in the creator's public LIVE page."""
+        bump("room_lookup_page")
+        try:
+            response = self.http_client.get(f"{self.BASE_URL}/@{user}/live")
+        except Exception:
+            return None
+
+        if response.status_code != StatusCode.OK:
+            return None
+
+        content = response.text
+        patterns = (
+            r'"roomId"\s*:\s*"(\d+)"',
+            r'"room_id"\s*:\s*"(\d+)"',
+            r'"roomId"\s*:\s*(\d+)',
+            r'"room_id"\s*:\s*(\d+)',
+        )
+        for pattern in patterns:
+            match = re.search(pattern, content)
+            if match:
+                return match.group(1)
+        return None
+
+    def _tikrec_get_room_id_signed_url(self, user: str) -> str:
+        bump("tikrec")
+        try:
+            response = self.http_client.get(
+                f"{self.TIKREC_API}/tiktok/room/api/sign",
+                params={"unique_id": user},
+                timeout=(5, 10),
+            )
+            response.raise_for_status()
+        except Exception as e:
+            raise TikRecUnavailableError(
+                f"tikrec signing service is unreachable: {e}"
+            ) from e
+
+        try:
+            data = response.json()
+        except ValueError as e:
+            raise TikRecUnavailableError(
+                "tikrec signing service returned an invalid response "
+                "(expected JSON, got something else — the service may be down)."
+            ) from e
+
+        signed_path = data.get("signed_path")
+        if not signed_path:
+            raise TikRecUnavailableError(
+                "tikrec signing service did not return a signed_path "
+                "(the service may be down or overloaded)."
+            )
+
+        return f"{self.BASE_URL}{signed_path}"
+
+    def _legacy_room_id(self, user: str) -> str | None:
+        """Live-page scrape, then the unsigned legacy room API."""
+        room_id = self._get_room_id_from_live_page(user)
+        if room_id:
+            return room_id
+        return self._old_get_room_id_from_user(user)
+
+    def get_room_id_from_user(self, user: str) -> str | None:
+        """Given a username, get the room_id.
+
+        The third-party tikrec signer is optional: when disabled (or down) we
+        fall back entirely to TikTok's own endpoints and the live page.
+        """
+        room_id = self._get_room_id_from_tiktok_api(user)
+        if room_id:
+            return room_id
+
+        if self.use_tikrec:
+            try:
+                signed_url = self._tikrec_get_room_id_signed_url(user)
+            except TikRecUnavailableError as e:
+                logger.warning(
+                    f"[!] tikrec is unavailable ({e}). "
+                    "Falling back to unsigned API — recording continues but may be less reliable."
+                )
+                return self._legacy_room_id(user)
+
+            response = self.http_client.get(signed_url)
+            content = response.text
+
+            if not content or "Please wait" in content:
+                logger.warning(
+                    "[!] TikTok/TikRec room lookup was challenged; "
+                    "falling back to the legacy room API."
+                )
+                return self._legacy_room_id(user)
+
+            try:
+                data = response.json()
+            except ValueError:
+                return self._legacy_room_id(user)
+
+            room_id = (data.get("data") or {}).get("user", {}).get("roomId")
+            if room_id:
+                return str(room_id)
+
+        return self._legacy_room_id(user)
+
+    def get_followers_list(self, sec_uid) -> list:
+        """
+        Returns all followers for the authenticated user by paginating
+        """
+        followers = []
+        cursor = 0
+        has_more = True
+
+        ms_token = self.http_client.get(
+            f"{self.BASE_URL}/api/user/list/?"
+            "WebIdLastTime=1747672102&aid=1988&app_language=it-IT&app_name=tiktok_web&"
+            "browser_language=it-IT&browser_name=Mozilla&browser_online=true&"
+            "browser_platform=Linux%20x86_64&"
+            "browser_version=5.0%20%28X11%3B%20Linux%20x86_64%29%20AppleWebKit%2F537.36%20%28KHTML%2C%20like%20Gecko%29%20Chrome%2F140.0.0.0%20Safari%2F537.36&"
+            "channel=tiktok_web&cookie_enabled=true&count=5&data_collection_enabled=true&"
+            f"device_id={self.device_id}&device_platform=web_pc&focus_state=true&"
+            "from_page=user&history_len=3&is_fullscreen=false&is_page_visible=true&"
+            "maxCursor=0&minCursor=0&odinId=7246312836442604570&os=linux&priority_region=IT&"
+            "referer=&region=IT&root_referer=https%3A%2F%2Fwww.tiktok.com%2Flive&scene=21&"
+            "screen_height=1080&screen_width=1920&tz_name=Europe%2FRome&user_is_login=true&"
+            "verifyFp=verify_mh4yf0uq_rdjp1Xwt_OoTk_4Jrf_AS8H_sp31opbnJFre&webcast_language=it-IT&"
+            "msToken=GphHoLvRR4QxA5AWVwDkrs3AbumoK5H8toE8LVHtj6cce3ToGdXhMfvDWzOXG-0GXUWoaGVHrwGNA4k_NnjuFFnHgv2S5eMjsvtkAhwMPa13xLmvP7tumx0KreFjPwTNnOj-BvAkPdO5Zrev3hoFBD9lHVo=&X-Bogus=&X-Gnarly="
+        ).cookies["msToken"]
+
+        while has_more:
+            url = (
+                "https://www.tiktok.com/api/user/list/?"
+                "WebIdLastTime=1747672102&aid=1988&app_language=it-IT&app_name=tiktok_web"
+                "&browser_language=it-IT&browser_name=Mozilla&browser_online=true"
+                "&browser_platform=Linux%20x86_64&browser_version=5.0%20%28X11%3B%20Linux%20x86_64%29%20AppleWebKit%2F537.36%20%28KHTML%2C%20like%20Gecko%29%20Chrome%2F140.0.0.0%20Safari%2F537.36&channel=tiktok_web&"
+                f"cookie_enabled=true&count=5&data_collection_enabled=true&device_id={self.device_id}"
+                "&device_platform=web_pc&focus_state=true&from_page=user&history_len=3&"
+                f"is_fullscreen=false&is_page_visible=true&maxCursor={cursor}&minCursor={cursor}&"
+                "odinId=7246312836442604570&os=linux&priority_region=IT&referer=&"
+                "region=IT&scene=21&screen_height=1080&screen_width=1920"
+                "&tz_name=Europe%2FRome&user_is_login=true&"
+                f"secUid={sec_uid}&verifyFp=verify_mh4yf0uq_rdjp1Xwt_OoTk_4Jrf_AS8H_sp31opbnJFre&"
+                f"webcast_language=it-IT&msToken={ms_token}&X-Bogus=&X-Gnarly="
+            )
+
+            response = self.http_client.get(url)
+
+            if response.status_code != StatusCode.OK:
+                raise TikTokRecorderError("Failed to retrieve followers list.")
+
+            if not response.content:
+                raise TikTokRecorderError("Empty response from TikTok followers API.")
+
+            data = response.json()
+            user_list = data.get("userList", [])
+
+            for user in user_list:
+                username = user.get("user", {}).get("uniqueId")
+                if username:
+                    followers.append(username)
+
+            has_more = data.get("hasMore", False)
+            new_cursor = data.get("minCursor", 0)
+
+            if new_cursor == cursor:
+                break
+
+            cursor = new_cursor
+
+        if not followers:
+            raise TikTokRecorderError("Followers list is empty.")
+
+        return followers
+
+    def _get_stream_url_from_page(self, user: str) -> str | None:
+        """
+        Fallback: fetch the live page HTML and extract the stream URL directly.
+        Used when the webcast API returns status code 4003110 (WAF/access restriction).
+        """
+        try:
+            live_page_url = f"{self.BASE_URL}/@{user}/live"
+            response = self.http_client.get(live_page_url)
+            content = response.text
+
+            flv_matches = re.findall(r'https?://[^\s"\'<>]+\.flv[^\s"\'<>]*', content)
+            if flv_matches:
+                # Prefer original (_or4) or SD quality
+                for url in flv_matches:
+                    url = html.unescape(url.rstrip("\\"))
+                    if "_or4" in url or "_sd" in url:
+                        logger.info(f"Found stream URL from page: {url[:80]}...")
+                        return url
+                return html.unescape(flv_matches[0].rstrip("\\"))
+
+            hls_matches = re.findall(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', content)
+            if hls_matches:
+                return html.unescape(hls_matches[0].rstrip("\\"))
+
+            return None
+        except Exception as e:
+            logger.warning(f"Failed to extract stream URL from page: {e}")
+            return None
+
+    def get_live_urls(self, room_id: str, user: str = None) -> list[str]:
+        """Return candidate CDN URLs (flv or m3u8) from a single room/info call.
+
+        If the API returns status code 4003110 and a username is provided,
+        falls back to scraping the live page directly.
+        """
+        try:
+            data = self._room_info_payload(room_id)
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+
+        if "This account is private" in data:
+            raise UserLiveError(TikTokError.ACCOUNT_PRIVATE)
+
+        status_code = data.get("status_code", 0)
+        if status_code == 4003110:
+            if user:
+                logger.info(
+                    "API blocked by WAF (4003110). Trying fallback: extract stream URL from live page..."
+                )
+                fallback_url = self._get_stream_url_from_page(user)
+                if fallback_url:
+                    return [fallback_url]
+            raise UserLiveError(TikTokError.LIVE_RESTRICTION)
+
+        room_data = data.get("data") or {}
+        room_status = room_data.get("status")
+        if room_status is not None and str(room_status) != "2":
+            raise UserLiveError(TikTokError.USER_NOT_CURRENTLY_LIVE)
+
+        streams = self.parse_room_streams(data)
+        if not streams:
+            logger.warning("No stream URLs found in room info.")
+            return []
+        return [s["url"] for s in streams]
+
+    def get_live_url(self, room_id: str, user: str = None) -> str | None:
+        """Return the first candidate CDN URL for the streaming."""
+        live_urls = self.get_live_urls(room_id, user=user)
+        if live_urls:
+            return live_urls[0]
+        return None
+
+    def get_live_url_candidates(self, room_id: str, user: str = None) -> list[str]:
+        """Return candidate CDN URLs for the streaming."""
+        return self.get_live_urls(room_id, user=user)
+
+    def download_live_stream(self, live_url: str):
+        """Generator that yields stream chunks, with a bounded read timeout."""
+        stream = self._http_client_stream.get(live_url, stream=True, timeout=(10, 30))
+        try:
+            stream.raise_for_status()
+            for chunk in stream.iter_content(chunk_size=4096):
+                if chunk:
+                    yield chunk
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
