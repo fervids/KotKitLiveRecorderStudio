@@ -3,28 +3,42 @@
 Browsers cannot play TikTok FLV directly (no CORS + no FLV support), so we
 resolve the CDN URLs server-side and proxy the bytes through localhost.
 HLS playlists are rewritten so every segment also goes through the proxy.
+Media requests deliberately use one long-lived plain ``requests`` session:
+no impersonation, no pacing and no browser fetch metadata for CDN assets.
 """
 from __future__ import annotations
 
 import re
+import threading
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
 
-_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0.6478.127 Safari/537.36"
-)
+try:
+    from http_utils.fingerprint import BrowserProfile, KIND_MEDIA, is_tiktok_host
+except ImportError:  # pragma: no cover - standalone launch without src on path
+    import sys
+    from pathlib import Path
 
-_HEADERS = {
-    "User-Agent": _UA,
-    "Accept": "*/*",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.tiktok.com/",
-    "Origin": "https://www.tiktok.com",
-}
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from http_utils.fingerprint import BrowserProfile, KIND_MEDIA, is_tiktok_host
+
+_MEDIA_PROFILE = BrowserProfile()
+
+# Kept for callers that imported these constants before the shared profile.
+_UA = _MEDIA_PROFILE.user_agent()
+_HEADERS = _MEDIA_PROFILE.full_headers(KIND_MEDIA)
 
 _ALLOWED_HOST_PARTS = ("tiktok", "ibytedtos", "byteoversea", "ttlivecdn", "tiktokcdn")
+
+_FLV_TIMEOUT = (10, 30)
+_PLAYLIST_TIMEOUT = 15
+_COOKIE_DOMAIN = ".tiktok.com"
+
+# One long-lived session per (proxy, device, cookies) configuration instead of
+# a fresh session (and TCP/TLS handshake) for every playlist or media chunk.
+_MEDIA_SESSIONS: dict[tuple, requests.Session] = {}
+_MEDIA_SESSION_LOCK = threading.Lock()
 
 
 def _allowed(url: str) -> bool:
@@ -35,19 +49,51 @@ def _allowed(url: str) -> bool:
         return False
 
 
-def _session(cookies: dict | None = None, device_id: str | None = None, proxy: str | None = None) -> requests.Session:
-    s = requests.Session()
-    s.headers.update(_HEADERS)
-    if proxy:
-        s.proxies.update({"http": proxy, "https": proxy})
-    if cookies:
+def _cookie_items(cookies) -> tuple:
+    """Stable cookie fingerprint, usable as part of a session cache key."""
+    if not cookies:
+        return ()
+    if hasattr(cookies, "items"):
         try:
-            s.cookies.update(cookies)
+            return tuple(sorted((str(k), str(v)) for k, v in cookies.items()))
         except Exception:
             pass
-    if device_id:
-        s.headers["X-Device-Id"] = str(device_id)
-    return s
+    try:
+        return tuple(sorted((str(c.name), str(c.value)) for c in cookies))
+    except Exception:
+        return ()
+
+
+def _session(cookies: dict | None = None, device_id: str | None = None, proxy: str | None = None) -> requests.Session:
+    key = (proxy or "", str(device_id or ""), _cookie_items(cookies))
+    with _MEDIA_SESSION_LOCK:
+        session = _MEDIA_SESSIONS.get(key)
+        if session is None:
+            session = requests.Session()
+            session.headers.update(_HEADERS)
+            if proxy:
+                session.proxies.update({"http": proxy, "https": proxy})
+            _MEDIA_SESSIONS[key] = session
+
+        # Cookies live in the jar with an explicit TikTok domain. requests
+        # enforces that scope, so CDN assets never receive them.
+        for name, value in key[2]:
+            try:
+                session.cookies.set(name, value, domain=_COOKIE_DOMAIN, path="/")
+            except (AttributeError, TypeError):
+                try:
+                    session.cookies.update({name: value})
+                except Exception:
+                    pass
+    return session
+
+
+def _request_headers(url: str, device_id: str | None = None) -> dict:
+    """Media identity from the shared profile; device id only for TikTok."""
+    headers = _MEDIA_PROFILE.headers_for(KIND_MEDIA, url=url)
+    if device_id and is_tiktok_host(url):
+        headers["X-Device-Id"] = str(device_id)
+    return headers
 
 
 def _api(cookies=None, proxy=None, device_id=None, use_tikrec: bool = True):
@@ -138,7 +184,12 @@ def pipe_flv(
     s = _session(cookies, device_id, proxy)
     normalizer = FlvTimestampNormalizer(on_splice=on_splice) if normalize else None
     try:
-        with s.get(url, stream=True, timeout=(10, 30)) as r:
+        with s.get(
+            url,
+            stream=True,
+            timeout=_FLV_TIMEOUT,
+            headers=_request_headers(url, device_id),
+        ) as r:
             r.raise_for_status()
             for chunk in r.iter_content(chunk_size=64 * 1024):
                 if should_stop and should_stop():
@@ -152,25 +203,18 @@ def pipe_flv(
                             write(fixed)
     except Exception:
         return
-    finally:
-        try:
-            s.close()
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------- HLS proxy
 def fetch_playlist(url: str, name: str, q: int, cookies=None, device_id=None, proxy=None) -> str:
     s = _session(cookies, device_id, proxy)
-    try:
-        r = s.get(url, timeout=15)
-        r.raise_for_status()
-        text = r.text
-    finally:
-        try:
-            s.close()
-        except Exception:
-            pass
+    r = s.get(
+        url,
+        timeout=_PLAYLIST_TIMEOUT,
+        headers=_request_headers(url, device_id),
+    )
+    r.raise_for_status()
+    text = r.text
 
     def proxied(target: str) -> str:
         absolute = urljoin(url, target)
@@ -200,7 +244,12 @@ def pipe_asset(url: str, write, cookies=None, device_id=None, should_stop=None, 
         return
     s = _session(cookies, device_id, proxy)
     try:
-        with s.get(url, stream=True, timeout=(10, 30)) as r:
+        with s.get(
+            url,
+            stream=True,
+            timeout=_FLV_TIMEOUT,
+            headers=_request_headers(url, device_id),
+        ) as r:
             r.raise_for_status()
             for chunk in r.iter_content(chunk_size=64 * 1024):
                 if should_stop and should_stop():
@@ -209,8 +258,3 @@ def pipe_asset(url: str, write, cookies=None, device_id=None, should_stop=None, 
                     write(chunk)
     except Exception:
         return
-    finally:
-        try:
-            s.close()
-        except Exception:
-            pass

@@ -36,6 +36,78 @@ def _json_bytes(obj) -> bytes:
     return json.dumps(obj, default=str).encode("utf-8")
 
 
+# ---- Human-like request settings -------------------------------------------
+# Validation rules for the settings exposed by the "Human-like requests" card.
+# All of these have sane defaults registered in state.DEFAULT_SETTINGS, so
+# existing users see no behaviour change unless they explicitly opt in.
+_HUMAN_KEYS = (
+    "fingerprint_profile", "locale", "http2_enabled", "tls_version",
+    "request_timeout_s", "min_request_gap_ms", "gap_jitter_ms",
+    "jitter_profile", "jitter_cv", "jitter_min_s", "jitter_max_s",
+    "phase_spread", "scheduler_tick_s", "respect_retry_after",
+    "adaptive_enabled", "max_detect_delay_s", "human_window_enabled",
+)
+_HUMAN_CHOICES = {
+    "fingerprint_profile": ("chrome136",),
+    "tls_version": ("auto", "1.2", "1.3"),
+    "jitter_profile": ("lognormal", "uniform"),
+}
+_HUMAN_NUMBERS = {
+    # key: (minimum, maximum, must be an integer)
+    "request_timeout_s": (1, 120, False),
+    "min_request_gap_ms": (0, 5000, True),
+    "gap_jitter_ms": (0, 5000, True),
+    "jitter_cv": (0, 2, False),
+    "jitter_min_s": (0, 300, False),
+    "jitter_max_s": (0, 3600, False),
+    "scheduler_tick_s": (1, 120, True),
+    "max_detect_delay_s": (65, 600, False),
+}
+_HUMAN_BOOLS = (
+    "http2_enabled", "phase_spread", "respect_retry_after",
+    "adaptive_enabled", "human_window_enabled",
+)
+_LOCALE_RE = re.compile(r"^[A-Za-z]{2}-[A-Za-z]{2}$")
+
+
+def _validate_human_settings(data: dict, settings: dict) -> str | None:
+    """Validate/normalise new request settings found in an incoming payload.
+
+    Returns an error message when a value is invalid, otherwise ``None``.
+    Numeric values are coerced in place on ``data`` so the normal settings
+    loop stores canonical ints/floats. Only keys actually supplied are
+    checked; cross-field checks fall back to the current (defaulted) values.
+    """
+    for key, value in list(data.items()):
+        if key in _HUMAN_CHOICES:
+            choices = _HUMAN_CHOICES[key]
+            if not isinstance(value, str) or value not in choices:
+                return f"{key} must be one of: {', '.join(choices)}"
+        elif key == "locale":
+            if not isinstance(value, str) or not _LOCALE_RE.fullmatch(value):
+                return "locale must be in xx-YY format (e.g. en-US)"
+        elif key in _HUMAN_NUMBERS:
+            low, high, integer = _HUMAN_NUMBERS[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                return f"{key} must be a number"
+            try:
+                number = int(value) if integer else float(value)
+            except (TypeError, ValueError):
+                return f"{key} must be a number"
+            if not (low <= number <= high):
+                return f"{key} must be between {low} and {high}"
+            data[key] = number
+        elif key in _HUMAN_BOOLS:
+            if not isinstance(value, bool):
+                return f"{key} must be a boolean"
+    if "jitter_max_s" in data or "jitter_min_s" in data:
+        max_s = data.get("jitter_max_s", settings.get("jitter_max_s", 25))
+        min_s = data.get("jitter_min_s", settings.get("jitter_min_s", 3))
+        if max_s < min_s:
+            return "jitter_max_s must be greater than or equal to jitter_min_s"
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "TikTokRecorderUI"
@@ -326,6 +398,13 @@ class Handler(BaseHTTPRequestHandler):
                         "full_checks": counts.get("checks_full", 0),
                         "skipped_checks": saved,
                         "estimated_saved": saved,
+                        # Human-like request derived values (sourced from
+                        # request_metrics.snapshot(), which keeps its existing
+                        # counter keys intact).
+                        "rate_limit_hits": counts.get("rate_limit_hits", 0),
+                        "p95_latency_ms": counts.get("p95_latency_ms", 0),
+                        "adaptive_factor": counts.get("adaptive_factor", 1.0),
+                        "outcome_count": counts.get("outcome_count", 0),
                     }
                 )
             if path == "/api/cookie-profiles":
@@ -578,13 +657,16 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/api/settings":
             data = self._body()
+            error = _validate_human_settings(data, STATE.settings)
+            if error:
+                return self._error(error)
             bool_keys = (
                 "auto_record", "notify_all_live", "telegram", "use_tikrec",
                 "notify_on_live", "notify_on_start", "notify_on_finish",
                 "notify_on_error", "notify_sound", "rate_saver",
             )
             for k, v in data.items():
-                if k in STATE.settings:
+                if k in STATE.settings or k in _HUMAN_KEYS:
                     if k in bool_keys and not isinstance(v, bool):
                         v = str(v).lower() in ("1", "true", "yes", "on")
                     STATE.settings[k] = v

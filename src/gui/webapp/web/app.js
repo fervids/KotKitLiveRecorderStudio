@@ -1527,6 +1527,10 @@ async function loadRequestStats() {
       ["Room lookups", (counts.room_lookup_tiktok || 0) + (counts.room_lookup_legacy || 0) + (counts.room_lookup_page || 0), ""],
       ["CDN probes", counts.cdn_probe || 0, ""],
       ["tikrec calls", counts.tikrec || 0, ""],
+      ["Rate-limit hits", data.rate_limit_hits || 0, ""],
+      ["p95 latency (ms)", Math.round(data.p95_latency_ms || 0), ""],
+      ["Adaptive factor", data.adaptive_factor ?? 1, ""],
+      ["Outcomes tracked", data.outcome_count || 0, ""],
     ];
     grid.innerHTML = cells
       .map(([label, value, cls]) => `<div class="request-cell ${cls}"><span>${esc(label)}</span><strong>${fmtNum(value)}</strong></div>`)
@@ -1636,8 +1640,32 @@ function fillSettings() {
   $("#setDuration").value = Math.round((s.max_recording_seconds || 0) / 60);
   $("#setMinFree").value = s.min_free_gb ?? 5;
   $("#setRetention").value = s.retention_days ?? 0;
+  // Human-like requests (graceful defaults when a key is absent).
+  $("#setFingerprintProfile").value = s.fingerprint_profile || "chrome136";
+  $("#setLocale").value = s.locale || "en-US";
+  $("#setHttp2").checked = s.http2_enabled !== false;
+  $("#setTlsVersion").value = s.tls_version || "auto";
+  $("#setTimeoutS").value = s.request_timeout_s ?? 15;
+  $("#setMinGapMs").value = s.min_request_gap_ms ?? 500;
+  $("#setGapJitterMs").value = s.gap_jitter_ms ?? 700;
+  $("#setJitterProfile").value = s.jitter_profile || "lognormal";
+  $("#setJitterCv").value = s.jitter_cv ?? 0.35;
+  $("#setJitterMinS").value = s.jitter_min_s ?? 3;
+  $("#setJitterMaxS").value = s.jitter_max_s ?? 25;
+  $("#setPhaseSpread").checked = s.phase_spread !== false;
+  $("#setSchedulerTick").value = s.scheduler_tick_s ?? 10;
+  $("#setRespectRetryAfter").checked = s.respect_retry_after !== false;
+  $("#setAdaptive").checked = s.adaptive_enabled !== false;
+  $("#setMaxDetectDelay").value = s.max_detect_delay_s ?? 120;
+  $("#setHumanWindow").checked = !!s.human_window_enabled;
   $("#setTheme").value = s.theme || "dark";
   document.body.dataset.theme = s.theme || "dark";
+}
+
+function _numValue(id, fallback, lo, hi) {
+  const raw = Number($(id).value);
+  const n = Number.isFinite(raw) ? raw : fallback;
+  return Math.max(lo, Math.min(hi, n));
 }
 
 async function saveSettings() {
@@ -1648,6 +1676,7 @@ async function saveSettings() {
   ) {
     await Notification.requestPermission();
   }
+  const jitterMin = _numValue("#setJitterMinS", 3, 0, 300);
   const payload = {
     output_dir: $("#setOutput").value.trim(),
     ffmpeg_path: $("#setFfmpeg").value.trim() || "ffmpeg",
@@ -1672,6 +1701,23 @@ async function saveSettings() {
     max_recording_seconds: Math.max(0, Number($("#setDuration").value) || 0) * 60,
     min_free_gb: Math.max(0, Number($("#setMinFree").value) || 0),
     retention_days: Math.max(0, Number($("#setRetention").value) || 0),
+    fingerprint_profile: $("#setFingerprintProfile").value || "chrome136",
+    locale: ($("#setLocale").value || "en-US").trim() || "en-US",
+    http2_enabled: $("#setHttp2").checked,
+    tls_version: $("#setTlsVersion").value || "auto",
+    request_timeout_s: _numValue("#setTimeoutS", 15, 1, 120),
+    min_request_gap_ms: Math.round(_numValue("#setMinGapMs", 500, 0, 5000)),
+    gap_jitter_ms: Math.round(_numValue("#setGapJitterMs", 700, 0, 5000)),
+    jitter_profile: $("#setJitterProfile").value || "lognormal",
+    jitter_cv: _numValue("#setJitterCv", 0.35, 0, 2),
+    jitter_min_s: jitterMin,
+    jitter_max_s: Math.max(jitterMin, _numValue("#setJitterMaxS", 25, 0, 3600)),
+    phase_spread: $("#setPhaseSpread").checked,
+    scheduler_tick_s: Math.round(_numValue("#setSchedulerTick", 10, 1, 120)),
+    respect_retry_after: $("#setRespectRetryAfter").checked,
+    adaptive_enabled: $("#setAdaptive").checked,
+    max_detect_delay_s: _numValue("#setMaxDetectDelay", 120, 65, 600),
+    human_window_enabled: $("#setHumanWindow").checked,
     theme: $("#setTheme").value === "light" ? "light" : "dark",
   };
   try {
@@ -2096,6 +2142,23 @@ $("#resetSettings").addEventListener("click", async () => {
   $("#setDuration").value = 0;
   $("#setMinFree").value = 5;
   $("#setRetention").value = 0;
+  $("#setFingerprintProfile").value = "chrome136";
+  $("#setLocale").value = "en-US";
+  $("#setHttp2").checked = true;
+  $("#setTlsVersion").value = "auto";
+  $("#setTimeoutS").value = 15;
+  $("#setMinGapMs").value = 500;
+  $("#setGapJitterMs").value = 700;
+  $("#setJitterProfile").value = "lognormal";
+  $("#setJitterCv").value = 0.35;
+  $("#setJitterMinS").value = 3;
+  $("#setJitterMaxS").value = 25;
+  $("#setPhaseSpread").checked = true;
+  $("#setSchedulerTick").value = 10;
+  $("#setRespectRetryAfter").checked = true;
+  $("#setAdaptive").checked = true;
+  $("#setMaxDetectDelay").value = 120;
+  $("#setHumanWindow").checked = false;
   $("#setTheme").value = "dark";
   await saveSettings();
 });

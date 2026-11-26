@@ -114,5 +114,50 @@ class StatsExportTests(unittest.TestCase):
             httpd.server_close()
 
 
+class LegacyMetricsKeysTests(unittest.TestCase):
+    """New outcome counters must not displace the legacy bump() keys."""
+
+    LEGACY_KEYS = (
+        "room_info",
+        "check_alive_batch",
+        "cdn_probe",
+        "room_lookup_legacy",
+        "room_lookup_tiktok",
+        "room_lookup_page",
+        "tikrec",
+        "checks_full",
+        "batch_offline",
+        "batch_full_sweep",
+        "batch_skipped_recording",
+        "batch_skipped_scheduled",
+        "batch_candidates",
+        "batch_skipped",
+    )
+
+    def setUp(self):
+        reset()
+
+    def tearDown(self):
+        reset()
+
+    def test_snapshot_keeps_legacy_keys_after_outcome_keys_added(self):
+        for key in self.LEGACY_KEYS:
+            bump(key)
+
+        try:
+            from utils.request_metrics import record_outcome
+        except ImportError:
+            record_outcome = None
+        if record_outcome is not None:
+            record_outcome("api", 429, 120, retry_after=1)
+
+        snap = snapshot()
+        for key in self.LEGACY_KEYS:
+            self.assertEqual(snap.get(key), 1, key)
+        if record_outcome is not None:
+            for key in ("rate_limit_hits", "p95_latency_ms", "adaptive_factor", "outcome_count"):
+                self.assertIn(key, snap)
+
+
 if __name__ == "__main__":
     unittest.main()

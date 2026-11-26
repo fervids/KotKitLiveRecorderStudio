@@ -16,10 +16,16 @@ from utils.enums import Mode, Error, TimeOut, TikTokError
 class TikTokRecorder:
     def __init__(self, config: RecorderConfig):
         self.use_tikrec = bool(getattr(config, "use_tikrec", True))
+        # Optional browser identity/pacing settings from config are passed on
+        # to the single HttpClient owned by TikTokAPI.
+        self._profile = getattr(config, "profile", None)
+        self._pacing = getattr(config, "pacing", None)
         self.tiktok = TikTokAPI(
             proxy=config.proxy,
             cookies=config.cookies,
             use_tikrec=self.use_tikrec,
+            profile=self._profile,
+            pacing=self._pacing,
         )
 
         self.url = config.url
@@ -73,6 +79,8 @@ class TikTokRecorder:
                 proxy=None,
                 cookies=self._cookies,
                 use_tikrec=self.use_tikrec,
+                profile=self._profile,
+                pacing=self._pacing,
             )
 
     def run(self):

@@ -22,6 +22,48 @@ from utils.notifier import notify_async
 from utils.encoder import resolve_encoder, encoder_args
 from utils.request_metrics import bump
 
+# Politeness helpers are optional during staged rollout: keep the app working
+# (and old settings files loadable) even if a helper module is not present.
+try:
+    from http_utils.pacing import PacingPolicy, RequestPacer
+except ImportError:
+    PacingPolicy = None
+    RequestPacer = None
+
+try:
+    from http_utils.fingerprint import BrowserProfile
+except ImportError:
+    BrowserProfile = None
+
+
+class _PacedLiveInfoFetcher(LiveInfoFetcher):
+    """Live-info fetcher whose API client shares the app's identity and pacer."""
+
+    def __init__(self, *args, profile=None, pacing=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._shared_profile = profile
+        self._shared_pacing = pacing
+
+    def _api(self):
+        from core.tiktok_api import TikTokAPI
+
+        kwargs = dict(
+            proxy=self.proxy or None,
+            cookies=self.cookies or None,
+            device_id=self.device_id,
+            use_tikrec=self.use_tikrec,
+        )
+        extras = {}
+        if self._shared_profile is not None:
+            extras["profile"] = self._shared_profile
+        if self._shared_pacing is not None:
+            extras["pacing"] = self._shared_pacing
+        try:
+            return TikTokAPI(**kwargs, **extras)
+        except TypeError:
+            return TikTokAPI(**kwargs)
+
+
 ROOT = Path(__file__).resolve().parents[3]
 STATE_PATH = ROOT / "gui_state.json"
 COOKIES_PATH = ROOT / "src" / "cookies.json"
@@ -53,7 +95,129 @@ DEFAULT_SETTINGS = {
     "encoder": "auto",
     "rate_saver": True,
     "offline_backoff_max": 900,
+    # Humanised pacing / browser identity. Conservative defaults only slow
+    # requests down; they never bypass a server-side limit or challenge.
+    "fingerprint_profile": "chrome136",
+    "locale": "en-US",
+    "http2_enabled": True,
+    "tls_version": "auto",
+    "request_timeout_s": 15,
+    "min_request_gap_ms": 500,
+    "gap_jitter_ms": 700,
+    "jitter_profile": "lognormal",
+    "jitter_cv": 0.35,
+    "jitter_min_s": 3,
+    "jitter_max_s": 25,
+    "phase_spread": True,
+    "scheduler_tick_s": 10,
+    "respect_retry_after": True,
+    "adaptive_enabled": True,
+    "max_detect_delay_s": 120,
+    "human_window_enabled": False,
 }
+
+
+# Only these keys take part in the cached pacer/profile identity, so ordinary
+# settings (output dir, theme, …) never rebuild a shared pacing object.
+_PACING_KEYS = (
+    "min_request_gap_ms", "gap_jitter_ms", "jitter_profile", "jitter_cv",
+    "jitter_min_s", "jitter_max_s", "respect_retry_after", "adaptive_enabled",
+    "max_detect_delay_s", "human_window_enabled", "phase_spread",
+    "scheduler_tick_s",
+)
+_FINGERPRINT_KEYS = ("fingerprint_profile", "locale", "http2_enabled", "tls_version")
+
+_PACER_CACHE: dict = {}
+_PROFILE_CACHE: dict = {}
+_PACING_LOCK = threading.Lock()
+
+
+def _number(value, default):
+    """Coerce a setting to float, tolerating None/blank/garbage values."""
+    try:
+        if value is None or value == "":
+            return float(default)
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _integer(value, default):
+    try:
+        if value is None or value == "":
+            return int(default)
+        return int(value)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _settings_signature(settings: dict, keys) -> tuple:
+    return tuple((key, str(settings.get(key))) for key in keys)
+
+
+def _build_pacer(settings: dict):
+    if RequestPacer is None:
+        return None
+    kwargs = dict(
+        enabled=True,
+        min_gap_ms=max(0, _integer(settings.get("min_request_gap_ms"), 500)),
+        gap_jitter_ms=max(0, _integer(settings.get("gap_jitter_ms"), 700)),
+        jitter_profile=str(settings.get("jitter_profile") or "lognormal"),
+        jitter_cv=max(0.0, _number(settings.get("jitter_cv"), 0.35)),
+        jitter_min_s=max(0.0, _number(settings.get("jitter_min_s"), 3.0)),
+        jitter_max_s=max(0.0, _number(settings.get("jitter_max_s"), 25.0)),
+        respect_retry_after=bool(settings.get("respect_retry_after", True)),
+        adaptive_enabled=bool(settings.get("adaptive_enabled", True)),
+        max_detect_delay_s=max(65.0, _number(settings.get("max_detect_delay_s"), 120.0)),
+        human_window_enabled=bool(settings.get("human_window_enabled", False)),
+    )
+    try:
+        return RequestPacer(PacingPolicy(**kwargs))
+    except TypeError:
+        # An older/newer helper signature must not break the app.
+        try:
+            return RequestPacer()
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _build_profile(settings: dict):
+    if BrowserProfile is None:
+        return None
+    name = str(settings.get("fingerprint_profile") or "chrome136")
+    version = name[6:] if name.lower().startswith("chrome") else name
+    version = version or "136"
+    kwargs = dict(
+        version=version,
+        locale=str(settings.get("locale") or "en-US"),
+        impersonate=f"chrome{version}",
+        http2_enabled=bool(settings.get("http2_enabled", True)),
+        tls_version=str(settings.get("tls_version") or "auto"),
+        device_id=None,
+    )
+    try:
+        return BrowserProfile(**kwargs)
+    except TypeError:
+        try:
+            return BrowserProfile()
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _cached(cache: dict, key: tuple, factory):
+    with _PACING_LOCK:
+        value = cache.get(key)
+        if value is None:
+            value = factory()
+            cache[key] = value
+            if len(cache) > 8:
+                cache.clear()
+                cache[key] = value
+        return value
 
 
 _COOKIE_CACHE: tuple | None = None
@@ -267,6 +431,91 @@ class AppState:
         self._load()
         self._start_watcher()
 
+    # ------------------------------------------------------- pacing / identity
+    def _pacer(self):
+        """One process-wide pacer, rebuilt only when pacing settings change."""
+        return _cached(
+            _PACER_CACHE, _settings_signature(self.settings, _PACING_KEYS),
+            lambda: _build_pacer(self.settings),
+        )
+
+    def _profile(self):
+        """One process-wide browser profile for every outbound client."""
+        return _cached(
+            _PROFILE_CACHE, _settings_signature(self.settings, _FINGERPRINT_KEYS),
+            lambda: _build_profile(self.settings),
+        )
+
+    def _api_extras(self) -> dict:
+        """Optional kwargs for newer TikTokAPI/LiveInfoFetcher signatures."""
+        extras = {}
+        profile = self._profile()
+        if profile is not None:
+            extras["profile"] = profile
+        pacer = self._pacer()
+        if pacer is not None:
+            extras["pacing"] = pacer
+        return extras
+
+    def _live_fetcher(self, **kwargs):
+        return _PacedLiveInfoFetcher(**kwargs, **self._api_extras())
+
+    def _poll_interval(self) -> int:
+        try:
+            return max(65, int(self.settings.get("poll_interval", 90) or 90))
+        except (TypeError, ValueError):
+            return 65
+
+    def _max_detect_delay(self) -> float:
+        return max(65.0, _number(self.settings.get("max_detect_delay_s"), 120.0))
+
+    def _phase_offset(self, name: str) -> float:
+        """Stable [0,1) offset so accounts don't poll on wall-clock boundaries."""
+        pacer = self._pacer()
+        if pacer is not None:
+            try:
+                return float(pacer.phase_offset(name)) % 1.0
+            except Exception:
+                pass
+        digest = hashlib.sha256(str(name).encode("utf-8", "replace")).digest()
+        return int.from_bytes(digest[:8], "big") / float(1 << 64)
+
+    def _ensure_initial_phases(self):
+        """Give newly seen accounts a random phase within one poll interval."""
+        if not self.settings.get("phase_spread", True):
+            return
+        with self.lock:
+            interval = self._poll_interval()
+            now = time.time()
+            for name in self.order:
+                if name in self.accounts and self._next_check.get(name, 0) <= 0:
+                    self._next_check[name] = now + self._phase_offset(name) * interval
+
+    def _paced_delay(self, delay, acc: dict) -> float:
+        """Apply pacer jitter while preserving the floor and offline multipliers.
+
+        ``next_delay`` clamps to its (short) jitter window, so when the caller's
+        base is longer we use the pacer result as an *additional* jitter rather
+        than letting it shorten an offline backoff. Live/auto-record accounts
+        are always capped by ``max_detect_delay_s``.
+        """
+        base = max(65.0, _number(delay, 65.0))
+        kind = "live" if acc.get("auto_record") else "api"
+        pacer = self._pacer()
+        if pacer is not None:
+            try:
+                paced = float(pacer.next_delay(base, kind))
+            except Exception:
+                paced = base + random.uniform(0, 10)
+            floor = max(0.0, _number(self.settings.get("jitter_min_s"), 3.0))
+            delay = paced if paced >= base else base + max(0.0, paced - floor)
+        else:
+            delay = base + random.uniform(0, 10)
+        delay = max(65.0, delay)
+        if acc.get("auto_record"):
+            delay = min(delay, self._max_detect_delay())
+        return delay
+
     # ------------------------------------------------------------- persistence
     @staticmethod
     def _migrate(raw: dict) -> dict:
@@ -462,11 +711,11 @@ class AppState:
             # Short links (vm.tiktok.com/...) have no @username in the URL;
             # follow the redirect once to find the creator.
             try:
-                profile = _cookie_profile(None)
-                info = LiveInfoFetcher(
+                cookie_profile = _cookie_profile(None)
+                info = self._live_fetcher(
                     proxy=self.settings.get("proxy") or None,
-                    cookies=profile["cookies"],
-                    device_id=profile["device_id"],
+                    cookies=cookie_profile["cookies"],
+                    device_id=cookie_profile["device_id"],
                     use_tikrec=bool(self.settings.get("use_tikrec", True)),
                 ).fetch(live_url=parsed["url"])
                 name = info.username or ""
@@ -571,16 +820,16 @@ class AppState:
         # "Full checks" metric (and the savings estimate) stays honest.
         bump("checks_full")
         try:
-            profile = _cookie_profile(acc.get("cookie_profile"))
-            cookies = profile["cookies"]
+            cookie_profile = _cookie_profile(acc.get("cookie_profile"))
+            cookies = cookie_profile["cookies"]
             room_id = acc.get("room_id") or None
             if room_id and time.time() - float(acc.get("_room_resolved_at") or 0) > 86400:
                 # Re-resolve once a day in case the creator changed rooms.
                 room_id = None
-            info = LiveInfoFetcher(
+            info = self._live_fetcher(
                 proxy=self.settings.get("proxy") or None,
                 cookies=cookies,
-                device_id=profile["device_id"],
+                device_id=cookie_profile["device_id"],
                 use_tikrec=bool(self.settings.get("use_tikrec", True)),
             ).fetch(
                 username=acc["username"],
@@ -619,7 +868,7 @@ class AppState:
                 else:
                     acc["_offline_streak"] = int(acc.get("_offline_streak") or 0) + 1
 
-                base = max(65, int(self.settings.get("poll_interval", 90) or 90))
+                base = self._poll_interval()
                 if info.error:
                     backoff = min(self._check_backoff.get(key, 0) + 1, 5)
                     self._check_backoff[key] = backoff
@@ -634,7 +883,7 @@ class AppState:
                         mult = 8 if streak >= 20 else 4 if streak >= 10 else 2 if streak >= 5 else 1
                         cap = max(base, int(self.settings.get("offline_backoff_max") or 900))
                         delay = min(base * mult, cap)
-                self._next_check[key] = time.time() + delay + random.uniform(0, 10)
+                self._next_check[key] = time.time() + self._paced_delay(delay, acc)
                 became_live = bool(
                     info.is_live
                     and not was_live
@@ -673,10 +922,9 @@ class AppState:
                 acc["error"] = str(e)
                 backoff = min(self._check_backoff.get(key, 0) + 1, 5)
                 self._check_backoff[key] = backoff
-                base = max(65, int(self.settings.get("poll_interval", 90) or 90))
-                self._next_check[key] = time.time() + min(
-                    base * (2 ** backoff), 15 * 60
-                ) + random.uniform(0, 10)
+                base = self._poll_interval()
+                delay = min(base * (2 ** backoff), 15 * 60)
+                self._next_check[key] = time.time() + self._paced_delay(delay, acc)
             self.log("error", f"Check failed for @{acc['username']}: {e}")
             return self.public_account(key)
         finally:
@@ -713,7 +961,7 @@ class AppState:
                 delay = min(base * mult, cap)
             else:
                 delay = base
-            self._next_check[key] = time.time() + delay + random.uniform(0, 10)
+            self._next_check[key] = time.time() + self._paced_delay(delay, acc)
             public = self.public_account(key)
         self.broadcast("account", {"account": public})
 
@@ -751,12 +999,17 @@ class AppState:
         try:
             from core.tiktok_api import TikTokAPI
 
-            gate = TikTokAPI(
+            kwargs = dict(
                 proxy=self.settings.get("proxy") or None,
                 cookies=None,
                 device_id=None,
                 use_tikrec=False,
             )
+            extras = self._api_extras()
+            try:
+                gate = TikTokAPI(**kwargs, **extras)
+            except TypeError:
+                gate = TikTokAPI(**kwargs)
             alive = gate.check_alive_batch([rid for _name, rid in candidates])
         except Exception as e:
             self.log("warn", f"Batch gate failed — falling back to full checks: {e}")
@@ -772,42 +1025,82 @@ class AppState:
         excluded.update(skipped)
         return [name for name in names if name not in excluded]
 
-    def _check_all_cycle(self, automatic: bool = False):
+    def _check_all_cycle(self, automatic: bool = False, cycle: int | None = None):
         """Check accounts in small staggered batches with bounded concurrency."""
         with self.lock:
             if self._check_all_running:
                 return False
             self._check_all_running = True
             names = list(self.order)
-            self._cycle_count += 1
-            cycle = self._cycle_count
+            if cycle is None:
+                self._cycle_count += 1
+                cycle = self._cycle_count
+            else:
+                self._cycle_count = max(self._cycle_count, int(cycle))
             try:
                 concurrency = max(
                     1, min(8, int(self.settings.get("check_concurrency") or 3))
                 )
             except (TypeError, ValueError):
                 concurrency = 3
+            min_gap_s = max(
+                0.0, _number(self.settings.get("min_request_gap_ms"), 500)
+            ) / 1000.0
+            jitter_s = max(
+                0.0, _number(self.settings.get("gap_jitter_ms"), 700)
+            ) / 1000.0
+            adaptive = 1.0
+            pacer = self._pacer()
+            if pacer is not None:
+                try:
+                    adaptive = max(0.5, min(2.0, float(pacer.adaptive_factor())))
+                except Exception:
+                    adaptive = 1.0
 
         if automatic:
+            # Every tenth cycle is a full sweep (gate disabled); ordinary ticks
+            # only touch accounts whose own next deadline has arrived.
+            if cycle % 10 != 0:
+                now = time.time()
+                names = [
+                    name for name in names
+                    if self._next_check.get(name, 0) <= now
+                ]
+            if not names:
+                with self.lock:
+                    self._check_all_running = False
+                return True
             names = self._batch_gate(names, cycle)
             if not names:
                 with self.lock:
                     self._check_all_running = False
                 return True
 
+        # A slower/adaptive pacer shrinks batches; it never grows them past the
+        # configured concurrency or reduces spacing below the minimum gap.
+        batch_size = concurrency
+        if adaptive > 1.05:
+            batch_size = max(1, int(concurrency / adaptive))
+        step = max(min_gap_s, (min_gap_s + jitter_s) * adaptive)
+
         # A fresh bounded pool per cycle lets the setting take effect live and
         # guarantees we never burst more than N concurrent checks.
         executor = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="chk")
         try:
-            for start in range(0, len(names), concurrency):
-                batch = names[start:start + concurrency]
+            for start in range(0, len(names), batch_size):
+                batch = names[start:start + batch_size]
                 if self._stop_watcher.is_set():
                     break
-                futures = {
-                    executor.submit(self.check_account, name, automatic): name
-                    for name in batch
-                }
+                futures = {}
+                for index, name in enumerate(batch):
+                    # Task i starts roughly i * step seconds after the batch
+                    # began instead of all accounts hitting the API together.
+                    if index and self._stop_watcher.wait(step):
+                        break
+                    futures[executor.submit(self.check_account, name, automatic)] = name
                 for future in futures:
+                    if self._stop_watcher.is_set():
+                        break
                     name = futures[future]
                     try:
                         result = future.result()
@@ -821,10 +1114,18 @@ class AppState:
                         and not result.get("recording")
                     ):
                         self.start_recording(name, automatic=True)
-                if start + concurrency < len(names) and self._stop_watcher.wait(
-                    random.uniform(1.5, 3.0)
-                ):
-                    break
+                if start + batch_size < len(names):
+                    gap = None
+                    if pacer is not None:
+                        try:
+                            gap = float(pacer.next_gap("check-cycle"))
+                        except Exception:
+                            gap = None
+                    if not gap or gap < step:
+                        gap = random.uniform(1.5, 3.0) * adaptive
+                    gap = min(max(gap, step), 30.0)
+                    if self._stop_watcher.wait(gap):
+                        break
             return True
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -873,16 +1174,18 @@ class AppState:
                     return self.public_account(key)
             except OSError:
                 pass
-            profile = _cookie_profile(acc.get("cookie_profile"))
+            cookie_profile = _cookie_profile(acc.get("cookie_profile"))
             params = dict(
                 username=acc["username"],
                 room_id=acc.get("room_id") or None,
                 mode="manual",
-                automatic_interval=int(self.settings.get("poll_interval", 45) or 45),
+                # poll_interval is seconds; the recorder's automatic recheck
+                # interval is minutes (poll_interval was being passed verbatim).
+                automatic_interval=max(5, self._poll_interval() // 60),
                 output_dir=self.settings.get("output_dir") or "",
                 proxy=self.settings.get("proxy") or None,
-                cookies=profile["cookies"],
-                device_id=profile["device_id"],
+                cookies=cookie_profile["cookies"],
+                device_id=cookie_profile["device_id"],
                 bitrate=self.settings.get("bitrate") or None,
                 ffmpeg_path=self.settings.get("ffmpeg_path") or "ffmpeg",
                 use_telegram=bool(self.settings.get("telegram")),
@@ -891,6 +1194,8 @@ class AppState:
                 encoder=str(self.settings.get("encoder") or "auto"),
                 duration=int(self.settings.get("max_recording_seconds") or 0) or None,
             )
+            # Share the same browser identity and pacer with every API client.
+            params.update(self._api_extras())
             job = RecordingJob(**params)
             job.on_event = lambda kind, payload, _k=key, _j=job: self._on_job_event(_k, kind, payload, _j)
             job.on_stats = lambda stats, _k=key, _j=job: self._on_job_stats(_k, stats, _j)
@@ -1386,16 +1691,26 @@ class AppState:
     # ---------------------------------------------------------------- watcher
     def _start_watcher(self):
         def loop():
+            started = time.time()
+            last_cleanup_cycle = 0
             while not self._stop_watcher.is_set():
-                try:
-                    interval = max(65, int(self.settings.get("poll_interval", 90)))
-                except Exception:
-                    interval = 65
-                if self._stop_watcher.wait(interval):
+                self._ensure_initial_phases()
+                interval = self._poll_interval()
+                tick = max(1, min(interval, _integer(
+                    self.settings.get("scheduler_tick_s"), 10
+                )))
+                if self._stop_watcher.wait(tick):
                     break
+                # Cycles are still one poll interval long, so the every-10th
+                # full gate keeps its original ~10*interval cadence even though
+                # the scheduler wakes more often to catch individually due
+                # accounts (each with its own stable phase).
+                cycle = 1 + int((time.time() - started) // interval)
                 try:
-                    self.cleanup_retention()
-                    self._check_all_cycle(automatic=True)
+                    if cycle != last_cleanup_cycle:
+                        last_cleanup_cycle = cycle
+                        self.cleanup_retention()
+                    self._check_all_cycle(automatic=True, cycle=cycle)
                 except Exception as e:
                     self.log("warn", f"Watcher error: {e}")
             self.save()
@@ -1405,6 +1720,11 @@ class AppState:
 
     def shutdown(self):
         self._stop_watcher.set()
+        watcher = self._watcher
+        if watcher is not None and watcher is not threading.current_thread():
+            # Let the watcher finish its own write before we return, so a
+            # caller can safely tear down its state directory right after.
+            watcher.join(timeout=2.0)
         self.stop_all()
         self.save()
 

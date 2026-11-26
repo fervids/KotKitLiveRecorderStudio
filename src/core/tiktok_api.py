@@ -2,6 +2,9 @@ import html
 import json
 import re
 import secrets
+import threading
+import time
+from urllib.parse import quote
 
 from http_utils.http_client import HttpClient
 from utils.enums import StatusCode, TikTokError
@@ -14,6 +17,103 @@ from utils.custom_exceptions import (
     TikRecUnavailableError,
 )
 
+try:
+    import requests as _requests
+except ImportError:  # pragma: no cover - requests is a hard dependency in practice
+    _requests = None
+
+# The polite-client modules are integrated alongside this file. Import them
+# defensively so a partial checkout can still import and run this module.
+try:
+    from http_utils import fingerprint as _fingerprint
+except ImportError:
+    _fingerprint = None
+try:
+    from http_utils import pacing as _pacing
+except ImportError:
+    _pacing = None
+try:
+    from utils.request_metrics import record_outcome as _record_metrics
+except ImportError:
+    _record_metrics = None
+
+_BrowserProfile = getattr(_fingerprint, "BrowserProfile", None)
+_RequestPacer = getattr(_pacing, "RequestPacer", None)
+
+KIND_NAV = getattr(_fingerprint, "KIND_NAV", "web_navigation")
+KIND_XHR = getattr(_fingerprint, "KIND_XHR", "web_xhr")
+KIND_MEDIA = getattr(_fingerprint, "KIND_MEDIA", "web_media")
+KIND_API = getattr(_fingerprint, "KIND_API", "third_party_api")
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
+
+# One pacer is shared by every TikTokAPI instance in the process so independent
+# recorders cannot each open their own gap. Profiles stay per-instance because
+# HttpClient keeps their device id in sync with the owning session.
+_DEFAULT_LOCK = threading.Lock()
+_DEFAULT_PACER = None
+
+_RETRY_STATUSES = frozenset({403, 429, 503})
+
+_REGION_TZ = {
+    "US": "America/New_York",
+    "IT": "Europe/Rome",
+    "GB": "Europe/London",
+    "DE": "Europe/Berlin",
+    "FR": "Europe/Paris",
+    "ES": "Europe/Madrid",
+    "JP": "Asia/Tokyo",
+    "CH": "Europe/Zurich",
+}
+
+
+class RateLimitedError(TikTokRecorderError):
+    """A request stayed rate-limited after its single bounded retry."""
+
+    def __init__(self, message, status=None, retry_after=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _default_profile(device_id=None):
+    if _BrowserProfile is None:
+        return None
+    kwargs = {
+        "version": "136",
+        "locale": "en-US",
+        "impersonate": "chrome136",
+        "http2_enabled": True,
+        "tls_version": "auto",
+    }
+    if device_id:
+        kwargs["device_id"] = str(device_id)
+    try:
+        return _BrowserProfile(**kwargs)
+    except TypeError:
+        try:
+            return _BrowserProfile()
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def _default_pacer():
+    global _DEFAULT_PACER
+    if _RequestPacer is None:
+        return None
+    with _DEFAULT_LOCK:
+        if _DEFAULT_PACER is None:
+            try:
+                _DEFAULT_PACER = _RequestPacer()
+            except Exception:
+                return None
+        return _DEFAULT_PACER
+
 
 def _safe_level(value) -> int:
     """TikTok sometimes sends non-numeric quality levels; never crash sorting."""
@@ -24,7 +124,15 @@ def _safe_level(value) -> int:
 
 
 class TikTokAPI:
-    def __init__(self, proxy, cookies, device_id=None, use_tikrec: bool = True):
+    def __init__(
+        self,
+        proxy,
+        cookies,
+        device_id=None,
+        use_tikrec: bool = True,
+        profile=None,
+        pacing=None,
+    ):
         self.use_tikrec = bool(use_tikrec)
         self.BASE_URL = "https://www.tiktok.com"
         self.WEBCAST_URL = "https://webcast.tiktok.com"
@@ -33,11 +141,336 @@ class TikTokAPI:
         self.TIKREC_API = "https://tikrec.com"
 
         self.device_id = str(device_id or secrets.randbelow(9_000_000_000_000_000_000) + 1_000_000_000_000_000_000)
-        self.http_client = HttpClient(proxy, cookies, self.device_id).req
-        self._http_client_stream = HttpClient(proxy, cookies, self.device_id).req_stream
+        self.cookies = cookies
+        self.profile = profile or _default_profile(self.device_id)
+        self.pacer = pacing or _default_pacer()
+        self._shutdown_event = threading.Event()
+
+        # A single HttpClient owns every session: two clients meant two proxy
+        # probes and two unrelated cookie jars for the same identity.
+        client_kwargs = {
+            "proxy": proxy,
+            "cookies": cookies,
+            "device_id": self.device_id,
+        }
+        if self.profile is not None:
+            client_kwargs["profile"] = self.profile
+        if self.pacer is not None:
+            client_kwargs["pacing"] = self.pacer
+        try:
+            self._shared_client = HttpClient(**client_kwargs)
+        except TypeError:
+            # Older HttpClient builds only understand the original three args.
+            self._shared_client = HttpClient(proxy, cookies, self.device_id)
+
+        self.http_client = self._shared_client.req
+        self._http_client_stream = (
+            getattr(self._shared_client, "req_stream", None)
+            or (_requests if _requests is not None else self.http_client)
+        )
+        self.headers = getattr(self._shared_client, "headers", None) or {}
+        self.profile = self.profile or getattr(self._shared_client, "profile", None)
+        self.pacer = self.pacer or getattr(self._shared_client, "pacer", None)
+
+        # Third-party signers get a cookie-free session with no X-Device-Id.
+        self._http_client_third_party = getattr(
+            self._shared_client, "req_third_party", None
+        )
+        if self._http_client_third_party is None and _requests is not None:
+            try:
+                self._http_client_third_party = _requests.Session()
+                proxies = getattr(self.http_client, "proxies", None)
+                if proxies:
+                    self._http_client_third_party.proxies.update(proxies)
+            except Exception:
+                self._http_client_third_party = self.http_client
+        if self._http_client_third_party is None:
+            self._http_client_third_party = self.http_client
+
+    # ------------------------------------------------------------------
+    # Polite request plumbing (browser/API requests only; media is exempt)
+    # ------------------------------------------------------------------
+    def shutdown(self):
+        """Interrupt any in-progress pacing wait."""
+        self._shutdown_event.set()
+
+    def _sleep(self, seconds):
+        try:
+            seconds = float(seconds or 0)
+        except (TypeError, ValueError):
+            return
+        if seconds <= 0:
+            return
+        event = getattr(self, "_shutdown_event", None)
+        if event is not None and hasattr(event, "wait"):
+            event.wait(seconds)
+        else:
+            time.sleep(seconds)
+
+    def _wait_for_gap(self, context="api"):
+        client = getattr(self, "_shared_client", None)
+        pause = getattr(client, "pause", None)
+        delay = None
+        if callable(pause):
+            try:
+                delay = pause(context)
+            except Exception:
+                delay = None
+        if delay is None:
+            pacer = getattr(self, "pacer", None)
+            next_gap = getattr(pacer, "next_gap", None)
+            if callable(next_gap):
+                try:
+                    delay = next_gap(context)
+                except Exception:
+                    delay = 0
+        self._sleep(delay)
+
+    @staticmethod
+    def _retry_after_header(response):
+        headers = getattr(response, "headers", None) or {}
+        try:
+            return headers.get("Retry-After") or headers.get("retry-after")
+        except Exception:
+            return None
+
+    def _retry_delay(self, status, response, attempt):
+        pacer = getattr(self, "pacer", None)
+        retry_delay = getattr(pacer, "retry_delay", None)
+        if not callable(retry_delay):
+            return 0
+        try:
+            return retry_delay(
+                status, getattr(response, "headers", None) or {}, attempt
+            )
+        except Exception:
+            return 0
+
+    def _record_outcome(self, kind, status, latency, response=None):
+        """Record one outcome; both pacer and metrics work in milliseconds."""
+        retry_after = self._retry_after_header(response)
+        latency_ms = latency * 1000.0
+        pacer = getattr(self, "pacer", None)
+        record = getattr(pacer, "record_outcome", None)
+        if callable(record):
+            try:
+                record(kind, status, latency_ms, retry_after)
+            except TypeError:
+                try:
+                    record(kind, status, latency_ms)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        if _record_metrics is not None:
+            try:
+                _record_metrics(kind, status, latency_ms, retry_after)
+            except TypeError:
+                try:
+                    _record_metrics(kind, status, latency_ms)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    def browser_identity(self) -> dict:
+        """Single source of truth for UA/version/locale used in query params."""
+        profile = getattr(self, "profile", None)
+        ua = None
+        if profile is not None:
+            user_agent = getattr(profile, "user_agent", None)
+            if callable(user_agent):
+                try:
+                    ua = user_agent()
+                except Exception:
+                    ua = None
+            elif isinstance(user_agent, str):
+                ua = user_agent
+            ua = (
+                ua
+                or getattr(profile, "ua", None)
+                or getattr(profile, "user_agent_str", None)
+            )
+        ua = ua or DEFAULT_UA
+        version = getattr(profile, "version", None) if profile is not None else None
+        match = re.search(r"(?:Chrome|CriOS)/(\d+(?:\.\d+)*)", ua)
+        if not version:
+            version = match.group(1) if match else "136.0.0.0"
+        locale = getattr(profile, "locale", None) if profile is not None else None
+        locale = locale or "en-US"
+        parts = str(locale).replace("_", "-").split("-")
+        language = parts[0].lower() if parts and parts[0] else "en"
+        region = parts[-1].upper() if len(parts) > 1 and parts[-1] else "US"
+        platform = (
+            "Win32"
+            if "Windows" in ua
+            else ("Linux x86_64" if "Linux" in ua else "Win32")
+        )
+        return {
+            "ua": ua,
+            "version": str(version),
+            "locale": locale,
+            "language": language,
+            "region": region,
+            "platform": platform,
+            "os": "windows" if platform == "Win32" else "linux",
+            "device_id": self.device_id,
+        }
+
+    def _has_cookies(self) -> bool:
+        for source in (getattr(self, "cookies", None),):
+            if source:
+                return True
+        cookies = getattr(getattr(self, "http_client", None), "cookies", None)
+        if cookies:
+            try:
+                return len(cookies) > 0
+            except TypeError:
+                return True
+        return False
+
+    def _fallback_headers(self, kind, url=None, referer=None):
+        identity = self.browser_identity()
+        headers = {
+            "User-Agent": identity["ua"],
+            "Accept-Language": identity["locale"],
+        }
+        if kind == KIND_API or kind == KIND_XHR:
+            headers["Accept"] = "application/json, text/plain, */*"
+            headers["Sec-Fetch-Site"] = "same-site"
+            headers["Sec-Fetch-Mode"] = "cors"
+            headers["Sec-Fetch-Dest"] = "empty"
+        else:
+            headers["Accept"] = (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                "image/avif,image/webp,*/*;q=0.8"
+            )
+            headers["Sec-Fetch-Site"] = "none"
+            headers["Sec-Fetch-Mode"] = "navigate"
+            headers["Sec-Fetch-Dest"] = "document"
+        if referer or url:
+            headers["Referer"] = referer or "https://www.tiktok.com/"
+        return headers
+
+    def _headers_for(self, kind, url=None, referer=None):
+        for source in (
+            getattr(self, "http_client", None),
+            getattr(self, "_shared_client", None),
+            getattr(self, "profile", None),
+        ):
+            headers_for = getattr(source, "headers_for", None)
+            if not callable(headers_for):
+                continue
+            try:
+                headers = headers_for(kind, url, referer)
+            except TypeError:
+                try:
+                    headers = headers_for(kind, url=url, referer=referer)
+                except Exception:
+                    continue
+            except Exception:
+                continue
+            if isinstance(headers, dict):
+                return dict(headers)
+        return self._fallback_headers(kind, url, referer)
+
+    def _get_browser(self, url, kind=KIND_XHR, referer=None, retry=True, **kwargs):
+        """Paced, measured GET for TikTok first-party browser/API endpoints."""
+        headers = self._headers_for(kind, url, referer)
+        self._wait_for_gap("api")
+        attempt = 0
+        while True:
+            started = time.monotonic()
+            response = None
+            try:
+                response = self.http_client.get(url, headers=headers, **kwargs)
+                status = getattr(response, "status_code", None)
+                if status is None:
+                    # Lightweight test doubles omit status_code (implicit 200).
+                    status = StatusCode.OK
+            except Exception:
+                self._record_outcome(kind, 0, time.monotonic() - started, None)
+                raise
+            self._record_outcome(kind, status, time.monotonic() - started, response)
+            if status >= 400:
+                logger.warning(
+                    f"[!] {kind} request returned HTTP {status}: {str(url)[:120]}"
+                )
+            if status in _RETRY_STATUSES and retry and attempt == 0:
+                delay = self._retry_delay(status, response, attempt)
+                if delay > 0:
+                    self._sleep(delay)
+                attempt += 1
+                continue
+            if status in (429, 503) and attempt:
+                raise RateLimitedError(
+                    f"TikTok rate-limited the request (HTTP {status}).",
+                    status=status,
+                    retry_after=self._retry_after_header(response),
+                )
+            return response
+
+    def _get_third_party(self, url, extra_headers=None, **kwargs):
+        """Paced, measured GET for cookie-free third-party signer services."""
+        headers = self._headers_for(KIND_API, url)
+        # Signer services must never see the TikTok identity or cookies.
+        for key in list(headers):
+            if key.lower() in ("x-device-id", "cookie", "set-cookie"):
+                headers.pop(key, None)
+        if extra_headers:
+            headers.update(extra_headers)
+        self._wait_for_gap("api")
+        started = time.monotonic()
+        try:
+            response = self._http_client_third_party.get(
+                url, headers=headers, **kwargs
+            )
+        except Exception:
+            self._record_outcome(KIND_API, 0, time.monotonic() - started, None)
+            raise
+        status = getattr(response, "status_code", None)
+        if status is None:
+            status = StatusCode.OK
+        self._record_outcome(KIND_API, status, time.monotonic() - started, response)
+        if status >= 400:
+            logger.warning(
+                f"[!] third-party signer returned HTTP {status}: {str(url)[:120]}"
+            )
+        return response
+
+    def _identity_query(self, query: str) -> str:
+        """Replace only browser-identity fields in a hardcoded signed query."""
+        identity = self.browser_identity()
+        ua = quote(identity["ua"], safe="")
+        platform = quote(identity["platform"], safe="")
+        region = identity["region"]
+        replacements = (
+            ("app_language=it-IT", f"app_language={identity['locale']}"),
+            ("browser_language=it-IT", f"browser_language={identity['locale']}"),
+            ("browser_platform=Linux%20x86_64", f"browser_platform={platform}"),
+            (
+                "browser_version=5.0%20%28X11%3B%20Linux%20x86_64%29%20"
+                "AppleWebKit%2F537.36%20%28KHTML%2C%20like%20Gecko%29%20"
+                "Chrome%2F140.0.0.0%20Safari%2F537.36",
+                f"browser_version={ua}",
+            ),
+            ("os=linux", f"os={identity['os']}"),
+            ("priority_region=IT", f"priority_region={region}"),
+            ("region=IT", f"region={region}"),
+            ("webcast_language=it-IT", f"webcast_language={identity['locale']}"),
+            (
+                "tz_name=Europe%2FRome",
+                "tz_name=" + quote(_REGION_TZ.get(region, "Europe/Rome"), safe=""),
+            ),
+        )
+        for old, new in replacements:
+            query = query.replace(old, new)
+        # Signed tokens (msToken/verifyFp/WebIdLastTime/odinId/X-Bogus) and all
+        # other signature material are deliberately left untouched.
+        return query
 
     def _is_authenticated(self) -> bool:
-        response = self.http_client.get(f"{self.BASE_URL}/foryou")
+        response = self._get_browser(f"{self.BASE_URL}/foryou", KIND_NAV)
         response.raise_for_status()
 
         content = response.text
@@ -47,7 +480,9 @@ class TikTokAPI:
         """
         Checks if the user is in a blacklisted country that requires login
         """
-        response = self.http_client.get(f"{self.BASE_URL}/live", allow_redirects=False)
+        response = self._get_browser(
+            f"{self.BASE_URL}/live", KIND_NAV, allow_redirects=False
+        )
 
         return response.status_code == StatusCode.REDIRECT
 
@@ -116,8 +551,9 @@ class TikTokAPI:
     def _room_info_payload(self, room_id: str) -> dict:
         """Fetch the room/info payload once (the single source of live state)."""
         bump("room_info")
-        response = self.http_client.get(
-            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+        response = self._get_browser(
+            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}",
+            KIND_XHR,
         )
         return response.json()
 
@@ -127,16 +563,21 @@ class TikTokAPI:
         Used as a cheap gate before fetching full room info for each account.
         """
         alive: set[str] = set()
+        identity = self.browser_identity()
+        region = identity["region"] if getattr(self, "profile", None) else "CH"
+        user_is_login = "true" if self._has_cookies() else "false"
         for start in range(0, len(room_ids), chunk_size):
             chunk = room_ids[start:start + chunk_size]
             try:
                 bump("check_alive_batch")
-                data = self.http_client.get(
+                data = self._get_browser(
                     f"{self.WEBCAST_URL}/webcast/room/check_alive/"
-                    f"?aid=1988&region=CH&room_ids={','.join(chunk)}"
-                    f"&user_is_login=true"
+                    f"?aid=1988&region={region}&room_ids={','.join(chunk)}"
+                    f"&user_is_login={user_is_login}",
+                    KIND_XHR,
                 ).json()
             except Exception:
+                # This is a cheap best-effort gate: never fail the batch.
                 continue
             entries = data.get("data") if isinstance(data, dict) else None
             if not isinstance(entries, list):
@@ -264,7 +705,7 @@ class TikTokAPI:
         """
         Returns the sec_uid of the authenticated user.
         """
-        response = self.http_client.get(f"{self.BASE_URL}/foryou")
+        response = self._get_browser(f"{self.BASE_URL}/foryou", KIND_NAV)
 
         sec_uid = re.search('"secUid":"(.*?)",', response.text)
         if sec_uid:
@@ -276,8 +717,9 @@ class TikTokAPI:
         """
         Given a room_id, I get the username
         """
-        data = self.http_client.get(
-            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+        data = self._get_browser(
+            f"{self.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}",
+            KIND_XHR,
         ).json()
 
         if "Follow the creator to watch their LIVE" in json.dumps(data):
@@ -294,7 +736,9 @@ class TikTokAPI:
 
     def get_room_and_user_from_url(self, live_url: str, depth: int = 0):
         """Resolve a creator from any TikTok URL: profile, /live, or short link."""
-        response = self.http_client.get(live_url, allow_redirects=False)
+        response = self._get_browser(
+            live_url, KIND_NAV, allow_redirects=False
+        )
         content = response.text or ""
         status = response.status_code
 
@@ -335,10 +779,10 @@ class TikTokAPI:
         bump("room_lookup_legacy")
         params = {"uniqueId": user, "giftInfo": "false"}
 
-        response = self.http_client.get(
+        response = self._get_third_party(
             f"{self.EULER_API}/webcast/room_info",
+            extra_headers={"x-api-key": ""},
             params=params,
-            headers={"x-api-key": ""},
         )
 
         if response.status_code != 200:
@@ -355,30 +799,30 @@ class TikTokAPI:
     def _get_room_id_from_tiktok_api(self, user: str) -> str | None:
         """Resolve a live room through TikTok's own user-room endpoints."""
         bump("room_lookup_tiktok")
+        identity = self.browser_identity()
         web_params = {
             "aid": 1988,
-            "app_language": "en-US",
+            "app_language": identity["locale"],
             "app_name": "tiktok_web",
-            "browser_language": "en-US",
+            "browser_language": identity["locale"],
             "browser_name": "Mozilla",
             "browser_online": "true",
-            "browser_platform": "Win32",
-            "browser_version": "5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/136.0.0.0 Safari/537.36",
+            "browser_platform": identity["platform"],
+            "browser_version": identity["ua"],
             "channel": "tiktok_web",
             "cookie_enabled": "true",
+            "device_id": identity["device_id"],
             "device_platform": "web_pc",
             "focus_state": "true",
             "from_page": "user",
             "history_len": "4",
             "is_fullscreen": "false",
             "is_page_visible": "true",
-            "os": "windows",
-            "priority_region": "US",
-            "region": "US",
-            "user_is_login": "false",
-            "webcast_language": "en",
+            "os": identity["os"],
+            "priority_region": identity["region"],
+            "region": identity["region"],
+            "user_is_login": "true" if self._has_cookies() else "false",
+            "webcast_language": identity["language"],
             "uniqueId": user,
             "sourceType": 54,
         }
@@ -392,11 +836,13 @@ class TikTokAPI:
 
         for endpoint, params in endpoints:
             try:
-                response = self.http_client.get(endpoint, params=params)
+                response = self._get_browser(endpoint, KIND_XHR, params=params)
                 if response.status_code != StatusCode.OK:
                     continue
                 data = response.json()
-            except (ValueError, TypeError):
+            except Exception:
+                # A rate-limited or malformed endpoint simply falls through to
+                # the next resolver; the bounded retry lives in _get_browser.
                 continue
 
             if not isinstance(data, dict):
@@ -422,7 +868,9 @@ class TikTokAPI:
         """Extract a room ID embedded in the creator's public LIVE page."""
         bump("room_lookup_page")
         try:
-            response = self.http_client.get(f"{self.BASE_URL}/@{user}/live")
+            response = self._get_browser(
+                f"{self.BASE_URL}/@{user}/live", KIND_NAV, retry=False
+            )
         except Exception:
             return None
 
@@ -445,7 +893,7 @@ class TikTokAPI:
     def _tikrec_get_room_id_signed_url(self, user: str) -> str:
         bump("tikrec")
         try:
-            response = self.http_client.get(
+            response = self._get_third_party(
                 f"{self.TIKREC_API}/tiktok/room/api/sign",
                 params={"unique_id": user},
                 timeout=(5, 10),
@@ -501,7 +949,7 @@ class TikTokAPI:
                 return self._legacy_room_id(user)
 
             try:
-                response = self.http_client.get(signed_url)
+                response = self._get_browser(signed_url, KIND_XHR)
                 content = response.text
             except Exception as e:
                 logger.warning(f"[!] Signed room lookup failed ({e}); using legacy API.")
@@ -533,7 +981,7 @@ class TikTokAPI:
         cursor = 0
         has_more = True
 
-        ms_token = self.http_client.get(
+        ms_token_url = (
             f"{self.BASE_URL}/api/user/list/?"
             "WebIdLastTime=1747672102&aid=1988&app_language=it-IT&app_name=tiktok_web&"
             "browser_language=it-IT&browser_name=Mozilla&browser_online=true&"
@@ -547,6 +995,9 @@ class TikTokAPI:
             "screen_height=1080&screen_width=1920&tz_name=Europe%2FRome&user_is_login=true&"
             "verifyFp=verify_mh4yf0uq_rdjp1Xwt_OoTk_4Jrf_AS8H_sp31opbnJFre&webcast_language=it-IT&"
             "msToken=GphHoLvRR4QxA5AWVwDkrs3AbumoK5H8toE8LVHtj6cce3ToGdXhMfvDWzOXG-0GXUWoaGVHrwGNA4k_NnjuFFnHgv2S5eMjsvtkAhwMPa13xLmvP7tumx0KreFjPwTNnOj-BvAkPdO5Zrev3hoFBD9lHVo=&X-Bogus=&X-Gnarly="
+        )
+        ms_token = self._get_browser(
+            self._identity_query(ms_token_url), KIND_XHR
         ).cookies.get("msToken", "")
 
         while has_more:
@@ -566,7 +1017,8 @@ class TikTokAPI:
                 f"webcast_language=it-IT&msToken={ms_token}&X-Bogus=&X-Gnarly="
             )
 
-            response = self.http_client.get(url)
+            url = self._identity_query(url)
+            response = self._get_browser(url, KIND_XHR)
 
             if response.status_code != StatusCode.OK:
                 raise TikTokRecorderError("Failed to retrieve followers list.")
@@ -602,7 +1054,7 @@ class TikTokAPI:
         """
         try:
             live_page_url = f"{self.BASE_URL}/@{user}/live"
-            response = self.http_client.get(live_page_url)
+            response = self._get_browser(live_page_url, KIND_NAV, retry=False)
             content = response.text
 
             flv_matches = re.findall(r'https?://[^\s"\'<>]+\.flv[^\s"\'<>]*', content)

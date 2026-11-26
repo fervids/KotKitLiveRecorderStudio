@@ -8,6 +8,7 @@ Wraps the same TikTok webcast APIs as the CLI recorder but:
 """
 from __future__ import annotations
 
+import random
 import shutil
 import subprocess
 import threading
@@ -193,6 +194,8 @@ class RecordingJob:
         min_free_gb: float = 0.0,
         stall_timeout: float = 30.0,
         encoder: str = "auto",
+        profile=None,    # shared BrowserProfile (identity only)
+        pacing=None,     # shared RequestPacer (never sleeps for us)
         on_event=None,   # fn(kind: str, payload: dict)
         on_stats=None,   # fn(stats: RecordingStats)
     ):
@@ -213,6 +216,8 @@ class RecordingJob:
         self.min_free_gb = max(0.0, float(min_free_gb or 0))
         self.stall_timeout = max(5.0, float(stall_timeout or 30))
         self.encoder = encoder or "auto"
+        self.profile = profile
+        self.pacing = pacing
         self.on_event = on_event
         self.on_stats = on_stats
 
@@ -237,17 +242,38 @@ class RecordingJob:
         except Exception:
             pass
 
+    def _wait_jittered(self, seconds: float, spread: float = 0.25, low: float | None = None) -> bool:
+        """Cooperative jittered wait; True means a stop was requested."""
+        try:
+            base = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            base = 0.0
+        spread = min(1.0, max(0.0, float(spread)))
+        lower = 1.0 - spread if low is None else max(0.0, float(low))
+        delay = base * random.uniform(lower, 1.0 + spread)
+        return self.stop_event.wait(delay)
+
     def _api(self, proxy_override="__unset__"):
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from core.tiktok_api import TikTokAPI
         proxy = self.proxy if proxy_override == "__unset__" else proxy_override
-        return TikTokAPI(
+        kwargs = dict(
             proxy=proxy,
             cookies=self.cookies,
             device_id=self.device_id,
             use_tikrec=self.use_tikrec,
         )
+        extras = {}
+        if self.profile is not None:
+            extras["profile"] = self.profile
+        if self.pacing is not None:
+            extras["pacing"] = self.pacing
+        try:
+            return TikTokAPI(**kwargs, **extras)
+        except TypeError:
+            # Older API signature — the recorder still honours its own waits.
+            return TikTokAPI(**kwargs)
 
     def _build_output_path(self, user: str) -> str:
         filename = f"TK_{user}_{time.strftime('%Y.%m.%d_%H-%M-%S', time.localtime())}_flv.mp4"
@@ -346,19 +372,19 @@ class RecordingJob:
                 if self.stop_event.is_set():
                     break
                 # _run_once returns after a recording finished; keep watching
-                self._emit("log", message=f"Waiting {self.automatic_interval} min before recheck…")
-                if self.stop_event.wait(self.automatic_interval * 60):
+                self._emit("log", message=f"Waiting ~{self.automatic_interval} min before recheck…")
+                if self._wait_jittered(self.automatic_interval * 60, spread=0.25, low=0.8):
                     break
             except (UserLiveError, LiveNotFound) as ex:
                 self.stats.status = "starting"
                 self.stats.message = str(ex)
-                self._emit("log", message=f"{ex} — retry in {self.automatic_interval} min")
+                self._emit("log", message=f"{ex} — retry in ~{self.automatic_interval} min")
                 self._push_stats()
-                if self.stop_event.wait(self.automatic_interval * 60):
+                if self._wait_jittered(self.automatic_interval * 60, spread=0.25, low=0.8):
                     break
             except Exception as ex:
                 self._emit("log", message=f"Automatic loop error: {ex}")
-                if self.stop_event.wait(60):
+                if self._wait_jittered(60, spread=0.25, low=0.8):
                     break
         if self.stats.status not in ("done", "error"):
             self.stats.status = "stopped"
@@ -508,22 +534,26 @@ class RecordingJob:
                             if stream_ended or stop_this:
                                 break
                         except ConnectionError:
-                            self._emit("log", message="Connection hiccup — retrying in 2s…")
+                            self._emit("log", message="Connection hiccup — retrying shortly…")
                             if time.time() - last_chunk_ts >= self.stall_timeout:
                                 self._emit("log", message="Stream stalled — trying next stream…")
                                 stop_this = True
                                 break
-                            time.sleep(2)
+                            if self._wait_jittered(2.0, spread=0.5, low=0.75):
+                                stop_this = True
+                                break
                         except Exception as ex:
                             # requests / http errors
                             name = type(ex).__name__
                             if "Request" in name or "HTTP" in name or "Chunk" in name or "Connect" in name:
-                                self._emit("log", message=f"Network hiccup ({ex}) — retrying…")
+                                self._emit("log", message=f"Network hiccup ({ex}) — retrying shortly…")
                                 if time.time() - last_chunk_ts >= self.stall_timeout:
                                     self._emit("log", message="Stream stalled — trying next stream…")
                                     stop_this = True
                                     break
-                                time.sleep(2)
+                                if self._wait_jittered(2.0, spread=0.5, low=0.75):
+                                    stop_this = True
+                                    break
                             else:
                                 raise
                     tail = normalizer.finish()

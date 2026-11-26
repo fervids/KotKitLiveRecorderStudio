@@ -372,6 +372,24 @@ The **Stats** page exposes live request counters (and a reset button), so you ca
 
 ---
 
+## Human-like requests
+
+On top of the rate-limit saver, these settings make the client coherent and polite rather than "stealthy":
+
+- **One identity.** A single Chrome 136 profile is used consistently across the user agent, client hints and TLS profile (`fingerprint_profile`; `locale` for the `xx-YY` locale).
+- **Request-type headers.** Headers are matched to each request type, and cookies are scoped so they are never sent to signers, CDNs or static assets.
+- **Pacing.** Per-account scheduling is jittered (lognormal by default, tunable via `jitter_cv` / `jitter_min_s` / `jitter_max_s`) and requests are staggered with `min_request_gap_ms`, `gap_jitter_ms` and `phase_spread`. `scheduler_tick_s` controls the scheduler cadence.
+- **Politeness.** `respect_retry_after` honors `429` / `Retry-After`, and `adaptive_enabled` slows the client down under rate limiting, bounded by `max_detect_delay_s`.
+- **Unchanged paths.** Media streaming and webhook delivery are deliberately untouched, so recording behavior is identical.
+
+Everything has conservative, on-by-default values so existing users see no regression: `chrome136` / `en-US`, HTTP/2 and TLS `auto`, a 15 s request timeout, 500 ms minimum gap plus up to 700 ms jitter, lognormal jitter (`cv` 0.35, 3–25 s), 10 s scheduler tick, phase spreading, Retry-After and adaptive slowdown on, and a 120 s maximum detection delay. `human_window_enabled` is **off** by default. HTTP/2 and TLS settings are reversible flags (`http2_enabled`, `tls_version`). All values are validated when saved in Settings.
+
+**Verify it:** open **Stats → Request activity**. Alongside the existing counters you get `Rate-limit hits`, `p95 latency (ms)`, `Adaptive factor` and `Outcomes tracked`, so the politeness behavior is observable rather than assumed.
+
+**Responsibility:** these settings are for being a well-behaved client, not for CAPTCHA or ban evasion. Do not use them to circumvent service protections, and respect each platform's Terms of Service and applicable law.
+
+---
+
 ## Hardware encoder detection
 
 Repair and bitrate-limited conversion jobs pick the best available H.264 encoder:
@@ -419,6 +437,23 @@ All settings live in `gui_state.json` and are editable in the **Settings** page.
 | `encoder` | `auto` | `auto` or an explicit encoder name |
 | `rate_saver` | `true` | Enable the batched rate-limit gate |
 | `offline_backoff_max` | `900` | Maximum offline backoff in seconds |
+| `fingerprint_profile` | `chrome136` | Coherent browser identity across UA, client hints and TLS |
+| `locale` | `en-US` | Locale advertised with that identity (`xx-YY`) |
+| `http2_enabled` | `true` | Use native HTTP/2 (reversible flag) |
+| `tls_version` | `auto` | `auto`, `1.2` or `1.3` (TLS 1.3 preferred when available) |
+| `request_timeout_s` | `15` | Per-request timeout, 1–120 seconds |
+| `min_request_gap_ms` | `500` | Minimum gap between requests, 0–5000 ms |
+| `gap_jitter_ms` | `700` | Extra random gap, 0–5000 ms |
+| `jitter_profile` | `lognormal` | `lognormal` or `uniform` timing distribution |
+| `jitter_cv` | `0.35` | Jitter coefficient of variation, 0–2 |
+| `jitter_min_s` | `3` | Minimum scheduler jitter, 0–300 seconds |
+| `jitter_max_s` | `25` | Maximum scheduler jitter, ≥ min and ≤ 3600 seconds |
+| `phase_spread` | `true` | Stagger requests across accounts |
+| `scheduler_tick_s` | `10` | Scheduler tick, 1–120 seconds |
+| `respect_retry_after` | `true` | Honor `429` / `Retry-After` |
+| `adaptive_enabled` | `true` | Adaptive slowdown under rate limiting |
+| `max_detect_delay_s` | `120` | Upper bound on detection delay, 65–600 seconds |
+| `human_window_enabled` | `false` | Optional human-active window (off by default) |
 
 ---
 
