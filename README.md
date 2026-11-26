@@ -1,21 +1,162 @@
-# TikTok Live Recorder
+<div align="center">
 
-A local desktop app for previewing and recording TikTok live streams. It runs a
-small local server and opens a native app window (Edge/Chrome WebView), so the UI
-feels like a normal desktop program while staying lightweight.
+# TikTok Live Recorder — Studio
 
-## Quick start (Windows)
+**A local, privacy-first desktop app for previewing and recording TikTok live streams — with a fast, modern web UI that behaves like a native program.**
 
-1. Install [Python 3.11+](https://www.python.org/downloads/) and tick
-   **"Add python.exe to PATH"**.
-2. Install [FFmpeg](https://ffmpeg.org/download.html) and add it to `PATH`
-   (needed to convert recordings to MP4).
+`v7.7.1` · Windows 10/11 · Python 3.11+ · MIT License
+
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/)
+[![License](https://img.shields.io/badge/License-MIT-4cb782)](LICENSE)
+[![Tests](https://img.shields.io/badge/tests-52%20passing-4cb782)](tests/)
+[![Local only](https://img.shields.io/badge/network-localhost%20only-5e6ad2)](#security-and-privacy)
+
+</div>
+
+---
+
+## Table of contents
+
+- [What it is](#what-it-is)
+- [Why it exists](#why-it-exists)
+- [Feature map](#feature-map)
+- [Quick start](#quick-start)
+- [Requirements](#requirements)
+- [First-run walkthrough](#first-run-walkthrough)
+- [Adding creators](#adding-creators)
+- [The UI, page by page](#the-ui-page-by-page)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [How recording works](#how-recording-works)
+  - [The FLV timeline problem](#the-flv-timeline-problem)
+  - [Timestamp normalization](#timestamp-normalization)
+  - [CDN reconnects](#cdn-reconnects)
+  - [Conversion to MP4](#conversion-to-mp4)
+  - [Live preview pipeline](#live-preview-pipeline)
+- [Rate-limit saver](#rate-limit-saver)
+- [Hardware encoder detection](#hardware-encoder-detection)
+- [Settings reference](#settings-reference)
+- [Data files and privacy](#data-files-and-privacy)
+- [Cookie profiles](#cookie-profiles)
+- [Notifications and webhooks](#notifications-and-webhooks)
+- [Archive and maintenance tools](#archive-and-maintenance-tools)
+- [Local HTTP API](#local-http-api)
+- [Project structure](#project-structure)
+- [Troubleshooting](#troubleshooting)
+- [Tests](#tests)
+- [Development](#development)
+- [Version history](#version-history)
+- [Credits and license](#credits-and-license)
+
+---
+
+## What it is
+
+**TikTok Live Recorder — Studio** is a lightweight desktop application that:
+
+1. **Watches** a list of TikTok creators for when they go live.
+2. **Previews** any live stream instantly in a low-latency, portrait-first player.
+3. **Records** one or many streams at once, directly from TikTok's CDN.
+4. **Produces clean MP4 files** with a continuous timeline, ready to play, seek, archive, or upload.
+
+The app is a small Python server (`http.server`, standard library only) that serves a polished web UI and opens it in a native Edge/Chrome WebView window via `msedgewebview2`. There is no Electron, no Node runtime, and no cloud service. Everything runs on your machine, and the server only binds to `127.0.0.1`.
+
+> **In one sentence:** it turns "I want to watch and save this livestream" into a single click, without freezing videos or hammering TikTok's APIs.
+
+---
+
+## Why it exists
+
+TikTok's live CDN is not a normal file server. It has two quirks that break naive recorders:
+
+| Quirk | Naive recorder result | This app's answer |
+|---|---|---|
+| A reconnect can resume with a tag timestamp **tens of minutes ahead** of the bytes already written | A 2-minute stream becomes a 77-minute file that freezes until the clock catches up | `FlvTimestampNormalizer` splices every jump onto one continuous timeline |
+| A dropped connection causes `IncompleteRead`; the reopened connection starts with a **new FLV header** and a reset clock | The new header is parsed as a ~5 MB tag, all later bytes are buffered forever, and the recording silently dies | Mid-stream headers are detected, removed, and the new clock is force-spliced |
+| Live room info is expensive and rate-limited | Every account checked = one request; a 20-account watchlist gets throttled or blocked | One batched `check_alive` gate, bounded pools, jitter, backoff |
+
+The result is recordings whose **duration matches the footage**, with no frozen frames, plus a watchlist that can be polled all day without tripping rate limits.
+
+---
+
+## Feature map
+
+<details>
+<summary><b>Live viewing</b></summary>
+
+- Real low-latency FLV preview through a same-origin local proxy (browsers cannot play TikTok FLV directly because of CORS and codec constraints).
+- HLS fallback with playlist and segment rewriting through the same proxy.
+- Quality picker (all advertised renditions, FLV and HLS).
+- Portrait-first stage: vertical streams are shown in full, never cropped.
+- Muted by default; click the speaker button for live audio.
+- Fullscreen, multiview (up to 9 streams), per-tile record/stop buttons.
+- The preview applies the same timestamp normalization as the recorder, so a reconnect cannot freeze the live picture either.
+
+</details>
+
+<details>
+<summary><b>Recording</b></summary>
+
+- Manual and automatic recording modes, with per-account auto-record toggles.
+- Concurrent-recording cap (default 9), drag-and-drop account ordering, live sessions rail.
+- Multiple CDN URL candidates with automatic failover on stalls and empty responses.
+- Disk-space guard, configurable maximum duration, honest failure handling (a failed conversion keeps the raw capture under a `.flv` name instead of pretending it is an MP4).
+- Video and audio are kept in sync by splicing timestamps rather than rewriting every frame.
+- FLV → MP4 conversion with `+genpts`, `avoid_negative_ts=make_zero`, and `+faststart`.
+- Activity log reports every timestamp jump and CDN reconnect it repaired, in real time.
+
+</details>
+
+<details>
+<summary><b>Monitoring and rate-limit awareness</b></summary>
+
+- Periodic checks (90 s default), with a 65 s minimum interval and jitter.
+- Bounded check pool (3 concurrent by default) for both manual and scheduled "Check all" runs.
+- Batched `check_alive` gate: one request can skip an entire offline watchlist.
+- Progressive offline backoff up to 15 minutes, configurable.
+- Recording accounts are never polled mid-stream — the stream itself is the liveness signal.
+- Optional `tikrec` signer, toggleable, so checks still work when it is unavailable.
+- Stats page with live request counters so the savings are verifiable.
+
+</details>
+
+<details>
+<summary><b>Library, archive, and playback</b></summary>
+
+- Recordings browser with in-app playback, thumbnails, search, sort, and CSV inventory export.
+- Filmstrip scrubber with buffered-range display, hover frame previews, and one-frame stepping at the recording's real frame rate (from `ffprobe`).
+- Range-enabled file serving: seeking works instantly, without downloading the whole file.
+- Bulk select, reveal, delete, `Optimize` (`+faststart` remux), `Optimize all`, and `Repair`.
+- JSON metadata sidecar and JPG thumbnail for every finished recording.
+- Retention cleanup for old files.
+
+</details>
+
+<details>
+<summary><b>Integrations and safety</b></summary>
+
+- Cookie-profile management in-app, with secret values never shown in summaries.
+- Global proxy support, Discord-compatible webhooks, granular go-live/start/finish/error alerts, optional desktop sound.
+- Optional Telegram upload.
+- Theme switcher (dark/light), state backup, safe recording-path validation.
+
+</details>
+
+---
+
+## Quick start
+
+### Windows (recommended)
+
+1. Install [Python 3.11+](https://www.python.org/downloads/) and tick **"Add python.exe to PATH"**.
+2. Install [FFmpeg](https://ffmpeg.org/download.html) and add it to `PATH` (needed for FLV → MP4 conversion).
 3. Double-click **`run.bat`**.
 
-On the first run `run.bat` creates a local `.venv` and installs the dependencies.
-After that it starts the app immediately.
+On the first run, `run.bat` creates a local `.venv` and installs dependencies. Subsequent runs start immediately. It deliberately ignores the Microsoft Store Python stub and checks the actual version.
 
-You can also run it manually:
+If FFmpeg is not found, the app still starts — preview works — but it warns that recordings will not be converted to MP4.
+
+### Manual / development setup
 
 ```powershell
 python -m venv .venv
@@ -23,105 +164,295 @@ python -m venv .venv
 .venv\Scripts\python.exe gui.py
 ```
 
+### Installed entry point
+
+The package also exposes a CLI-style launcher:
+
+```powershell
+.venv\Scripts\python.exe -m pip install -e .
+tiktok-live-recorder
+```
+
+`run.bat --setup` performs only environment setup and exits (useful for CI or pre-installing).
+
+---
+
+## Requirements
+
+| Requirement | Notes |
+|---|---|
+| Windows 10/11 | The native window uses Edge WebView2, which ships with modern Windows |
+| Python 3.11+ | Enforced by `run.bat`; the package metadata requires `>=3.11` |
+| FFmpeg on `PATH` | Used for conversion, thumbnails, metadata probing, `+faststart`, and repair |
+| Edge or Chrome | WebView2 runtime for the app window; any modern browser can also open the local URL manually |
+| Optional: `tikrec` | Third-party signer for restricted streams; can be disabled in Settings |
+
+Python dependencies (from `requirements.txt` / `pyproject.toml`):
+
+```
+ffmpeg-python>=0.2.0
+telethon>=1.42.0
+distro>=1.9.0
+curl_cffi>=0.12.0
+requests>=2.32.0
+```
+
+---
+
+## First-run walkthrough
+
+1. **Start the app.** The Studio opens with an empty hero stage and a "Live now" strip.
+2. **Add an account** by pasting `@username` or a TikTok URL into the top bar and pressing Enter (or clicking **Add account**).
+3. **Click the account tile** (or **Check live**) to resolve the room. If they are live, the hero preview starts automatically.
+4. **Click Record.** The activity log shows the stream being tried, then progress bytes and elapsed time.
+5. **Click Stop** when done. The file is converted to MP4, gets a JSON sidecar and a thumbnail, and appears in **Recordings**.
+6. Open **Settings** to change the output folder, enable auto-record, configure the encoder, or add webhooks.
+
+> **Tip:** `Alt+1` … `Alt+7` jump between pages. See [Keyboard shortcuts](#keyboard-shortcuts).
+
+---
+
 ## Adding creators
 
-Paste any of these into the top bar — they all resolve to the same account:
+The quick-add box accepts all of these and resolves them to the same account:
 
 ```
 @the.whimsy.house
 https://www.tiktok.com/@the.whimsy.house
 https://www.tiktok.com/@the.whimsy.house/live?enter_from=message&enter_from_merge=chat
-https://vm.tiktok.com/<short-code>/          (redirect is followed once)
+https://vm.tiktok.com/<short-code>/        # redirect is followed once
 ```
 
-## Features
+Accounts can also store **tags**, **notes**, and a **priority** (double-click the account details row to edit). Drag-and-drop reorders the watchlist, which matters when the concurrent-recording cap is reached.
 
-- **Live preview** — real video, muted, low-latency FLV with a quality picker
-  and fullscreen. Click the speaker button to enable or mute live audio.
-- **Portrait-first** — vertical TikTok lives are shown in full, never cropped.
-- **Multiview** — up to 9 live streams side by side, each with its own
-  Record/Stop button.
-- **Multi-account recording** — per-account auto-record, drag-and-drop ordering,
-  a concurrent-recording cap, and a live sessions rail.
-- **Rate-limit-aware monitoring** — scheduled checks enforce a 65-second
-  minimum, stagger requests with jitter, and back off after errors. Both manual
-  and scheduled “Check all” runs use a bounded pool (3 concurrent checks by
-  default, configurable in Settings) instead of bursting every account at once.
-- **Lean room lookup** — live state, metadata and stream URLs come from a single
-  room-info request. The third-party `tikrec` signer is optional (toggle in
-  Settings) so checks keep working when it is unavailable.
-- **Rate-limit saver** — one batched `check_alive` call gates a whole watchlist
-  before any per-room room/info fetch; offline accounts back off progressively
-  (up to 15 min by default), and recording accounts are never polled mid-stream.
-  A 20-account offline watchlist goes from **20 requests to 1** per cycle.
-  Live accounts still use the normal poll interval. The Stats page shows live
-  request counters so you can verify the savings.
-- **Automatic account checks** — all tracked accounts are checked periodically
-  (90 seconds by default). The manual “Check all” buttons have a 65-second
-  cooldown, including a server-side guard.
-- **Independent live notifications** — enable the global notification switch
-  to check all tracked accounts and alert once when any account transitions
-  from offline to live, without enabling recording.
-- **Recordings browser** — play, reveal, or delete finished files.
-- **Viewer stats and activity log** — track viewers over time, compare peak and
-  current viewers per account, browse a recording-sessions timeline, export
-  CSVs, and watch the engine work in real time. Finished recordings get a JSON
-  metadata sidecar and a JPG thumbnail.
-- **Archive tools** — search and sort recordings, export a CSV inventory, and
-  use retention cleanup for old files.
-- **Enhanced recordings browser** — preview videos in-app, generate thumbnails,
-  change playback speed, select multiple files, and reveal or delete them in
-  bulk. Recordings are remuxed with `+faststart` so seeking works instantly;
-  older files can be repaired with **Optimize** / **Optimize all**. The
-  **Repair** action re-encodes files whose CDN reconnects caused multi-hour
-  timestamp jumps (the "frozen frame for an hour" problem) onto a continuous
-  timeline.
-- **GPU encoding** — repair and re-encode jobs auto-detect a working GPU
-  encoder (NVIDIA NVENC → Intel QSV → AMD AMF → CPU fallback) and expose an
-  encoder selector in Settings. Detection caches a one-time probe per launch.
-- **Cookie profiles in-app** — add, edit and delete cookie profiles on the
-  **Cookies** page (`Alt+7`) without hand-editing JSON files. Profile files are
-  cached by modification time, and secret values are never shown in summaries.
-- **Proxy and webhooks** — set a global proxy URL and a Discord-compatible
-  webhook in Settings, with granular alerts for go-live, recording start,
-  completion and failure (plus an optional desktop sound).
-- **Safety controls** — minimum free-space protection, safe recording-path
-  validation, configurable maximum duration, and state backup.
-- **Account organization** — store tags, notes, and priorities for tracked
-  creators (double-click the account details row to edit them).
-- **Frame-accurate scrubber** — the in-app player has a filmstrip timeline,
-  buffered-range display, hover frame previews, and one-frame stepping using the
-  recording's real frame rate (from ffprobe). Drag the timeline or use the
-  keyboard for editor-style control.
-- **Health and accessibility** — inspect disk/FFmpeg health, switch themes, and
-  use `Alt+1` through `Alt+7` to navigate pages.
+---
 
-### Player shortcuts
+## The UI, page by page
+
+| Page | Shortcut | What you can do |
+|---|---|---|
+| **Studio** | `Alt+1` | Live hero preview, quality picker, audio toggle, fullscreen, record/stop, live-now strip, hero/multiview switch, active sessions rail |
+| **Accounts** | `Alt+2` | Add/remove accounts, edit tags/notes/priority, per-account auto-record, room IDs, cookie-profile assignment, drag-to-reorder |
+| **Cookies** | `Alt+3` | Add, edit, and delete cookie profiles without hand-editing JSON; secrets are never displayed |
+| **Recordings** | `Alt+4` | Browse/play/search/sort records, thumbnails, player scrubber, bulk select/reveal/delete, export CSV, optimize and repair |
+| **Stats** | `Alt+5` | Viewer time series, peak vs current viewers, sessions timeline, request counters, CSV export |
+| **Activity** | `Alt+6` | Real-time log of checks, recordings, repairs, reconnects, and errors; clear log |
+| **Settings** | `Alt+7` | Output folder, polling, concurrency, bitrate, encoder, proxy, webhooks, notifications, theme, retention, safety limits |
+
+### The player
+
+The in-app recording player behaves like an editor:
+
+- Filmstrip timeline with buffered-range display and hover frame previews.
+- Frame stepping uses the recording's **real** frame rate, read from `ffprobe` (not a hard-coded 30 fps).
+- Drag the scrubber or use the keyboard for precise control.
+
+---
+
+## Keyboard shortcuts
+
+### Navigation
 
 | Key | Action |
-|-----|--------|
+|---|---|
+| `Alt+1` … `Alt+7` | Studio → Accounts → Cookies → Recordings → Stats → Activity → Settings |
+
+### Recording player
+
+| Key | Action |
+|---|---|
 | `Space` | Play / pause |
-| `←` / `→` | Previous / next frame |
-| `Shift+←` / `Shift+→` or `J` / `L` | Back / forward 1 second |
 | `,` / `.` | Previous / next frame |
+| `Shift+←` / `Shift+→` or `J` / `L` | Back / forward 1 second |
 | `K` | Pause |
 | `Home` / `End` | Start / end of recording |
 | `Esc` | Close player |
 
-## Data and settings
+---
+
+## How recording works
+
+```
+TikTok CDN (FLV)
+      │  raw chunks, 4096 bytes at a time
+      ▼
+FlvTimestampNormalizer
+      │  parses FLV tags as they arrive
+      │  · keeps the 9-byte header + PreviousTagSize0 once
+      │  · splices backward/oversized timestamp jumps to a 40 ms step
+      │  · detects mid-stream reconnects and splices their reset clock
+      ▼
+continuous FLV capture (*_flv.mp4)
+      │  ffmpeg -fflags +genpts -avoid_negative_ts make_zero
+      │        -c copy (or encoder when bitrate is set) -movflags +faststart
+      ▼
+final MP4 + .json sidecar + .jpg thumbnail
+```
+
+### The FLV timeline problem
+
+Every FLV tag carries a 32-bit millisecond timestamp. When TikTok's CDN reconnects, it can resume with a timestamp tens of minutes ahead of the bytes already written. Remuxing that raw concatenation produces a file whose **clock runs through dead time**: the player shows a frozen frame until the clock catches up. A 2-minute stream can appear as a 77-minute file.
+
+The legacy symptom was described as *"a frozen frame for an hour."*
+
+### Timestamp normalization
+
+`FlvTimestampNormalizer` (in `src/gui/recorder_service.py`) parses tags incrementally:
+
+- It consumes the 9-byte FLV header and the 4-byte `PreviousTagSize0` exactly once. Missing that second field would desynchronize the parser and silently discard almost the whole recording.
+- For every tag, it compares the adjusted timestamp to the previous one. A backward jump or a forward jump larger than **2000 ms** is treated as a reconnect.
+- It shifts the **rest of that segment** by a constant offset so tags play back-to-back while preserving their original frame spacing. Rewriting every tag to `last_ts + step` instead would stretch playback to roughly half speed when TikTok starts a stream with a large timestamp.
+- The splice step is **40 ms**. Every repaired jump increments `splices` and, when a callback is attached, is reported to the Activity log immediately.
+
+### CDN reconnects
+
+An `IncompleteRead` means the connection broke mid-chunk:
+
+```
+Network hiccup (('Connection broken: IncompleteRead(3771 bytes read, 325 more expected)', ...)) — retrying…
+```
+
+The recorder reopens the URL. The new connection starts with a **fresh FLV header** and its timestamps restart at zero. Two things must happen:
+
+1. The new header must never be written into the middle of the FLV file — parsing `FLV\x01…` as a tag yields a bogus ~5 MB data size, so the normalizer would buffer every subsequent byte waiting for a tag that never completes, silently freezing the recording.
+2. The new connection's clock must be force-spliced onto the existing timeline, regardless of its first timestamp.
+
+The normalizer scans pending bytes for the FLV signature (including inside a partial tag left behind by the truncated chunk), discards the orphaned bytes and header, sets `pending_resync`, and splices the first tag of the new segment. `reconnects` is counted alongside `splices`, and the Activity log reports both:
+
+```
+Repaired 1 CDN reconnect(s) and 2 timestamp jump(s) in stream 1 — playback will stay continuous.
+```
+
+> **Important:** footage transmitted *after* a hard disconnect was never written to disk and cannot be recovered from the MP4. The repair prevents the freeze; it cannot invent missing seconds.
+
+### Conversion to MP4
+
+The raw capture is remuxed with:
+
+```text
+-fflags +genpts -avoid_negative_ts make_zero -c copy -movflags +faststart
+```
+
+`+faststart` moves the `moov` index to the front so browsers can seek without downloading the entire file. When a bitrate is configured, the video is re-encoded with the selected GPU encoder while audio is copied.
+
+If conversion fails, the raw capture is kept under an honest `.flv` name and the failure is logged — an FLV is never served or reported as a completed MP4.
+
+### Live preview pipeline
+
+Browsers cannot play TikTok FLV directly (CORS + no native FLV support), so the server:
+
+1. Resolves CDN URLs server-side.
+2. Proxies FLV bytes through `/stream/<name>` as chunked `video/x-flv`.
+3. Rewrites HLS playlists so every segment goes through `/hls/<name>/asset`.
+4. Runs FLV bytes through the **same** `FlvTimestampNormalizer` used for recording, so the browser player cannot freeze on a reconnect either.
+
+The frontend uses `mpegts.js` for FLV and `hls.js` for HLS, with live latency chasing enabled.
+
+---
+
+## Rate-limit saver
+
+The watchlist is designed to be polled continuously without hammering TikTok:
+
+| Mechanism | Detail |
+|---|---|
+| Batch gate | One `check_alive` call decides whether any account in the watchlist is worth checking; a 20-account offline list goes from **20 requests to 1** per cycle |
+| Minimum interval | 65 s between checks, including a server-side guard on manual "Check all" |
+| Jitter | Staggered requests instead of bursts |
+| Bounded pool | 3 concurrent checks by default, configurable via `check_concurrency` |
+| Offline backoff | Progressive, up to `offline_backoff_max` (900 s / 15 min) |
+| No mid-stream polling | While bytes arrive, the stream is the liveness signal; recording accounts are never re-checked |
+| Optional signer | `tikrec` can be disabled if it is unavailable |
+
+The **Stats** page exposes live request counters (and a reset button), so you can verify the savings rather than trust them.
+
+---
+
+## Hardware encoder detection
+
+Repair and bitrate-limited conversion jobs pick the best available H.264 encoder:
+
+```
+h264_nvenc  →  h264_qsv  →  h264_amf  →  h264_mf  →  libx264
+```
+
+- Detection runs **once per launch** with a tiny test encode, then caches the result.
+- NVENC is probed at a realistic 320×240 size because it rejects very small frames.
+- The chosen encoder is shown in **Settings** and can be overridden explicitly.
+- System health surfaces the active encoder.
+
+---
+
+## Settings reference
+
+All settings live in `gui_state.json` and are editable in the **Settings** page. Defaults:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `output_dir` | `%USERPROFILE%\Videos\TikTokRecorder` | Where finished MP4s, sidecars, and thumbnails are saved |
+| `poll_interval` | `90` | Seconds between automatic account checks |
+| `auto_record` | `false` | Global automatic recording toggle |
+| `notify_all_live` | `false` | Alert when any tracked account goes live |
+| `max_concurrent` | `9` | Cap on simultaneous recordings |
+| `bitrate` | `""` | Optional target bitrate; empty means stream copy |
+| `ffmpeg_path` | `ffmpeg` | Path or command for the FFmpeg binary |
+| `telegram` | `false` | Enable Telegram upload |
+| `preview_quality` | `best` | Preferred preview rendition |
+| `strip_limit` | `9` | Maximum tiles in the live strip / multiview |
+| `min_free_gb` | `5` | Stop recording below this much free disk space |
+| `retention_days` | `0` | Delete recordings older than N days (0 disables) |
+| `max_recording_seconds` | `0` | Per-recording duration cap (0 disables) |
+| `theme` | `dark` | `dark` or `light` |
+| `use_tikrec` | `true` | Use the optional third-party signer |
+| `check_concurrency` | `3` | Parallel account checks |
+| `proxy` | `""` | Global HTTP(S) proxy URL |
+| `webhook_url` | `""` | Discord-compatible webhook endpoint |
+| `notify_on_live` | `true` | Notify on offline → live transition |
+| `notify_on_start` | `false` | Notify when a recording starts |
+| `notify_on_finish` | `true` | Notify when a recording completes |
+| `notify_on_error` | `true` | Notify on failures |
+| `notify_sound` | `true` | Optional desktop notification sound |
+| `encoder` | `auto` | `auto` or an explicit encoder name |
+| `rate_saver` | `true` | Enable the batched rate-limit gate |
+| `offline_backoff_max` | `900` | Maximum offline backoff in seconds |
+
+---
+
+## Data files and privacy
 
 | File | Purpose |
-|------|---------|
-| `gui_state.json` | Accounts, settings, and stats (managed by the app) |
-| `src/cookies.json` and `src/cookies-*.json` | TikTok cookie profiles for restricted streams |
-| `src/telegram.json` | Optional Telegram upload credentials |
+|---|---|
+| `gui_state.json` | Accounts, settings, stats, and session log — managed by the app |
+| `src/cookies.json`, `src/cookies-*.json` | TikTok cookie profiles for restricted streams |
+| `src/telegram.json` | Optional Telegram credentials |
+| `%USERPROFILE%\Videos\TikTokRecorder\` | Recordings, `.json` sidecars, `.jpg` thumbnails |
 
-Recordings are saved to the output folder set in **Settings** (default
-`Videos\TikTokRecorder`).
+<details>
+<summary><b>Security and privacy notes</b></summary>
 
-Cookie profiles are loaded from `src/cookies.json` and any additional
-`src/cookies-*.json` files. The original `cookies.json` format (a single JSON
-object) remains supported; additional files use this format:
+- The server binds **only** to `127.0.0.1`; nothing is exposed to the LAN or internet.
+- Closing the app window stops the server.
+- Cookie files contain authentication secrets: keep them private and out of version control (`.gitignore` excludes them).
+- Recording paths are validated before any read/write/delete operation.
+- Cookie profile summaries never reveal secret values.
+- A state backup action is available in Settings.
+
+</details>
+
+---
+
+## Cookie profiles
+
+Cookie profiles live in `src/cookies.json` plus any `src/cookies-*.json` files. The original single-object format is still supported:
+
+```json
+{
+  "sessionid": "...",
+  "sessionid_ss": "..."
+}
+```
+
+Additional files use the named format:
 
 ```json
 {
@@ -133,32 +464,251 @@ object) remains supported; additional files use this format:
 }
 ```
 
-Accounts are assigned profiles in order. Each profile gets a stable device ID
-derived from its session cookie, and checks, previews, and recordings use the
-same isolated cookie/device connection. Cookie files contain authentication
-secrets and should remain private.
+- Profiles are cached by modification time and size, so checks do not repeatedly hit the disk.
+- Accounts are assigned profiles in order.
+- Each profile gets a **stable device ID** derived from its session cookie, so checks, previews, and recordings use one isolated connection.
+- Manage profiles on the **Cookies** page (`Alt+3`) — no manual JSON editing needed.
 
-## Requirements
+---
 
-- Windows 10/11 with Edge or Chrome
-- Python 3.11+
-- FFmpeg on `PATH` for MP4 conversion
+## Notifications and webhooks
 
-The server only listens on `127.0.0.1`, so nothing is exposed to the network.
-Closing the app window stops the server.
+- **Go-live notifications** can be enabled independently of recording: the app checks the whole watchlist and alerts once when any account transitions offline → live.
+- **Discord-compatible webhook** with granular toggles for go-live, recording start, finish, and error.
+- Optional **desktop sound** on notifications.
+- Optional **Telegram upload** via `src/telegram.json`.
+
+---
+
+## Archive and maintenance tools
+
+| Action | What it does |
+|---|---|
+| **Optimize** | Remux one MP4 with `+faststart` so it can be seeked immediately |
+| **Optimize all** | Optimize every recording that is not already faststart |
+| **Repair** | Re-encode a file with multi-hour timestamp jumps onto a continuous timeline using `setpts=N/FRAME_RATE/TB` and `asetpts=N/SR/TB` |
+| **Retention cleanup** | Delete recordings older than `retention_days` |
+| **Export CSV** | Inventory of recordings; stats exports also available |
+| **Reveal / Delete** | Open the file in Explorer or remove it, with bulk selection support |
+
+---
+
+## Local HTTP API
+
+The UI and the Python backend talk over a small JSON API on localhost. Everything is same-origin; static assets have `Cache-Control: no-store`.
+
+### Read endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/bootstrap` | Initial state: accounts, settings, stats, logs |
+| `GET /api/accounts` | Public account list |
+| `GET /api/settings` | Current settings |
+| `GET /api/recordings` | Recording inventory with metadata |
+| `GET /api/recordings/file?path=…` | Stream a recording with full HTTP Range support |
+| `GET /api/recordings/thumb?path=…` | Thumbnail JPEG |
+| `GET /api/recordings/metadata?path=…` | ffprobe-derived metadata |
+| `GET /api/stats`, `/api/stats/export` | Stats and CSV export |
+| `GET /api/logs`, `/api/events` | Activity log and Server-Sent Events stream |
+| `GET /api/preview/<name>?q=…` | Resolve preview mode/URL |
+| `GET /stream/<name>?q=…` | Normalized FLV proxy |
+| `GET /hls/<name>/…` | HLS playlist/segment proxy |
+| `GET /api/health` | Disk/FFmpeg/encoder health |
+| `GET /api/request-stats` | Rate-limit counters |
+
+### Action endpoints (POST)
+
+| Endpoint | Purpose |
+|---|---|
+| `/api/accounts`, `/api/accounts/reorder`, `/api/accounts/<name>` | Manage watchlist |
+| `/api/check-all`, `/api/stop-all`, `/api/retry` | Bulk control |
+| `/api/cookie-profiles`, `/api/cookie-profiles/<id>` | Cookie profile CRUD |
+| `/api/settings` | Update settings |
+| `/api/recordings/delete`, `/reveal`, `/play`, `/export` | Recording actions |
+| `/api/recordings/optimize`, `/optimize-all`, `/repair` | Maintenance |
+| `/api/maintenance/retention`, `/api/backup` | Cleanup and backup |
+| `/api/logs/clear`, `/api/request-stats/reset`, `/api/open-folder` | Utilities |
+
+---
+
+## Project structure
+
+```text
+jargon/
+├── gui.py                         # Native WebView launcher
+├── run.bat                        # Windows bootstrap (venv + deps + launch)
+├── pyproject.toml                 # Package metadata and console script
+├── requirements.txt               # Runtime dependencies
+├── efficiency.html                # Request-engine efficiency report
+├── src/
+│   ├── core/
+│   │   ├── tiktok_api.py          # Room resolution, stream URLs, download, batch gate
+│   │   └── tiktok_recorder.py     # CLI recorder core (legacy entry point)
+│   ├── gui/
+│   │   ├── recorder_service.py    # RecordingJob + FlvTimestampNormalizer
+│   │   ├── live_info.py           # Viewer/metadata fetcher
+│   │   └── webapp/
+│   │       ├── server.py          # Local HTTP API, Range serving, SSE, proxies
+│   │       ├── state.py           # Accounts, settings, stats, jobs, maintenance
+│   │       ├── stream.py          # FLV/HLS same-origin proxying
+│   │       ├── launcher.py        # WebView2 window + server startup
+│   │       └── web/
+│   │           ├── index.html     # App shell and all page markup
+│   │           ├── app.js         # UI logic, players, shortcuts
+│   │           ├── styles.css     # Theme tokens and all component styles
+│   │           └── vendor/        # Bundled hls.js and mpegts.js
+│   ├── utils/
+│   │   ├── encoder.py             # GPU encoder detection and args
+│   │   ├── video_management.py    # File maintenance helpers
+│   │   ├── enums.py               # Version, errors, modes
+│   │   ├── notifier.py            # Webhook/desktop notifications
+│   │   └── ...                    # Logging, config, request metrics
+│   ├── http_utils/http_client.py  # Lean HTTP client
+│   └── upload/telegram.py         # Optional Telegram upload
+├── tests/                         # 52 standard-library unittest cases
+└── gui_state.json                 # Local state (git-ignored)
+```
+
+---
+
+## Troubleshooting
+
+<details>
+<summary><b>"ffmpeg was not found on PATH"</b></summary>
+
+Preview still works. Install FFmpeg from [ffmpeg.org](https://ffmpeg.org/download.html), add its `bin` folder to `PATH`, and restart the app. You can also set an explicit path in **Settings → ffmpeg_path**.
+
+</details>
+
+<details>
+<summary><b>A recording is much shorter than the session ran</b></summary>
+
+Check the Activity log for `CDN reconnect(s)` or `timestamp jump(s)`. Dead time from a disconnect is spliced out, so media duration can be shorter than wall-clock recording time. Footage sent after a hard disconnect was never captured and cannot be recovered from the MP4.
+
+</details>
+
+<details>
+<summary><b>A recording froze or ran for hours</b></summary>
+
+This is the legacy timestamp-jump symptom. Open **Recordings → Repair** on that file; it re-encodes onto a continuous timeline with the detected GPU encoder. New recordings are normalized as they arrive, so this should not recur.
+
+</details>
+
+<details>
+<summary><b>The live preview freezes or buffers</b></summary>
+
+The preview now applies the same reconnect normalization as recordings. If it still stalls, switch quality (FLV ↔ HLS), then check the Activity log for a network error. A stalled CDN connection causes the browser player to reconnect after ~2.5 seconds.
+
+</details>
+
+<details>
+<summary><b>"Captcha required or country blocked" / WAF blocked</b></summary>
+
+Use a VPN, a room ID, or authenticated cookies. Set up a cookie profile on the **Cookies** page. Automatic/followers modes require an unblocked country.
+
+</details>
+
+<details>
+<summary><b>Account is private / live is restricted</b></summary>
+
+Add cookies for an account that can see the stream. The app reports the specific cause in the Activity log.
+
+</details>
+
+<details>
+<summary><b>Rate-limit warnings or no stream info</b></summary>
+
+Increase `poll_interval`, keep `rate_saver` enabled, lower `check_concurrency`, and avoid clicking "Check all" repeatedly — it has a 65-second cooldown by design.
+
+</details>
+
+<details>
+<summary><b>"No playable stream"</b></summary>
+
+The account may be offline, the room may be ended but still expose stale URLs, or all CDN candidates may have returned empty responses. The resolver rejects ended rooms and tries alternate URLs before giving up.
+
+</details>
+
+---
 
 ## Tests
 
-A small standard-library test suite covers stream resolution, state persistence,
-Range-enabled recording playback and recording health guards:
+The suite uses only the Python standard library (`unittest`) — no pytest required:
 
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-## Credits
+**52 tests pass.** Coverage:
 
-Based on [Michele0303/tiktok-live-recorder](https://github.com/Michele0303/tiktok-live-recorder).
-Released under the MIT license — see [LICENSE](LICENSE).
+| File | Area |
+|---|---|
+| `test_tiktok_api.py` | Payload parsing, stream ordering, live/ended-room resolution, optional signer |
+| `test_recorder_health.py` | FLV tag parsing, timestamp jumps, reconnect headers, conversion failure handling, disk guard |
+| `test_preview_timestamps.py` | Preview proxy normalization, split chunks, non-FLV passthrough, opt-out |
+| `test_server_ranges.py` | Range/HEAD requests, metadata endpoints, memory-safe file serving |
+| `test_state.py` | State persistence and safe defaults |
+| `test_stats_and_limits.py` | Metrics, batch gate, stats enrichment and CSV export |
+| `test_new_features.py` | Faststart detection, webhook formatting |
+| `test_links.py` | Link/URL handling |
 
-This project is not affiliated with TikTok. Use it at your own risk.
+---
+
+## Development
+
+```powershell
+# Setup
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# Run the app
+.venv\Scripts\python.exe gui.py
+
+# Run tests
+.venv\Scripts\python.exe -m unittest discover -s tests -t .
+
+# Build a distributable wheel/sdist
+.venv\Scripts\python.exe -m pip install build
+.venv\Scripts\python.exe -m build
+```
+
+Architecture notes:
+
+- The backend uses only `http.server` from the standard library; `ThreadingHTTPServer` handles concurrent requests.
+- The UI is plain HTML/CSS/JS with bundled `mpegts.js` and `hls.js` — no build step.
+- Recording runs in threads (not processes) with a `threading.Event` for cooperative stop.
+- State changes are broadcast to the UI over Server-Sent Events (`/api/events`).
+- All time-sensitive repairs happen in `FlvTimestampNormalizer`, which is shared by the recorder and the preview proxy.
+
+Contributions should keep new behavior covered by a `unittest` case in `tests/` and avoid adding secrets or local state to version control.
+
+---
+
+## Version history
+
+### 7.7.1 — current
+
+- Fixed FLV timestamp jumps from CDN reconnects by normalizing tags as they arrive (40 ms splice step, 2 s gap threshold).
+- Fixed the "frozen frame for an hour" class of bugs: pre-repaired files are re-encoded onto a continuous timeline.
+- Added detection of mid-stream FLV headers caused by `IncompleteRead` reconnects, with forced clock splicing.
+- Applied the same normalization to the live preview proxy, so previews no longer freeze on reconnect.
+- Reports repairs and reconnects in the Activity log in real time.
+- Added automatic GPU encoder detection (NVENC → QSV → AMF → MF → CPU) and an encoder selector in Settings.
+- Added `-fflags +genpts`, `-avoid_negative_ts make_zero`, and `+faststart` to conversion.
+- Added preview normalization and reconnect regression tests.
+
+### Earlier highlights
+
+- Batched `check_alive` rate-limit gate and progressive offline backoff.
+- Multiview, filmstrip scrubber, cookie profiles in-app, webhooks, retention cleanup.
+- Rejection of ended rooms with stale stream URLs and alternate-CDN failover.
+
+---
+
+## Credits and license
+
+This project is based on [Michele0303/tiktok-live-recorder](https://github.com/Michele0303/tiktok-live-recorder).
+
+Released under the [MIT License](LICENSE) — Copyright (c) 2023 Michele.
+
+> **Disclaimer:** This project is not affiliated with, endorsed by, or connected to TikTok. Use it at your own risk and respect the terms of service of the platforms you access.
