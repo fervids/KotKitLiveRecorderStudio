@@ -29,6 +29,12 @@ const state = {
   scrubToken: 0,
   scrubSeeking: false,
   lastHoverTime: -1,
+  zoom: {
+    scale: 1, x: 0, y: 0,
+    dragging: false, lastX: 0, lastY: 0,
+    pointers: new Map(), pinch: null,
+    badgeTimer: 0,
+  },
 };
 
 /* ------------------------------------------------------------------ utils */
@@ -1077,6 +1083,171 @@ function updateScrubber() {
   $("#scrubBuffered").style.width = dur ? `${Math.min(100, (buffered / dur) * 100)}%` : "0%";
 }
 
+/* ------------------------------------------------------------- video zoom */
+const ZOOM_MIN = 1;
+const ZOOM_MAX = 8;
+const ZOOM_FACTOR = 1.25;
+
+function zoomBaseSize() {
+  const stage = $("#playerStage");
+  const v = $("#recordingPlayer");
+  // offsetWidth/Height ignore transforms, so this is the unzoomed fit size.
+  const w = v.offsetWidth || v.videoWidth || stage.clientWidth;
+  const h = v.offsetHeight || v.videoHeight || stage.clientHeight;
+  return { w: Math.max(1, w), h: Math.max(1, h) };
+}
+
+function zoomPanLimits() {
+  const stage = $("#playerStage");
+  const base = zoomBaseSize();
+  return {
+    x: Math.max(0, (base.w * state.zoom.scale - stage.clientWidth) / 2),
+    y: Math.max(0, (base.h * state.zoom.scale - stage.clientHeight) / 2),
+  };
+}
+
+function applyZoom() {
+  const z = state.zoom;
+  const lim = zoomPanLimits();
+  z.x = Math.max(-lim.x, Math.min(lim.x, z.x));
+  z.y = Math.max(-lim.y, Math.min(lim.y, z.y));
+  $("#recordingPlayer").style.transform =
+    `translate(${z.x.toFixed(2)}px, ${z.y.toFixed(2)}px) scale(${z.scale.toFixed(4)})`;
+  $("#playerStage").classList.toggle("zoomed", z.scale > ZOOM_MIN + 1e-3);
+  $("#zoomReset").textContent = `${Math.round(z.scale * 100)}%`;
+  $("#zoomOut").disabled = z.scale <= ZOOM_MIN + 1e-3;
+  $("#zoomIn").disabled = z.scale >= ZOOM_MAX - 1e-3;
+}
+
+function showZoomBadge() {
+  const badge = $("#zoomBadge");
+  badge.textContent = `${Math.round(state.zoom.scale * 100)}%`;
+  badge.classList.add("show");
+  clearTimeout(state.zoom.badgeTimer);
+  state.zoom.badgeTimer = setTimeout(() => badge.classList.remove("show"), 900);
+}
+
+function setZoom(next, anchor = null, silent = false) {
+  const z = state.zoom;
+  const prev = z.scale;
+  const target = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, next));
+  if (Math.abs(target - prev) < 1e-4) { applyZoom(); return; }
+  // Keep the content under the cursor/finger pinned while the scale changes.
+  const rect = $("#playerStage").getBoundingClientRect();
+  const ax = anchor ? anchor.x - rect.left - rect.width / 2 : 0;
+  const ay = anchor ? anchor.y - rect.top - rect.height / 2 : 0;
+  const ratio = target / prev;
+  z.x = ax + ratio * (z.x - ax);
+  z.y = ay + ratio * (z.y - ay);
+  z.scale = target;
+  applyZoom();
+  if (!silent) showZoomBadge();
+}
+
+function zoomBy(factor, anchor = null) { setZoom(state.zoom.scale * factor, anchor); }
+
+function resetZoom(silent = false) {
+  const z = state.zoom;
+  z.scale = ZOOM_MIN; z.x = 0; z.y = 0;
+  z.pointers.clear(); z.pinch = null; z.dragging = false;
+  $("#playerStage").classList.remove("panning");
+  applyZoom();
+  if (!silent) showZoomBadge();
+}
+
+function zoomToFill() {
+  const stage = $("#playerStage");
+  const base = zoomBaseSize();
+  const fill = Math.min(ZOOM_MAX, Math.max(stage.clientWidth / base.w, stage.clientHeight / base.h));
+  // Clicking Fill again returns to the fitted 1x view.
+  const atFill = state.zoom.scale > ZOOM_MIN + 1e-3
+    && Math.abs(state.zoom.scale - fill) < 0.02;
+  if (atFill) resetZoom(); else setZoom(fill);
+}
+
+function initPlayerZoom() {
+  const stage = $("#playerStage");
+  const z = state.zoom;
+
+  stage.addEventListener("wheel", (ev) => {
+    if (!$("#playerModal").classList.contains("open")) return;
+    ev.preventDefault();
+    const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? stage.clientHeight : 1;
+    zoomBy(Math.exp(-ev.deltaY * unit * 0.0015), { x: ev.clientX, y: ev.clientY });
+  }, { passive: false });
+
+  stage.addEventListener("dblclick", (ev) => {
+    if (!$("#playerModal").classList.contains("open")) return;
+    if (z.scale > ZOOM_MIN + 1e-3) resetZoom();
+    else setZoom(Math.min(ZOOM_MAX, 2), { x: ev.clientX, y: ev.clientY });
+  });
+
+  const midpoint = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+
+  stage.addEventListener("pointerdown", (ev) => {
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    z.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    try { stage.setPointerCapture(ev.pointerId); } catch (_) {}
+    if (z.pointers.size === 1) {
+      z.dragging = z.scale > ZOOM_MIN + 1e-3;
+      z.lastX = ev.clientX; z.lastY = ev.clientY;
+      stage.classList.toggle("panning", z.dragging);
+    } else if (z.pointers.size === 2) {
+      const [a, b] = [...z.pointers.values()];
+      z.dragging = false;
+      stage.classList.remove("panning");
+      z.pinch = {
+        dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+        scale: z.scale,
+        mid: midpoint(a, b),
+        x: z.x, y: z.y,
+      };
+    }
+  });
+
+  stage.addEventListener("pointermove", (ev) => {
+    if (!z.pointers.has(ev.pointerId)) return;
+    z.pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (z.pointers.size >= 2 && z.pinch) {
+      const [a, b] = [...z.pointers.values()];
+      const mid = midpoint(a, b);
+      z.x = z.pinch.x + (mid.x - z.pinch.mid.x);
+      z.y = z.pinch.y + (mid.y - z.pinch.mid.y);
+      setZoom(z.pinch.scale * Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)) / z.pinch.dist, mid, true);
+      showZoomBadge();
+    } else if (z.dragging) {
+      z.x += ev.clientX - z.lastX;
+      z.y += ev.clientY - z.lastY;
+      z.lastX = ev.clientX; z.lastY = ev.clientY;
+      applyZoom();
+    }
+  });
+
+  const endPointer = (ev) => {
+    z.pointers.delete(ev.pointerId);
+    if (z.pointers.size < 2) z.pinch = null;
+    if (z.pointers.size === 1) {
+      const [p] = [...z.pointers.values()];
+      z.dragging = z.scale > ZOOM_MIN + 1e-3;
+      z.lastX = p.x; z.lastY = p.y;
+      stage.classList.toggle("panning", z.dragging);
+    } else if (!z.pointers.size) {
+      z.dragging = false;
+      stage.classList.remove("panning");
+    }
+  };
+  stage.addEventListener("pointerup", endPointer);
+  stage.addEventListener("pointercancel", endPointer);
+
+  $("#zoomOut").addEventListener("click", () => zoomBy(1 / ZOOM_FACTOR));
+  $("#zoomIn").addEventListener("click", () => zoomBy(ZOOM_FACTOR));
+  $("#zoomReset").addEventListener("click", () => resetZoom());
+  $("#zoomFill").addEventListener("click", zoomToFill);
+  window.addEventListener("resize", () => {
+    if ($("#playerModal").classList.contains("open")) applyZoom();
+  });
+}
+
 function scrubLoop() {
   if (!$("#playerModal").classList.contains("open")) return;
   updateScrubber();
@@ -1153,6 +1324,7 @@ async function openRecordingPlayer(rec) {
   player.playbackRate = Number($("#playbackSpeed").value) || 1;
   modal.classList.add("open");
   modal.setAttribute("aria-hidden", "false");
+  resetZoom(true);
   updatePlayToggle();
   cancelAnimationFrame(state.scrubRAF);
   state.scrubRAF = requestAnimationFrame(scrubLoop);
@@ -1177,6 +1349,7 @@ function closeRecordingPlayer() {
   sv.removeAttribute("src");
   sv.load();
   $("#scrubTooltip").style.display = "none";
+  resetZoom(true);
   $("#playerModal").classList.remove("open");
   $("#playerModal").setAttribute("aria-hidden", "true");
   state.playerMeta = null;
@@ -1771,6 +1944,7 @@ $("#stepFwd").addEventListener("click", () => stepFrames(1));
 $("#secondBack").addEventListener("click", () => stepSeconds(-1));
 $("#secondFwd").addEventListener("click", () => stepSeconds(1));
 $("#playToggle").addEventListener("click", togglePlay);
+initPlayerZoom();
 ["play", "pause", "seeked", "timeupdate", "loadedmetadata"].forEach((evt) =>
   $("#recordingPlayer").addEventListener(evt, updateScrubber)
 );
@@ -1796,6 +1970,8 @@ window.addEventListener("mouseup", () => { state.scrubbing = false; });
 
 document.addEventListener("keydown", (e) => {
   if (!$("#playerModal").classList.contains("open")) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || "") || e.target?.isContentEditable) return;
   const v = $("#recordingPlayer");
   const key = e.key.toLowerCase();
   if (e.key === " ") { e.preventDefault(); togglePlay(); }
@@ -1808,6 +1984,10 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === ".") stepFrames(1);
   else if (e.key === "Home") { e.preventDefault(); v.pause(); updatePlayToggle(); seekTo(0); }
   else if (e.key === "End") { e.preventDefault(); v.pause(); updatePlayToggle(); seekTo(playerDuration()); }
+  else if (e.key === "+" || e.key === "=") { e.preventDefault(); zoomBy(ZOOM_FACTOR); }
+  else if (e.key === "-" || e.key === "_") { e.preventDefault(); zoomBy(1 / ZOOM_FACTOR); }
+  else if (e.key === "0") { e.preventDefault(); resetZoom(); }
+  else if (key === "f") { e.preventDefault(); zoomToFill(); }
 }, true);
 
 $$("[data-close-player]").forEach((el) => el.addEventListener("click", closeRecordingPlayer));

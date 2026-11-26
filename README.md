@@ -246,6 +246,7 @@ The in-app recording player behaves like an editor:
 - Filmstrip timeline with buffered-range display and hover frame previews.
 - Frame stepping uses the recording's **real** frame rate, read from `ffprobe` (not a hard-coded 30 fps).
 - Drag the scrubber or use the keyboard for precise control.
+- Cursor-anchored zoom from 100–800%: scroll to zoom, double-click to toggle 200%, drag (or pinch) to pan, and use the toolbar's `−` / `+` / `100%` / fill controls. Panning is clamped so the frame cannot be lost.
 
 ---
 
@@ -266,6 +267,9 @@ The in-app recording player behaves like an editor:
 | `Shift+←` / `Shift+→` or `J` / `L` | Back / forward 1 second |
 | `K` | Pause |
 | `Home` / `End` | Start / end of recording |
+| `+` / `-` | Zoom in / out (centered) |
+| `0` | Reset zoom to fit |
+| `F` | Toggle fill frame |
 | `Esc` | Close player |
 
 ---

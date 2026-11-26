@@ -565,9 +565,13 @@ body.mv .strip.grid-mode .tile.video { aspect-ratio: auto; min-height: 0; height
 
 /* --------------------------------------------------------- frame scrubber */
 .player-dialog { width: min(1100px, 94vw); }
-.player-stage { position: relative; background: #050506; display: flex; align-items: center; justify-content: center; }
-.player-stage video#recordingPlayer { display: block; width: auto; max-width: 100%; max-height: calc(100vh - 320px); background: #050506; }
+.player-stage { position: relative; background: #050506; display: flex; align-items: center; justify-content: center; overflow: hidden; touch-action: none; }
+.player-stage video#recordingPlayer { display: block; width: auto; max-width: 100%; max-height: calc(100vh - 320px); background: #050506; transform-origin: center center; will-change: transform; }
+.player-stage.zoomed video#recordingPlayer { cursor: grab; }
+.player-stage.panning video#recordingPlayer { cursor: grabbing; }
 #scrubVideo { display: none; }
+.zoom-badge { position: absolute; top: 10px; right: 10px; z-index: 6; padding: 4px 8px; border-radius: 6px; background: rgba(8,9,11,.86); border: 1px solid var(--border); color: var(--text); font: 600 11px ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; pointer-events: none; opacity: 0; transform: translateY(-4px); transition: opacity .18s ease, transform .18s ease; }
+.zoom-badge.show { opacity: 1; transform: translateY(0); }
 .frame-badge { position: absolute; bottom: 8px; right: 10px; background: rgba(0,0,0,.72); color: #cfd3dc; font: 11px ui-monospace, Consolas, monospace; padding: 3px 7px; border-radius: 5px; pointer-events: none; }
 .scrub-tooltip { position: absolute; bottom: 12px; left: 0; width: 192px; background: #0b0c0e; border: 1px solid var(--border); border-radius: 8px; padding: 4px; display: none; z-index: 5; pointer-events: none; box-shadow: 0 6px 22px rgba(0,0,0,.55); }
 .scrub-tooltip canvas { display: block; width: 100%; height: auto; border-radius: 5px; background: #08090a; }
@@ -582,10 +586,15 @@ body.mv .strip.grid-mode .tile.video { aspect-ratio: auto; min-height: 0; height
 .player-controls { flex-wrap: wrap; }
 .player-buttons { gap: 5px !important; }
 .player-buttons .mini-btn { display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-width: 28px; height: 26px; padding: 2px 6px; }
-.player-buttons .mini-btn svg { width: 14px; height: 14px; display: block; fill: currentColor; }
-.play-btn .ico-pause { display: none; }
-.play-btn[data-playing="true"] .ico-play { display: none; }
-.play-btn[data-playing="true"] .ico-pause { display: block; }
+.player-buttons .mini-btn svg, .zoom-group .mini-btn svg { width: 14px; height: 14px; display: block; fill: currentColor; }
+.player-buttons .mini-btn .sec-label { font-size: 10px; line-height: 1; font-weight: 600; }
+/* Keep these more specific than ".player-buttons .mini-btn svg" or both icons show. */
+.player-buttons .play-btn .ico-pause { display: none; }
+.player-buttons .play-btn[data-playing="true"] .ico-play { display: none; }
+.player-buttons .play-btn[data-playing="true"] .ico-pause { display: block; }
+.zoom-group { display: inline-flex; align-items: center; gap: 4px; padding: 2px; border: 1px solid var(--border-soft); border-radius: 8px; background: #0b0c0e; }
+.zoom-group .mini-btn { height: 23px; min-width: 24px; padding: 2px 5px; }
+.zoom-group .zoom-level { min-width: 45px; font-variant-numeric: tabular-nums; font-size: 10.5px; }
 .input {
   width: 100%; height: 34px; background: #0d0e10; border: 1px solid var(--border);
   border-radius: 8px; padding: 0 10px; outline: none; font-size: 12.5px;
