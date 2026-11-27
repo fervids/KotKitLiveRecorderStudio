@@ -29,6 +29,24 @@ from gui.webapp import stream as stream_mod
 from utils.enums import Info
 from utils.request_metrics import snapshot as request_snapshot, reset as reset_request_metrics
 
+# The in-app video editor is an optional companion module. Keep the import
+# tolerant so the API module still loads if that file is not installed yet;
+# tests replace these names with fakes rather than running ffmpeg.
+try:
+    from gui.webapp.video_editor import JOBS, probe_video, trim_clip, TrimError
+except Exception:  # pragma: no cover - only when the editor module is absent
+    JOBS = None
+
+    class TrimError(Exception):
+        """Fallback error type while video_editor is unavailable."""
+
+    def probe_video(path, ffmpeg_path="ffmpeg"):
+        return None
+
+    def trim_clip(*args, **kwargs):
+        raise TrimError("Video editor is unavailable")
+
+
 WEB_DIR = Path(__file__).resolve().parent / "web"
 VERSION = str(Info.VERSION)
 
@@ -146,6 +164,88 @@ def _validate_human_settings(data: dict, settings: dict) -> str | None:
         if max_s < min_s:
             return "jitter_max_s must be greater than or equal to jitter_min_s"
     return None
+
+
+# ---- In-app video editor ----------------------------------------------------
+_VIDEO_MODES = ("precise", "fast")
+_VIDEO_NAME_RE = re.compile(r"^[A-Za-z0-9 _.-]+$")
+_VIDEO_MAX_NAME = 80
+_VIDEO_MIN_CLIP = 0.1
+_VIDEO_DURATION_TOLERANCE = 1.0
+_VIDEO_MAX_COLLISIONS = 99
+# Only recognised video extensions are replaced; dots inside names (dates,
+# session timestamps) are part of the stem and must be preserved.
+_VIDEO_STRIPPED_EXTENSIONS = (
+    ".mov", ".avi", ".mkv", ".webm", ".flv", ".m4v", ".wmv",
+    ".mpg", ".mpeg", ".ts", ".3gp",
+)
+
+
+def _video_number(value, field: str) -> float:
+    """Accept a finite real number only (JSON booleans are not numbers)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _RequestError(f"{field} must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise _RequestError(f"{field} must be a finite number")
+    return number
+
+
+def _video_duration(raw) -> float | None:
+    """Read seconds from probe_video's result, whatever shape it returns."""
+    if isinstance(raw, dict):
+        raw = raw.get("duration")
+        if isinstance(raw, dict):
+            raw = raw.get("duration")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    value = float(raw)
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _video_output_name(raw, source: Path) -> str:
+    """Build a safe output basename, defaulting to ``<source stem>_trim``."""
+    if raw is None:
+        stem = f"{source.stem}_trim"
+    else:
+        if not isinstance(raw, str):
+            raise _RequestError("name must be a string")
+        stem = raw.strip()
+        if not stem:
+            raise _RequestError("name must not be empty")
+        if len(stem) > _VIDEO_MAX_NAME:
+            raise _RequestError(f"name must be at most {_VIDEO_MAX_NAME} characters")
+        if not _VIDEO_NAME_RE.fullmatch(stem):
+            raise _RequestError(
+                "name may only contain letters, digits, spaces, dots, dashes and underscores"
+            )
+        if stem.startswith("."):
+            raise _RequestError("name must not start with a dot")
+        # Replace a known video extension; other dots belong to the name.
+        if not stem.lower().endswith(".mp4"):
+            lower = stem.lower()
+            if any(lower.endswith(ext) for ext in _VIDEO_STRIPPED_EXTENSIONS):
+                stem = stem[: stem.rfind(".")]
+            stem = stem.rstrip(".")
+            if not stem:
+                raise _RequestError("name must not be empty")
+    name = stem[:-4] + ".mp4" if stem.lower().endswith(".mp4") else stem + ".mp4"
+    if len(name) > _VIDEO_MAX_NAME:
+        raise _RequestError(f"name must be at most {_VIDEO_MAX_NAME} characters")
+    if name.lower() == source.name.lower():
+        raise _RequestError("name must differ from the source recording")
+    return name
+
+
+def _video_output_path(folder: Path, name: str) -> tuple[Path, str]:
+    """Pick a free output name, appending -2, -3, … on collision."""
+    stem = name[:-4]
+    for index in range(1, _VIDEO_MAX_COLLISIONS + 1):
+        candidate = f"{stem}.mp4" if index == 1 else f"{stem}-{index}.mp4"
+        path = folder / candidate
+        if not path.exists():
+            return path, candidate
+    raise _RequestError("Could not find a free output name")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -412,6 +512,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not recording or recording.suffix.lower() != ".mp4":
                     return self._error("File not found", 404)
                 return self._json(STATE.recording_metadata(recording))
+            if path == "/api/video/job":
+                job_id = qs.get("id", [""])[0]
+                job = JOBS.get(job_id) if JOBS and job_id else None
+                if not job:
+                    return self._error("Job not found", 404)
+                return self._json({"job": job.public()})
             if path == "/api/recordings/file":
                 recording = STATE.safe_recording_path(
                     qs.get("path", [""])[0], must_exist=True
@@ -688,6 +794,83 @@ class Handler(BaseHTTPRequestHandler):
                     name="repair-timestamps",
                 ).start()
                 return self._json({"ok": True})
+            if path == "/api/video/trim":
+                if JOBS is None:
+                    return self._error("Video editor is unavailable", 503)
+                data = self._body()
+                if not isinstance(data, dict):
+                    data = {}
+                raw_path = data.get("path")
+                if not isinstance(raw_path, str):
+                    return self._error("File not found", 404)
+                source = STATE.safe_recording_path(raw_path, must_exist=True)
+                if not source or source.suffix.lower() != ".mp4":
+                    return self._error("File not found", 404)
+                start = _video_number(data.get("start"), "start")
+                end = _video_number(data.get("end"), "end")
+                if start < 0 or end <= start:
+                    return self._error("start and end must satisfy 0 <= start < end")
+                mode = data.get("mode", "precise")
+                if mode not in _VIDEO_MODES:
+                    return self._error("mode must be precise or fast")
+                name = _video_output_name(data.get("name"), source)
+                ffmpeg_path = str(STATE.settings.get("ffmpeg_path") or "ffmpeg")
+                encoder = str(STATE.settings.get("encoder") or "auto")
+                try:
+                    duration = _video_duration(probe_video(source, ffmpeg_path))
+                except Exception:
+                    duration = None  # probing is best-effort; validation still applies
+                if duration is not None:
+                    if start >= duration:
+                        return self._error("start is beyond the end of the recording")
+                    if end > duration + _VIDEO_DURATION_TOLERANCE:
+                        return self._error("end is beyond the end of the recording")
+                    end = min(end, duration)
+                if end - start < _VIDEO_MIN_CLIP:
+                    return self._error(
+                        f"Clip must be at least {_VIDEO_MIN_CLIP} seconds long"
+                    )
+                folder = STATE.output_folder()
+                folder.mkdir(parents=True, exist_ok=True)
+                output_path, output_name = _video_output_path(folder, name)
+
+                def _trim_done(job):
+                    # Runs on the editor's background thread: never let a
+                    # logging/broadcast failure affect the job itself.
+                    try:
+                        finished = getattr(job, "status", None) == "done"
+                        label = getattr(job, "output_name", None) or "clip"
+                        message = getattr(job, "message", None) or ""
+                        STATE.log(
+                            "success" if finished else "error",
+                            f"Trim {label}: {message}",
+                        )
+                        STATE.broadcast("recordings", {})
+                    except Exception as exc:  # pragma: no cover - defensive
+                        STATE.log("error", f"Trim completion callback failed: {exc}")
+
+                try:
+                    job = JOBS.start(
+                        source,
+                        output_path,
+                        start,
+                        end,
+                        output_name=output_name,
+                        ffmpeg_path=ffmpeg_path,
+                        encoder=encoder,
+                        mode=mode,
+                        on_complete=_trim_done,
+                    )
+                except TrimError as e:
+                    return self._error(str(e), 400)
+                STATE.log(
+                    "info",
+                    f"Trimming {source.name} [{start:.2f}s → {end:.2f}s] to "
+                    f"{output_name} ({mode} mode).",
+                )
+                return self._json(
+                    {"job": job.public(), "path": str(output_path), "name": output_name}
+                )
             if path == "/api/cookie-profiles":
                 data = self._body()
                 profiles = add_cookie_profile(
@@ -976,18 +1159,31 @@ class Handler(BaseHTTPRequestHandler):
 
         self._chunk_start("video/x-flv")
         profile = _cookie_profile(acc.get("cookie_profile"))
+        gone = threading.Event()
+
+        def write_chunk(data: bytes):
+            try:
+                self._chunk(data)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                gone.set()
+                raise
+
         try:
             stream_mod.pipe_flv(
                 url,
-                write=self._chunk,
+                write=write_chunk,
                 cookies=profile["cookies"],
                 device_id=profile["device_id"],
-                should_stop=lambda: False,
+                should_stop=gone.is_set,
                 proxy=STATE.settings.get("proxy") or None,
                 on_splice=lambda n: STATE.log(
                     "info",
                     f"Preview: repaired {n} timestamp jump(s) — live picture stays continuous.",
                 ),
+                # A CDN connection ends on its own every few minutes. Reconnect
+                # upstream on the same HTTP response so the player never sees
+                # an EOF, instead of freezing until the user clicks again.
+                reconnect=True,
             )
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             pass

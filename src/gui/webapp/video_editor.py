@@ -1,0 +1,661 @@
+"""Backend core for the in-app video editor.
+
+The editor cuts already recorded MP4 files into new, independent clips.  Two
+trim modes are supported:
+
+``precise``
+    Input seeking (``-ss`` before ``-i``) followed by a re-encode.  This is
+    frame accurate and is the default because the recorded timestamps are not
+    always aligned to keyframes.
+``fast``
+    Input seeking with ``-c copy``.  The stream is never decoded or encoded;
+    the cut lands on the nearest keyframe, which is much quicker.
+
+Every successful trim also produces a metadata sidecar (``<clip>.json``) and a
+small thumbnail (``<clip>.jpg``), matching the convention used for recordings.
+No ffmpeg stderr is ever exposed through exceptions: callers get short, safe
+messages suitable for returning to an API client.
+
+This module has no dependencies outside the standard library and the existing
+``utils.encoder`` helpers.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import subprocess
+import threading
+import time
+import uuid
+from collections import deque
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Callable
+
+from utils.encoder import encoder_args, resolve_encoder
+
+LOG = logging.getLogger(__name__)
+
+#: Generous upper bound for a single trim (large recordings can take a while).
+TRIM_TIMEOUT = 7200
+PROBE_TIMEOUT = 30
+THUMB_TIMEOUT = 120
+#: Only the most recent jobs are kept in memory.
+MAX_JOBS = 50
+
+
+class TrimError(Exception):
+    """A validation or ffmpeg failure with a message safe for API clients."""
+
+
+@dataclass
+class TrimJob:
+    """Snapshot of one asynchronous trim request.
+
+    ``public()`` is the only representation that should cross the API boundary.
+    """
+
+    id: str
+    source: str
+    output_path: str
+    output_name: str
+    start: float
+    end: float
+    mode: str
+    status: str
+    progress: float
+    message: str
+    duration: float | None
+    error: str | None
+    created_at: float
+    finished_at: float | None
+
+    def public(self) -> dict:
+        """Return a JSON-safe dict containing every field of the job."""
+        return asdict(self)
+
+
+def _finite_float(value: object, label: str) -> float:
+    """Convert *value* to a finite float or raise a safe ``TrimError``."""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TrimError(f"{label} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise TrimError(f"{label} must be a finite number")
+    return number
+
+
+def _validate(
+    source: str | Path,
+    output_path: str | Path,
+    start: float,
+    end: float,
+    mode: str,
+) -> tuple[Path, Path, float, float, str]:
+    """Validate all trim arguments and return normalized ``Path``/numbers.
+
+    Kept separate from :func:`trim_clip` so the job manager can reject bad
+    requests synchronously (before spawning a worker thread).
+    """
+    src = Path(source)
+    out = Path(output_path)
+    if not src.is_file():
+        raise TrimError("Source file does not exist")
+    if out.suffix.lower() != ".mp4":
+        raise TrimError("Output file must be an .mp4 file")
+    if out.exists():
+        raise TrimError("Output file already exists")
+
+    start_value = _finite_float(start, "start")
+    end_value = _finite_float(end, "end")
+    if start_value < 0:
+        raise TrimError("Start time must be zero or greater")
+    if end_value <= start_value:
+        raise TrimError("End time must be greater than start time")
+
+    normalized_mode = str(mode).strip().lower()
+    if normalized_mode not in ("fast", "precise"):
+        raise TrimError("Mode must be 'fast' or 'precise'")
+    return src, out, start_value, end_value, normalized_mode
+
+
+def _fmt(value: float) -> str:
+    """Format a timestamp as a plain decimal string for ffmpeg arguments."""
+    return str(float(value))
+
+
+def _cleanup(output: Path) -> None:
+    """Remove a partial output and its derived files, ignoring all errors."""
+    for path in (output, output.with_suffix(".json"), output.with_suffix(".jpg")):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+class _Progress:
+    """Clamp, de-duplicate and safely dispatch progress updates."""
+
+    def __init__(self, callback: Callable[[float], None] | None) -> None:
+        self._callback = callback
+        self.value = 0.0
+
+    def update(self, percent: object) -> None:
+        """Emit a 0..100 percentage that is never lower than the last one."""
+        try:
+            value = float(percent)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(value):
+            return
+        value = min(100.0, max(0.0, value))
+        if value <= self.value:
+            return
+        self.value = value
+        if self._callback is None:
+            return
+        try:
+            self._callback(value)
+        except Exception:
+            # A UI callback must never interrupt the ffmpeg read loop.
+            LOG.debug("trim progress callback failed", exc_info=True)
+
+
+def _parse_clock(raw: str) -> float | None:
+    """Parse ``HH:MM:SS.ss`` (or ``MM:SS``/``SS``) into seconds."""
+    parts = raw.split(":")
+    if not 1 <= len(parts) <= 3:
+        return None
+    try:
+        numbers = [float(part) for part in parts]
+    except ValueError:
+        return None
+    if len(numbers) == 3:
+        return numbers[0] * 3600 + numbers[1] * 60 + numbers[2]
+    if len(numbers) == 2:
+        return numbers[0] * 60 + numbers[1]
+    return numbers[0]
+
+
+def _parse_progress(line: str, duration: float) -> float | None:
+    """Extract a percentage from one ffmpeg ``-progress`` line.
+
+    ``out_time_ms`` is expressed in microseconds by ffmpeg.  Unrecognized,
+    malformed and negative values are silently ignored.
+    """
+    if not line or "=" not in line or duration <= 0:
+        return None
+    key, _, raw = line.partition("=")
+    key = key.strip().lower()
+    raw = raw.strip()
+    try:
+        if key == "out_time_ms":
+            seconds = float(raw) / 1_000_000.0
+        elif key == "out_time":
+            parsed = _parse_clock(raw)
+            if parsed is None:
+                return None
+            seconds = parsed
+        else:
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds / duration * 100.0
+
+
+def _ffprobe_path(ffmpeg_path: str) -> str:
+    """Derive the ffprobe executable next to a custom ffmpeg build.
+
+    Users often configure an absolute path such as ``C:\\bin\\ffmpeg.exe``; the
+    matching probe lives in the same directory (``C:\\bin\\ffprobe.exe``).
+    Bare ``ffmpeg`` resolves to bare ``ffprobe``, and any inability to derive a
+    path falls back to ``ffprobe`` on PATH.
+    """
+    raw = str(ffmpeg_path or "")
+    try:
+        binary = Path(raw)
+        if "ffprobe" in binary.name.lower():
+            return str(binary)
+        return str(binary.with_name(f"ffprobe{binary.suffix}"))
+    except (ValueError, OSError, TypeError):
+        return "ffprobe"
+
+
+def probe_video(path: str | Path, ffmpeg_path: str = "ffmpeg") -> dict:
+    """Probe a video file, returning safe defaults when ffprobe fails.
+
+    The result always contains ``duration`` (float), ``fps`` (float),
+    ``width`` (int), ``height`` (int), ``has_audio`` (bool) and ``codec``
+    (str).  No exception escapes this function.
+    """
+    result: dict = {
+        "duration": 0.0,
+        "fps": 0.0,
+        "width": 0,
+        "height": 0,
+        "has_audio": False,
+        "codec": "",
+    }
+    try:
+        proc = subprocess.run(
+            [
+                _ffprobe_path(ffmpeg_path),
+                "-v", "error",
+                "-show_entries",
+                "stream=codec_name,codec_type,width,height,r_frame_rate,avg_frame_rate,duration",
+                "-show_entries", "format=duration",
+                "-of", "json",
+                str(Path(path)),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=PROBE_TIMEOUT,
+        )
+        stdout = proc.stdout
+        payload = stdout.decode("utf-8", "replace") if isinstance(stdout, bytes) else str(stdout or "")
+        data = json.loads(payload or "{}")
+        streams = data.get("streams") or []
+        if not isinstance(streams, list):
+            streams = []
+        video = next(
+            (
+                stream for stream in streams
+                if isinstance(stream, dict) and stream.get("codec_type") == "video"
+            ),
+            None,
+        )
+        result["has_audio"] = any(
+            isinstance(stream, dict) and stream.get("codec_type") == "audio"
+            for stream in streams
+        )
+        raw_duration = None
+        if video is not None:
+            result["codec"] = str(video.get("codec_name") or "")
+            result["width"] = int(video.get("width") or 0)
+            result["height"] = int(video.get("height") or 0)
+            rate = str(video.get("avg_frame_rate") or video.get("r_frame_rate") or "")
+            if "/" in rate:
+                numerator, _, denominator = rate.partition("/")
+                try:
+                    den = float(denominator)
+                    fps = float(numerator) / den if den else 0.0
+                    if math.isfinite(fps) and fps > 0:
+                        result["fps"] = round(fps, 4)
+                except (ValueError, OverflowError):
+                    pass
+            raw_duration = video.get("duration")
+        if raw_duration in (None, "", "N/A"):
+            raw_duration = (data.get("format") or {}).get("duration")
+        result["duration"] = float(raw_duration or 0)
+        if not math.isfinite(result["duration"]):
+            result["duration"] = 0.0
+    except Exception:
+        LOG.debug("ffprobe failed for %s", path, exc_info=True)
+    return result
+
+
+def _read_sidecar(path: Path) -> dict:
+    """Read a JSON sidecar, returning ``{}`` when missing or corrupt."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _finalize(
+    source: Path,
+    output: Path,
+    duration: float,
+    start: float,
+    end: float,
+    mode: str,
+    ffmpeg_path: str,
+) -> None:
+    """Write the clip sidecar and thumbnail; thumbnail errors are non-fatal."""
+    data = _read_sidecar(source.with_suffix(".json"))
+    try:
+        size = output.stat().st_size
+    except OSError:
+        size = 0
+    data.update(
+        {
+            "duration": float(duration),
+            "bytes": int(size),
+            "file": output.name,
+            "source": str(source),
+            "trim_start": float(start),
+            "trim_end": float(end),
+            "trim_mode": mode,
+        }
+    )
+    try:
+        output.with_suffix(".json").write_text(
+            json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+    except OSError as exc:
+        LOG.warning("Could not write sidecar for %s: %s", output.name, exc)
+
+    # Pick a timestamp that is always inside the new clip.
+    thumb_at = min(1.0, max(0.0, float(duration) / 2.0))
+    thumb = output.with_suffix(".jpg")
+    cmd = [
+        ffmpeg_path, "-y", "-loglevel", "error",
+        "-ss", _fmt(thumb_at), "-i", str(output),
+        "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4", str(thumb),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=THUMB_TIMEOUT,
+        )
+        if getattr(proc, "returncode", 1) != 0:
+            thumb.unlink(missing_ok=True)
+    except Exception as exc:
+        # A missing thumbnail must not discard a successfully trimmed clip.
+        try:
+            thumb.unlink(missing_ok=True)
+        except OSError:
+            pass
+        LOG.debug("Thumbnail skipped for %s: %s", output.name, exc)
+
+
+def _run_ffmpeg(cmd: list[str], duration: float, progress: _Progress) -> None:
+    """Run ffmpeg, streaming ``-progress`` output into *progress*.
+
+    The process is bounded by :data:`TRIM_TIMEOUT` and is killed on failure.
+    Raw stderr is logged locally but never included in a raised exception.
+    """
+    deadline = time.monotonic() + TRIM_TIMEOUT
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                if time.monotonic() > deadline:
+                    raise subprocess.TimeoutExpired(cmd, TRIM_TIMEOUT)
+                percent = _parse_progress(line, duration)
+                if percent is not None:
+                    progress.update(percent)
+        remaining = max(0.0, deadline - time.monotonic())
+        returncode = proc.wait(timeout=remaining)
+        try:
+            stderr = proc.stderr.read() if proc.stderr is not None else ""
+        except Exception:
+            stderr = ""
+        if stderr:
+            LOG.debug("ffmpeg stderr: %s", str(stderr)[-500:].replace("\n", " "))
+        if returncode != 0:
+            raise TrimError(f"ffmpeg failed while trimming (exit code {returncode})")
+    except subprocess.TimeoutExpired as exc:
+        raise TrimError("Timed out while trimming the clip") from exc
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        except Exception:
+            pass
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except Exception:
+                pass
+
+
+def trim_clip(
+    source: str | Path,
+    output_path: str | Path,
+    start: float,
+    end: float,
+    *,
+    ffmpeg_path: str = "ffmpeg",
+    encoder: str = "auto",
+    mode: str = "precise",
+    progress_cb: Callable[[float], None] | None = None,
+) -> dict:
+    """Cut [start, end) from *source* into a new MP4 at *output_path*.
+
+    Blocking.  On success returns ``{"path": str, "duration": float,
+    "size": int}``.  On any failure raises :class:`TrimError` and removes the
+    partial output together with its sidecar and thumbnail.  The source file
+    is never modified.
+    """
+    src, out, start_value, end_value, mode = _validate(
+        source, output_path, start, end, mode
+    )
+    duration = end_value - start_value
+    ffmpeg = str(ffmpeg_path or "ffmpeg")
+    common = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-ss", _fmt(start_value), "-i", str(src), "-t", _fmt(duration),
+    ]
+    tail = [
+        "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(out),
+    ]
+    if mode == "precise":
+        chosen = resolve_encoder(encoder, ffmpeg)
+        cmd = [
+            *common,
+            *encoder_args(chosen, crf=20),
+            "-c:a", "aac", "-b:a", "192k",
+            *tail,
+        ]
+    else:
+        cmd = [
+            *common,
+            "-c", "copy", "-avoid_negative_ts", "make_zero",
+            *tail,
+        ]
+
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise TrimError("Could not create the output directory") from exc
+
+    progress = _Progress(progress_cb)
+    try:
+        _run_ffmpeg(cmd, duration, progress)
+        if not out.is_file() or out.stat().st_size <= 0:
+            raise TrimError("ffmpeg produced an empty output file")
+    except Exception:
+        _cleanup(out)
+        raise
+
+    try:
+        _finalize(src, out, duration, start_value, end_value, mode, ffmpeg)
+    except Exception:
+        # Metadata is nice to have; the trimmed video itself was successful.
+        LOG.debug("Could not finalize metadata for %s", out.name, exc_info=True)
+
+    probe = probe_video(out, ffmpeg)
+    actual = float(probe.get("duration") or 0)
+    if not math.isfinite(actual) or actual <= 0:
+        actual = duration
+    progress.update(100.0)
+    return {"path": str(out), "duration": actual, "size": out.stat().st_size}
+
+
+def _short_message(error: BaseException) -> str:
+    """Return a bounded, single-line message safe for API responses."""
+    text = " ".join(str(error).split())
+    return (text[:300] + "...") if len(text) > 300 else (text or "Trim failed")
+
+
+class TrimJobManager:
+    """Thread-safe registry and executor for background trim jobs."""
+
+    def __init__(self) -> None:
+        self._jobs: dict[str, TrimJob] = {}
+        self._order: deque[str] = deque()
+        self._lock = threading.RLock()
+
+    def start(
+        self,
+        source: str | Path,
+        output_path: str | Path,
+        start: float,
+        end: float,
+        *,
+        output_name: str,
+        ffmpeg_path: str = "ffmpeg",
+        encoder: str = "auto",
+        mode: str = "precise",
+        on_complete: Callable[[TrimJob], None] | None = None,
+    ) -> TrimJob:
+        """Validate and queue a trim, then return its initial job snapshot.
+
+        Validation happens here so callers can turn a ``TrimError`` into an
+        immediate HTTP 400 instead of silently failing a background task.
+
+        ``on_complete`` is an optional, keyword-only hook invoked exactly once
+        with the finished job when it reaches ``done`` or ``error``.  The server
+        uses it to broadcast an SSE ``recordings`` refresh once the new clip is
+        published.  The callback runs outside the state lock and errors raised
+        by it are swallowed, so a broken listener cannot fail the trim.  The
+        argument is optional, keeping earlier callers source compatible.
+        """
+        src, out, start_value, end_value, mode = _validate(
+            source, output_path, start, end, mode
+        )
+        job = TrimJob(
+            id=uuid.uuid4().hex,
+            source=str(src),
+            output_path=str(out),
+            output_name=str(output_name),
+            start=start_value,
+            end=end_value,
+            mode=mode,
+            status="queued",
+            progress=0.0,
+            message="Queued",
+            duration=None,
+            error=None,
+            created_at=time.time(),
+            finished_at=None,
+        )
+        with self._lock:
+            self._jobs[job.id] = job
+            self._order.append(job.id)
+            while len(self._order) > MAX_JOBS:
+                self._jobs.pop(self._order.popleft(), None)
+
+        threading.Thread(
+            target=self._run,
+            args=(job, src, out, start_value, end_value, str(output_name),
+                  str(ffmpeg_path or "ffmpeg"), encoder, mode, on_complete),
+            name=f"trim-{job.id}",
+            daemon=True,
+        ).start()
+        return job
+
+    def _finish(
+        self,
+        job: TrimJob,
+        on_complete: Callable[[TrimJob], None] | None,
+        **fields: object,
+    ) -> None:
+        """Publish a terminal state and notify the optional listener once."""
+        fields.setdefault("finished_at", time.time())
+        self._update(job, **fields)
+        if on_complete is None:
+            return
+        try:
+            on_complete(job)
+        except Exception:
+            LOG.debug("trim completion callback failed for %s", job.id, exc_info=True)
+
+    def _run(
+        self,
+        job: TrimJob,
+        src: Path,
+        out: Path,
+        start: float,
+        end: float,
+        output_name: str,
+        ffmpeg_path: str,
+        encoder: str,
+        mode: str,
+        on_complete: Callable[[TrimJob], None] | None = None,
+    ) -> None:
+        """Worker entry point; translates the trim result into job state."""
+        del output_name  # stored on the job for API consumers
+        self._update(job, status="running", message="Trimming clip")
+        try:
+            result = trim_clip(
+                src, out, start, end,
+                ffmpeg_path=ffmpeg_path,
+                encoder=encoder,
+                mode=mode,
+                progress_cb=lambda value: self._update(job, progress=value),
+            )
+        except TrimError as exc:
+            self._finish(
+                job, on_complete,
+                status="error",
+                message="Trim failed",
+                error=_short_message(exc),
+            )
+            return
+        except Exception:
+            LOG.exception("Unexpected error in trim job %s", job.id)
+            self._finish(
+                job, on_complete,
+                status="error",
+                message="Trim failed",
+                error="Unexpected trim error",
+            )
+            return
+        self._finish(
+            job, on_complete,
+            status="done",
+            progress=100.0,
+            message="Clip ready",
+            duration=float(result.get("duration") or 0),
+            error=None,
+        )
+
+    def _update(self, job: TrimJob, **fields: object) -> None:
+        """Apply field updates under the lock, keeping progress monotonic."""
+        with self._lock:
+            for name, value in fields.items():
+                if name == "progress":
+                    try:
+                        number = min(100.0, max(0.0, float(value)))  # type: ignore[arg-type]
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if number <= job.progress:
+                        continue
+                    value = number
+                setattr(job, name, value)
+
+    def get(self, job_id: str) -> TrimJob | None:
+        """Return a job by id, or ``None`` when it is unknown/evicted."""
+        with self._lock:
+            return self._jobs.get(str(job_id))
+
+    def list(self) -> list[TrimJob]:
+        """Return the retained jobs, most recently started first."""
+        with self._lock:
+            return [
+                self._jobs[job_id]
+                for job_id in reversed(self._order)
+                if job_id in self._jobs
+            ]
+
+
+#: Shared process-wide registry used by the web API.
+JOBS = TrimJobManager()

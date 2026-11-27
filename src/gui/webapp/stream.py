@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from collections import OrderedDict
 from urllib.parse import quote, urljoin, urlparse
 
@@ -209,39 +210,110 @@ def pipe_flv(
     proxy=None,
     normalize: bool = True,
     on_splice=None,
+    reconnect: bool = False,
+    max_failures: int = 3,
+    retry_delay: float = 0.8,
 ) -> None:
-    """Stream bytes to `write(bytes)` until the upstream ends or stop is set.
+    """Stream bytes to `write(bytes)` until stopped.
 
     TikTok CDN reconnects resume with tag timestamps tens of minutes ahead of
     the bytes already sent. The recorder splices those jumps onto one
-    continuous timeline (``FlvTimestampNormalizer``), but the live preview used
-    to forward the raw bytes, so the browser player froze until its clock
-    caught up. Normalize here too, using exactly the same rules.
+    continuous timeline (``FlvTimestampNormalizer``), so the preview does the
+    same here.
+
+    A CDN connection also ends on its own every few minutes. Closing the HTTP
+    response at that point looks like a clean EOF to mpegts.js: the picture
+    freezes and the player never recovers. When ``reconnect`` is set we reopen
+    the upstream transparently on the *same* HTTP response, keeping one
+    normalizer (hence one continuous timestamp timeline) across all attempts.
+    Consecutive empty attempts are capped so an offline account cannot keep a
+    retry loop alive forever. A client write error always propagates so the
+    handler can tear the connection down.
     """
     from gui.recorder_service import FlvTimestampNormalizer
 
+    client_gone = False
+
+    def emit(data: bytes):
+        # Socket failures mean the browser hung up; never treat them as an
+        # upstream retry, or a dead preview would loop forever.
+        nonlocal client_gone
+        try:
+            write(data)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            client_gone = True
+            raise
+
     s = _session(cookies, device_id, proxy)
     normalizer = FlvTimestampNormalizer(on_splice=on_splice) if normalize else None
-    try:
-        with s.get(
-            url,
-            stream=True,
-            timeout=_FLV_TIMEOUT,
-            headers=_request_headers(url, device_id),
-        ) as r:
-            r.raise_for_status()
-            for chunk in r.iter_content(chunk_size=64 * 1024):
+    failures = 0
+    while True:
+        if should_stop and should_stop():
+            return
+        got_bytes = False
+        tags_before = normalizer.tag_count if normalizer else 0
+        response = None
+        try:
+            response = s.get(
+                url,
+                stream=True,
+                timeout=_FLV_TIMEOUT,
+                headers=_request_headers(url, device_id),
+            )
+            response.raise_for_status()
+            chunks = response.iter_content(chunk_size=64 * 1024)
+            while True:
                 if should_stop and should_stop():
                     return
-                if chunk:
-                    if normalizer is None:
-                        write(chunk)
-                    else:
-                        fixed = normalizer.feed(chunk)
-                        if fixed:
-                            write(fixed)
-    except Exception:
-        return
+                try:
+                    chunk = next(chunks)
+                except StopIteration:
+                    break
+                except Exception:  # upstream dropped mid-stream: reconnect
+                    break
+                if not chunk:
+                    continue
+                got_bytes = True
+                fixed = normalizer.feed(chunk) if normalizer else chunk
+                if fixed:
+                    emit(fixed)
+            if normalizer is not None:
+                tail = normalizer.finish()
+                if tail:
+                    emit(tail)
+        except Exception:
+            if client_gone:
+                raise
+            # upstream/connect failure: handled by the retry logic below
+        finally:
+            if response is not None:
+                try:
+                    close = getattr(response, "close", None)
+                    if close:
+                        close()
+                except Exception:
+                    pass
+
+        if not reconnect or (should_stop and should_stop()):
+            return
+        # Bytes without a new tag (e.g. an FLV header from a stream that has
+        # already ended) are not progress: don't spin forever on them.
+        progressed = (normalizer.tag_count > tags_before) if normalizer else got_bytes
+        if progressed:
+            failures = 0
+            delay = retry_delay
+        else:
+            failures += 1
+            if failures >= max(1, max_failures):
+                return
+            delay = min(retry_delay * (2 ** (failures - 1)), 3.0)
+        # Wait in small slices so a client disconnect stops the retry promptly.
+        waited = 0.0
+        while waited < delay:
+            if should_stop and should_stop():
+                return
+            time.sleep(0.1)
+            waited += 0.1
 
 
 # ---------------------------------------------------------------- HLS proxy

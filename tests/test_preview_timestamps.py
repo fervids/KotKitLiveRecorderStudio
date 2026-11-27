@@ -76,6 +76,23 @@ class FakeSession:
         pass
 
 
+class SequenceSession:
+    """Serve a different chunk list on each upstream connection."""
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.headers = {}
+        self.gets = 0
+
+    def get(self, *args, **kwargs):
+        self.gets += 1
+        chunks = self.responses.pop(0) if self.responses else []
+        return FakeResponse(chunks)
+
+    def close(self):
+        pass
+
+
 class PreviewTimestampTests(unittest.TestCase):
     def test_preview_splices_large_jump(self):
         stream = FLV_HEADER + tag(1000) + tag(5_000_000) + tag(5_000_040)
@@ -112,6 +129,71 @@ class PreviewTimestampTests(unittest.TestCase):
                 normalize=False,
             )
         self.assertEqual(timestamps(b"".join(written)), [0, 5_000_000])
+
+    def test_preview_reconnects_upstream_without_ending_response(self):
+        # Each CDN connection starts with its own FLV header and a clock far
+        # ahead of the previous one. The browser must still see one stream.
+        first = FLV_HEADER + tag(1000) + tag(1040)
+        second = FLV_HEADER + tag(2_000_000) + tag(2_000_040)
+        written, splices = [], []
+        session = SequenceSession([[first], [second], [b""], [b""]])
+        with patch.object(stream_mod, "_session", return_value=session):
+            stream_mod.pipe_flv(
+                "https://cdn.example/live.flv",
+                write=written.append,
+                on_splice=splices.append,
+                reconnect=True,
+                max_failures=2,
+                retry_delay=0.01,
+            )
+
+        raw = b"".join(written)
+        self.assertEqual(raw.count(b"FLV\x01"), 1)  # no second header mid-stream
+        self.assertEqual(timestamps(raw), [1000, 1040, 1080, 1120])
+        self.assertEqual(splices, [1])
+
+    def test_preview_stops_after_repeated_empty_reconnects(self):
+        session = SequenceSession([[b""], [b""], [b""]])
+        with patch.object(stream_mod, "_session", return_value=session):
+            stream_mod.pipe_flv(
+                "https://cdn.example/live.flv",
+                write=lambda _data: None,
+                reconnect=True,
+                max_failures=3,
+                retry_delay=0.01,
+            )
+        self.assertEqual(session.gets, 3)
+
+    def test_preview_emits_tags_from_two_reconnects_in_one_response(self):
+        first = FLV_HEADER + tag(0) + tag(40)
+        second = FLV_HEADER + tag(500_000) + tag(500_040)
+        third = FLV_HEADER + tag(1_000_000) + tag(1_000_040) + FLV_HEADER + tag(1_500_000) + tag(1_500_040)
+        written = []
+        session = SequenceSession([[first], [second], [third], [b""], [b""]])
+        with patch.object(stream_mod, "_session", return_value=session):
+            stream_mod.pipe_flv(
+                "https://cdn.example/live.flv", write=written.append,
+                reconnect=True, max_failures=2, retry_delay=0.01,
+            )
+        raw = b"".join(written)
+        self.assertEqual(raw.count(b"FLV\x01"), 1)
+        self.assertEqual(
+            timestamps(raw), [0, 40, 80, 120, 160, 200, 240, 280]
+        )
+
+    def test_preview_propagates_client_disconnect(self):
+        def write(_data):
+            raise BrokenPipeError("browser hung up")
+
+        session = FakeSession([FLV_HEADER + tag(1000)])
+        with patch.object(stream_mod, "_session", return_value=session):
+            with self.assertRaises(BrokenPipeError):
+                stream_mod.pipe_flv(
+                    "https://cdn.example/live.flv",
+                    write=write,
+                    reconnect=True,
+                    retry_delay=0.01,
+                )
 
 
 if __name__ == "__main__":

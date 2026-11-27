@@ -297,7 +297,12 @@ class TikTokRecorder:
 
         output = self._build_output_path(user)
 
+        # Imported lazily: core must not depend on the GUI at import time, but
+        # both capture paths need the same FLV reconnect/splice handling.
+        from gui.recorder_service import FlvTimestampNormalizer
+
         min_stream_bytes = 4096
+        avc_config_changed = False
         for index, live_url in enumerate(live_urls, start=1):
             if self.duration:
                 logger.info(
@@ -309,6 +314,7 @@ class TikTokRecorder:
 
             buffer_size = 512 * 1024  # 512 KB buffer
             buffer = bytearray()
+            normalizer = FlvTimestampNormalizer()
             bytes_written = 0
             # The duration covers the whole recording, including CDN reconnects.
             start_time = time.time()
@@ -327,8 +333,9 @@ class TikTokRecorder:
                             break
 
                         for chunk in api.download_live_stream(live_url):
-                            buffer.extend(chunk)
-                            bytes_written += len(chunk)
+                            fixed = normalizer.feed(chunk)
+                            buffer.extend(fixed)
+                            bytes_written += len(fixed)
                             if len(buffer) >= buffer_size:
                                 out_file.write(buffer)
                                 buffer.clear()
@@ -369,11 +376,15 @@ class TikTokRecorder:
                         stop_recording = True
 
                     finally:
+                        tail = normalizer.finish()
+                        if tail:
+                            buffer.extend(tail)
                         if buffer:
                             out_file.write(buffer)
                             buffer.clear()
                         out_file.flush()
 
+            avc_config_changed = avc_config_changed or normalizer.avc_config_changed
             if bytes_written >= min_stream_bytes:
                 break
 
@@ -386,7 +397,10 @@ class TikTokRecorder:
             raise LiveNotFound(TikTokError.RETRIEVE_LIVE_URL)
 
         logger.info(f"Recording finished: {Path(output).resolve()}\n")
-        VideoManagement.convert_flv_to_mp4(output, self.bitrate, self.ffmpeg_path)
+        VideoManagement.convert_flv_to_mp4(
+            output, self.bitrate, self.ffmpeg_path,
+            force_reencode=avc_config_changed,
+        )
         if self.use_telegram:
             final = output.replace("_flv.mp4", ".mp4")
             if Path(final).exists():

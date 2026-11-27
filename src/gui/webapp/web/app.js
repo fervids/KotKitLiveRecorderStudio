@@ -15,6 +15,8 @@ const state = {
   hero: null,
   heroToken: 0,
   heroNeedsResume: false,
+  heroStreamFailed: false,
+  modalReturnFocus: null,
   quality: 0,
   player: null,
   hls: null,
@@ -34,6 +36,7 @@ const state = {
   selectedRecordings: new Set(),
   recordingsToken: 0,
   thumbnailCache: new Map(),
+  thumbnailPending: new Set(),
   playerMeta: null,
   filmstripURL: null,
   scrubRAF: 0,
@@ -41,6 +44,22 @@ const state = {
   scrubSeeking: false,
   seekQueue: Promise.resolve(),
   lastHoverTime: -1,
+  // Video editor (separate from the player so the two scrub videos never share
+  // a seek lock). editToken invalidates metadata loads, filmstrips and polls.
+  editMeta: null,
+  editRec: null,
+  editResult: null,
+  editToken: 0,
+  editSeekQueue: Promise.resolve(),
+  editFilmstripURL: null,
+  editRAF: 0,
+  editPollTimer: 0,
+  editDrag: null,
+  editSeeking: false,
+  editScrubbing: false,
+  editPreviewing: false,
+  editBusy: false,
+  editLastHoverTime: -1,
   zoom: {
     scale: 1, x: 0, y: 0,
     dragging: false, lastX: 0, lastY: 0,
@@ -64,6 +83,12 @@ const fmtDur = (s) => {
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
   const pad = (x) => String(x).padStart(2, "0");
   return h ? `${h}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
+};
+const fmtWhen = (ts) => {
+  const d = new Date((Number(ts) || 0) * 1000);
+  if (isNaN(d.getTime())) return "—";
+  const pad = (x) => String(x).padStart(2, "0");
+  return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
 const fmtHours = (s) => {
   s = Number(s || 0);
@@ -111,6 +136,7 @@ async function api(path, opts = {}) {
 function toast(msg, kind = "info") {
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
+  el.setAttribute("role", kind === "error" ? "alert" : "status");
   el.textContent = msg;
   $("#toasts").appendChild(el);
   setTimeout(() => {
@@ -177,10 +203,26 @@ const PAGE_META = {
   settings: ["Settings", "Recording, automation and network"],
 };
 
+// The fullscreen Multiview shell belongs to the Studio page only. Leaving it
+// in "mv" on other pages hides navigation and makes them impossible to exit.
+function syncShell() {
+  document.body.classList.toggle("mv", state.page === "studio" && state.view === "grid");
+}
+
 function go(page) {
+  if (state.page === "settings" && page !== "settings"
+      && $("#settingsDirty")?.textContent
+      && !confirm("Settings have unsaved changes. Leave without saving?")) return;
   state.page = page;
-  $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
+  $$(".nav-item").forEach((b) => {
+    const active = b.dataset.page === page;
+    b.classList.toggle("active", active);
+    if (active) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
   $$(".page").forEach((p) => p.classList.toggle("active", p.id === `page-${page}`));
+  $(".content").scrollTop = 0;
+  syncShell();
   const [title, sub] = PAGE_META[page] || ["", ""];
   $("#pageTitle").textContent = title;
   $("#pageSub").textContent = sub;
@@ -247,10 +289,11 @@ function destroyPlayer() {
   state.hls = null;
   const v = $("#hero");
   try { v.pause(); v.removeAttribute("src"); v.load(); } catch (_) {}
-  $("#heroStage").classList.remove("playing", "portrait");
+  $("#heroStage").classList.remove("playing", "portrait", "connecting");
+  $("#heroSpinner").classList.remove("on");
 }
 
-function startFlv(url) {
+function startFlv(url, retries = 0) {
   const v = $("#hero");
   v.muted = !state.audioEnabled;
   v.volume = state.audioVolume;
@@ -272,14 +315,24 @@ function startFlv(url) {
   const p = player.play();
   if (p && p.catch) p.catch(() => {});
   player.on(mpegts.Events.ERROR, (type, detail) => {
-    if (type === mpegts.ErrorTypes.NETWORK_ERROR) {
-      $("#heroHint").textContent = "Stream error · retrying…";
-      setTimeout(() => {
-        if (state.player !== player) return;
-        destroyPlayer();  // detach the old loader before creating a new one
-        startFlv(url);
-      }, 2500);
-    }
+    if (type !== mpegts.ErrorTypes.NETWORK_ERROR || state.player !== player) return;
+    $("#heroHint").textContent = "Stream error · reconnecting…";
+    setTimeout(() => {
+      if (state.player !== player || !studioVisible() || state.view !== "hero") return;
+      destroyPlayer();  // detach the old loader before creating a new one
+      const acc = currentHero();
+      if (!acc || !acc.live || retries >= 6) {
+        $("#heroSpinner").classList.remove("on");
+        $("#heroStage").classList.remove("connecting");
+        state.heroStreamFailed = true;
+        $("#heroHint").textContent = "No playable stream — check again";
+        renderHero();
+        return;
+      }
+      // Re-fetch /api/preview instead of replaying the same CDN URL: a stream
+      // that ended needs fresh URLs, and the old loader is already gone.
+      playHero(acc, state.quality, true, retries + 1);
+    }, 1500);
   });
 }
 
@@ -316,7 +369,7 @@ function heroStreamActive() {
   return !!(state.player || state.hls || $("#hero")?.currentSrc);
 }
 
-async function playHero(acc, quality = 0, force = false) {
+async function playHero(acc, quality = 0, force = false, retries = 0) {
   if (!acc) return;
   if (!force && state.hero && state.hero.username === acc.username && heroStreamActive()) return;
   state.hero = acc;
@@ -325,21 +378,26 @@ async function playHero(acc, quality = 0, force = false) {
   const gen = state.heroToken;
   renderHero();
   renderStrip();
+  $("#heroStage").classList.add("connecting");
   $("#heroSpinner").classList.add("on");
-  $("#heroHint").textContent = "Connecting…";
+  $("#heroHint").textContent = `Connecting to @${acc.username}…`;
+  state.heroStreamFailed = false;
   try {
     const res = await api(`/api/preview/${encodeURIComponent(acc.username)}?q=${quality}`);
     // A newer tile/quality click (or a stop) superseded this request.
     if (gen !== state.heroToken) return;
     if (res.error) throw new Error(res.error);
-    if (res.mode === "flv") startFlv(res.url);
+    if (res.mode === "flv") startFlv(res.url, retries);
     else startHls(res.url);
     $("#heroHint").textContent = `${res.quality || "Auto"} · ${res.mode.toUpperCase()} · ${state.audioEnabled ? "audio on" : "muted"}`;
     if (res.qualities) renderQualities(res.qualities, quality);
   } catch (e) {
     if (gen !== state.heroToken) return;
     $("#heroSpinner").classList.remove("on");
-    $("#heroHint").textContent = "No playable stream";
+    $("#heroStage").classList.remove("connecting");
+    state.heroStreamFailed = true;
+    $("#heroHint").textContent = "No playable stream — check again";
+    renderHero();
     toast(`Preview: ${e.message}`, "warn");
   }
 }
@@ -370,7 +428,11 @@ function fitHeroStage() {
 
 $("#hero").addEventListener("loadedmetadata", () => fitHeroStage());
 $("#hero").addEventListener("playing", () => {
+  state.heroStreamFailed = false;
+  $("#heroPill").textContent = "LIVE";
+  $("#heroPill").classList.add("on");
   $("#heroStage").classList.add("playing");
+  $("#heroStage").classList.remove("connecting");
   $("#heroSpinner").classList.remove("on");
   fitHeroStage();
 });
@@ -414,11 +476,21 @@ function renderHero() {
     $("#heroSub").textContent = "Add an account and check if they are live";
     pill.textContent = "OFFLINE";
     pill.classList.remove("on");
-    $("#heroRecord").disabled = true;
+    ["heroRecord", "heroCheck", "heroTiktok", "quality", "fullscreenBtn"]
+      .forEach((id) => { $(`#${id}`).disabled = true; });
+    $("#heroTiktok").title = "";
+    $("#heroHint").textContent = "Muted preview · click the speaker to listen";
+    $("#ovViewers").textContent = "0";
+    $("#ovLikes").textContent = "0";
+    $("#ovQuality").textContent = "—";
+    stage.classList.remove("connecting");
+    $("#heroSpinner").classList.remove("on");
     return;
   }
-  pill.textContent = acc.live ? "LIVE" : "OFFLINE";
-  pill.classList.toggle("on", !!acc.live);
+  ["heroRecord", "heroCheck", "heroTiktok", "quality", "fullscreenBtn"]
+    .forEach((id) => { $(`#${id}`).disabled = false; });
+  pill.textContent = state.heroStreamFailed ? "NO SIGNAL" : acc.live ? "LIVE" : "OFFLINE";
+  pill.classList.toggle("on", !!acc.live && !state.heroStreamFailed);
   $("#heroName").textContent = `@${acc.username}`;
   $("#heroSub").textContent = acc.title || (acc.live ? "Live now" : acc.error || "Not live right now");
   $("#ovViewers").textContent = fmtNum(acc.viewers);
@@ -434,7 +506,8 @@ function renderHero() {
   const recording = isRecording(acc);
   const busy = isBusy(acc);
   const status = recStatus(acc);
-  btn.disabled = busy;
+  btn.disabled = busy || (!acc.live && !recording);
+  btn.title = !acc.live && !recording ? "Account is offline — check live first" : "";
   btn.classList.toggle("recording", recording);
   btn.classList.toggle("busy", busy);
   btn.innerHTML = busy
@@ -453,7 +526,8 @@ function setView(view) {
   $$("#viewSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   const studio = $(".studio");
   if (studio) studio.classList.toggle("multiview", view === "grid");
-  document.body.classList.toggle("mv", view === "grid");
+  $$("#viewSeg .seg-btn").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.view === view)));
+  syncShell();
   if (view === "grid") {
     // The hero would duplicate one of the tiles and waste bandwidth. Pausing
     // alone leaves state.player/state.hls and the /stream connection alive, so
@@ -546,6 +620,12 @@ function renderStrip() {
   live.forEach((acc) => {
     const el = document.createElement("div");
     el.className = "tile" + (state.hero?.username === acc.username ? " active" : "");
+    el.setAttribute("role", "button");
+    el.tabIndex = 0;
+    el.setAttribute("aria-label", `Play @${acc.username} live`);
+    el.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); playHero(acc, 0); }
+    });
     const cover = acc.cover || acc.avatar;
     el.innerHTML = `
       <div class="tile-fallback">${esc(initial(acc.username))}</div>
@@ -560,6 +640,50 @@ function renderStrip() {
     el.addEventListener("click", () => playHero(acc, 0));
     strip.appendChild(el);
   });
+}
+
+// Placeholder slots carry no player, so they can be added/removed without
+// touching the live video tiles (and their network streams).
+function buildGridPlaceholder(m) {
+  const el = document.createElement("div");
+  el.className = "tile video";
+  el.dataset.user = m.username;
+  const ambient = m.acc?.cover || m.acc?.avatar || "";
+  if (ambient) {
+    el.style.setProperty("--tile-ambient", `url(${JSON.stringify(ambient)})`);
+    el.classList.add("has-ambient");
+  }
+  const pending = state.pendingAdds.has(m.key);
+  el.classList.add(pending ? "is-pending" : "is-queued");
+  el.innerHTML = `
+    ${pending ? '<div class="tile-spinner" aria-hidden="true"></div>' : ""}
+    <div class="tile-fallback">${esc(initial(m.username))}</div>
+    <div class="tile-shade"></div>
+    <div class="tile-badge ${pending ? "pending" : "offline"}"><i></i>${pending ? "RESOLVING…" : "OFFLINE"}</div>
+    <div class="tile-actions">
+      ${pending ? "" : '<button data-check title="Check live status again">Check</button>'}
+      <button data-remove title="${pending ? "Cancel adding this account" : "Remove this account"}">${pending ? "Cancel" : "Remove"}</button>
+    </div>
+    <div class="tile-body">
+      <div class="tile-name">@${esc(m.username)}</div>
+      <div class="tile-meta">${pending ? "Checking TikTok…" : "Added — not live yet"}</div>
+    </div>`;
+  if (pending) {
+    el.querySelector("[data-remove]").addEventListener("click", (e) => {
+      e.stopPropagation();
+      cancelQuickAdd(m.key);
+    });
+  } else {
+    el.querySelector("[data-check]").addEventListener("click", (e) => {
+      e.stopPropagation();
+      checkQueuedAccount(m.key);
+    });
+    el.querySelector("[data-remove]").addEventListener("click", (e) => {
+      e.stopPropagation();
+      removeQueuedAccount(m.key);
+    });
+  }
+  return el;
 }
 
 function renderGrid(live) {
@@ -596,13 +720,24 @@ function renderGrid(live) {
   // Only a real player <-> placeholder slot change rebuilds the grid. A
   // pending -> queued transition keeps both the key and the slot kind, so the
   // existing tile stays put and is settled in place by quickAdd().
-  const sig = members.map((m) => `${m.player ? "player" : "slot"}:${m.key}`).sort().join("|");
-  if (sig === gridSignature && strip.querySelector(".tile.video")) {
+  // Only live player membership forces a full rebuild. Placeholder changes
+  // are reconciled in place so adding/cancelling one slot never blanks out
+  // every live preview.
+  const playerSig = members.filter((m) => m.player).map((m) => m.key).sort().join("|");
+  if (playerSig === gridSignature && strip.querySelector(".tile.video")) {
+    const slots = new Set(members.filter((m) => !m.player).map((m) => m.key));
+    strip.querySelectorAll(".tile.video.is-pending, .tile.video.is-queued").forEach((el) => {
+      if (!slots.has(userKey(el.dataset.user))) el.remove();
+    });
+    members.filter((m) => !m.player && !strip.querySelector(
+      `.tile.video[data-user="${CSS.escape(m.username)}"]`)).forEach((m) => {
+        strip.appendChild(buildGridPlaceholder(m));
+      });
     updateGridMeta(live);
     applyGridLayout();
     return;
   }
-  gridSignature = sig;
+  gridSignature = playerSig;
   destroyGridPlayers();
   strip.innerHTML = "";
 
@@ -624,37 +759,7 @@ function renderGrid(live) {
     if (!m.player) {
       // Placeholder tiles deliberately have no <video>: only live members
       // may start a stream player.
-      const pending = state.pendingAdds.has(m.key);
-      el.classList.add(pending ? "is-pending" : "is-queued");
-      el.innerHTML = `
-        ${pending ? '<div class="tile-spinner" aria-hidden="true"></div>' : ""}
-        <div class="tile-fallback">${esc(initial(m.username))}</div>
-        <div class="tile-shade"></div>
-        <div class="tile-badge ${pending ? "pending" : "offline"}"><i></i>${pending ? "RESOLVING…" : "OFFLINE"}</div>
-        <div class="tile-actions">
-          ${pending ? "" : '<button data-check title="Check live status again">Check</button>'}
-          <button data-remove title="${pending ? "Cancel adding this account" : "Remove this account"}">${pending ? "Cancel" : "Remove"}</button>
-        </div>
-        <div class="tile-body">
-          <div class="tile-name">@${esc(m.username)}</div>
-          <div class="tile-meta">${pending ? "Checking TikTok…" : "Added — not live yet"}</div>
-        </div>`;
-      strip.appendChild(el);
-      if (pending) {
-        el.querySelector("[data-remove]").addEventListener("click", (e) => {
-          e.stopPropagation();
-          cancelQuickAdd(m.key);
-        });
-      } else {
-        el.querySelector("[data-check]").addEventListener("click", (e) => {
-          e.stopPropagation();
-          checkQueuedAccount(m.key);
-        });
-        el.querySelector("[data-remove]").addEventListener("click", (e) => {
-          e.stopPropagation();
-          removeQueuedAccount(m.key);
-        });
-      }
+      strip.appendChild(buildGridPlaceholder(m));
       return;
     }
 
@@ -663,7 +768,7 @@ function renderGrid(live) {
       <video muted playsinline autoplay></video>
       <div class="tile-fallback">${esc(initial(acc.username))}</div>
       <div class="tile-shade"></div>
-      <div class="tile-badge"><i></i>LIVE</div>
+      <div class="tile-badge${isRecording(acc) ? " rec" : ""}"><i></i>${isRecording(acc) ? "REC" : "LIVE"}</div>
       <div class="tile-actions">
         <button data-rec class="${isRecording(acc) ? "rec" : ""}" ${isBusy(acc) ? "disabled" : ""}>${recButtonText(acc)}</button>
         <button data-expand>Expand</button>
@@ -685,10 +790,22 @@ function renderGrid(live) {
       e.stopPropagation();
       toggleRecord(acc);
     });
+    // Only live members reach this branch; placeholders have no video element.
     startTilePlayer(acc, el.querySelector("video"), el);
   });
   applyGridLayout();
   requestAnimationFrame(applyGridLayout);
+}
+
+// A tile that once played has its fallback hidden inline; restore it when the
+// stream fails so "reconnecting"/"no signal" is actually visible.
+function tileStatus(tile, text, error = false) {
+  const fb = tile.querySelector(".tile-fallback");
+  if (fb) { fb.textContent = text; fb.style.display = ""; }
+  tile.classList.toggle("is-error", error);
+  tile.classList.toggle("is-reconnecting", !error);
+  const badge = tile.querySelector(".tile-badge");
+  if (badge) badge.innerHTML = `<i></i>${text.toUpperCase()}`;
 }
 
 function updateGridMeta(live) {
@@ -703,11 +820,16 @@ function updateGridMeta(live) {
       rec.classList.toggle("rec", isRecording(acc));
       rec.disabled = isBusy(acc);
     }
+    const badge = el.querySelector(".tile-badge");
+    if (badge && !el.classList.contains("is-reconnecting") && !el.classList.contains("is-error")) {
+      badge.classList.toggle("rec", isRecording(acc));
+      badge.innerHTML = `<i></i>${isRecording(acc) ? "REC" : "LIVE"}`;
+    }
     el.classList.toggle("active", state.hero?.username === acc.username);
   });
 }
 
-async function startTilePlayer(acc, video, tile) {
+async function startTilePlayer(acc, video, tile, retries = 0) {
   if (!studioVisible()) return;
   const gen = gridSignature;
   try {
@@ -721,7 +843,19 @@ async function startTilePlayer(acc, video, tile) {
         hls.loadSource(res.url);
         hls.attachMedia(video);
         hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
-        state.gridPlayers[acc.username] = { destroy: () => hls.destroy(), pause: () => video.pause(), unload: () => {}, detachMediaElement: () => {} };
+        const entry = { destroy: () => hls.destroy(), pause: () => video.pause(), unload: () => {}, detachMediaElement: () => {} };
+        state.gridPlayers[acc.username] = entry;
+        hls.on(Hls.Events.ERROR, (_e, data) => {
+          if (!data.fatal || state.gridPlayers[acc.username] !== entry || !tile.isConnected) return;
+          tileStatus(tile, "reconnecting…");
+          setTimeout(() => {
+            if (state.gridPlayers[acc.username] !== entry || !tile.isConnected) return;
+            try { hls.destroy(); } catch (_) {}
+            delete state.gridPlayers[acc.username];
+            if (retries >= 5) { tileStatus(tile, "no signal", true); return; }
+            startTilePlayer(acc, video, tile, retries + 1);
+          }, 1500);
+        });
       } else {
         video.src = res.url;
         video.play().catch(() => {});
@@ -742,6 +876,23 @@ async function startTilePlayer(acc, video, tile) {
       player.load();
       player.play()?.catch?.(() => {});
       state.gridPlayers[acc.username] = player;
+      // The proxy reconnects upstream itself, but a dead CDN URL or a client
+      // that gave up still needs a fresh preview URL rather than a frozen tile.
+      player.on(mpegts.Events.ERROR, (type) => {
+        if (type !== mpegts.ErrorTypes.NETWORK_ERROR) return;
+        if (state.gridPlayers[acc.username] !== player || !tile.isConnected) return;
+        tileStatus(tile, "reconnecting…");
+        setTimeout(() => {
+          if (state.gridPlayers[acc.username] !== player || !tile.isConnected) return;
+          try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (_) {}
+          delete state.gridPlayers[acc.username];
+          if (retries >= 5) {
+            tileStatus(tile, "no signal", true);
+            return;
+          }
+          startTilePlayer(acc, video, tile, retries + 1);
+        }, 1500);
+      });
     }
     video.addEventListener("loadedmetadata", () => {
       if (video.videoWidth && video.videoHeight) {
@@ -751,11 +902,13 @@ async function startTilePlayer(acc, video, tile) {
     video.addEventListener("playing", () => {
       const fb = tile.querySelector(".tile-fallback");
       if (fb) fb.style.display = "none";
+      tile.classList.remove("is-reconnecting", "is-error");
+      const badge = tile.querySelector(".tile-badge");
+      if (badge) { badge.classList.remove("rec"); badge.innerHTML = "<i></i>LIVE"; }
     });
   } catch (e) {
     if (gen !== gridSignature || !tile.isConnected) return;
-    const fb = tile.querySelector(".tile-fallback");
-    if (fb) fb.textContent = "no signal";
+    tileStatus(tile, "no signal", true);
   }
 }
 
@@ -801,9 +954,12 @@ function renderAccounts() {
         </span>
       </div>
       <div class="num">${acc.live ? fmtNum(acc.viewers) : "—"}</div>
-      <div class="acc-sub account-details" title="${esc(acc.notes || "")}">${esc((acc.tags || []).join(" · ") || "no tags")} · P${Number(acc.priority || 0)}</div>
+      <div class="acc-sub account-details" tabindex="0" role="button"
+           title="${esc(acc.notes || "")}${acc.notes ? " · " : ""}Double-click to edit tags, notes &amp; priority"
+           aria-label="Edit tags, notes and priority for @${esc(acc.username)}">${esc((acc.tags || []).join(" · ") || "no tags")} · P${Number(acc.priority || 0)} · CP${Number(acc.cookie_profile ?? 0)} <span class="edit-hint">✎</span></div>
       <div>
-        <label class="switch" title="Auto-record when live">
+        <label class="switch${anyAuto && !master && acc.auto_record ? " warn" : ""}"
+               title="${anyAuto && !master && acc.auto_record ? "Master auto-record is OFF in Settings — this toggle will not record" : "Auto-record when live"}">
           <input type="checkbox" ${acc.auto_record ? "checked" : ""} data-auto="${esc(acc.username)}"/>
           <i></i>
         </label>
@@ -813,18 +969,26 @@ function renderAccounts() {
         <button class="mini-btn ${recording ? "danger" : ""}" data-act="record" ${isBusy(acc) ? "disabled" : ""}>
           ${recButtonText(acc)}
         </button>
-        <button class="mini-btn danger" data-act="remove">✕</button>
+        <button class="mini-btn danger" data-act="remove" aria-label="Remove @${esc(acc.username)}">✕</button>
       </div>`;
     list.appendChild(row);
 
-    row.querySelector('[data-act="check"]').addEventListener("click", async () => {
-      toast(`Checking @${acc.username}…`);
+    const checkBtn = row.querySelector('[data-act="check"]');
+    checkBtn.addEventListener("click", async () => {
+      if (checkBtn.disabled) return;
+      checkBtn.disabled = true;
+      checkBtn.textContent = "Checking…";
       try {
-        await api(`/api/accounts/${encodeURIComponent(acc.username)}/check`, { method: "POST" });
+        const res = await api(`/api/accounts/${encodeURIComponent(acc.username)}/check`, { method: "POST" });
+        const live = !!res?.account?.live;
+        toast(live ? `@${acc.username} is LIVE · ${fmtNum(res.account.viewers)} watching`
+                   : `@${acc.username} is offline`, live ? "success" : "info");
       } catch (e) { toast(e.message, "error"); }
+      finally { checkBtn.disabled = false; checkBtn.textContent = "Check"; }
     });
     row.querySelector('[data-act="record"]').addEventListener("click", () => toggleRecord(acc));
     row.querySelector('[data-act="remove"]').addEventListener("click", async () => {
+      if (!confirm(`Remove @${acc.username} from tracking? This cannot be undone.`)) return;
       try {
         await api(`/api/accounts/${encodeURIComponent(acc.username)}`, { method: "DELETE" });
       } catch (e) { toast(e.message, "error"); return; }
@@ -842,24 +1006,31 @@ function renderAccounts() {
         e.target.checked = !e.target.checked;  // keep the toggle in sync
       }
     });
-    row.querySelector(".account-details").addEventListener("dblclick", async () => {
+    const details = row.querySelector(".account-details");
+    details.addEventListener("dblclick", editAccountDetails);
+    details.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); editAccountDetails(); }
+    });
+    async function editAccountDetails() {
       const tags = prompt("Tags (comma separated):", (acc.tags || []).join(", "));
       if (tags === null) return;
       const notes = prompt("Private note:", acc.notes || "");
       if (notes === null) return;
-      const priority = prompt("Priority (0-100):", String(acc.priority || 0));
+      const priorityRaw = prompt("Priority (0-100):", String(acc.priority || 0));
+      if (priorityRaw === null) return;  // cancelling must not wipe priority
+      const priority = Math.max(0, Math.min(100, Number(priorityRaw) || 0));
       try {
         await api(`/api/accounts/${encodeURIComponent(acc.username)}`, {
           method: "PATCH",
           body: JSON.stringify({
-            tags: tags.split(","),
+            tags: tags.split(",").map((t) => t.trim()).filter(Boolean),
             notes,
-            priority: Number(priority) || 0,
+            priority,
           }),
         });
         toast("Account details saved", "success");
       } catch (e) { toast(e.message, "error"); }
-    });
+    }
   });
   wireDragAndDrop();
 }
@@ -869,6 +1040,7 @@ function wireDragAndDrop() {
   $$(".acc-row").forEach((row) => {
     row.addEventListener("dragstart", (e) => {
       dragName = row.dataset.username;
+      e.dataTransfer.setData("text/plain", dragName);  // required by Firefox
       row.classList.add("dragging");
       e.dataTransfer.effectAllowed = "move";
     });
@@ -886,6 +1058,7 @@ function wireDragAndDrop() {
       row.classList.remove("drop-target");
       if (!dragName || dragName === row.dataset.username) return;
       const order = state.accounts.map((a) => a.username);
+      const snapshot = state.accounts.slice();
       const from = order.indexOf(dragName);
       const to = order.indexOf(row.dataset.username);
       order.splice(to, 0, order.splice(from, 1)[0]);
@@ -895,7 +1068,11 @@ function wireDragAndDrop() {
       renderWatchlist();
       try {
         await api("/api/accounts/reorder", { method: "POST", body: JSON.stringify({ order }) });
-      } catch (e) { toast(e.message, "error"); }
+      } catch (e) {
+        state.accounts = snapshot;
+        renderAccounts(); renderStrip(); renderWatchlist();
+        toast(e.message, "error");
+      }
     });
   });
 }
@@ -1016,7 +1193,7 @@ function renderCookieProfiles(profiles) {
   $("#navCookies").textContent = String(profiles.length);
   wrap.innerHTML = "";
   if (!profiles.length) {
-    wrap.innerHTML = '<div class="empty-mini">No cookie profiles yet. Add one below, or create src/cookies-2.json manually.</div>';
+    wrap.innerHTML = '<div class="empty-mini">No cookie profiles yet. Add one below to get started.</div>';
     return;
   }
   profiles.forEach((p) => {
@@ -1038,18 +1215,15 @@ function renderCookieProfiles(profiles) {
       try { detail = await api(`/api/cookie-profiles/${p.index}`); }
       catch (e) { toast(e.message, "error"); return; }
       const profile = detail.profile;
-      const name = prompt("Profile name:", profile.name);
-      if (name === null) return;
-      const raw = prompt("Edit cookies JSON:", JSON.stringify(profile.cookies, null, 2));
-      if (raw === null) return;
-      try {
-        const res = await api(`/api/cookie-profiles/${p.index}`, {
-          method: "PATCH",
-          body: JSON.stringify({ name, cookies: JSON.parse(raw) }),
-        });
-        renderCookieProfiles(res.profiles);
-        toast("Profile saved", "success");
-      } catch (e) { toast(e.message, "error"); }
+      // Reuse the form below the list instead of a plain prompt full of tokens.
+      $("#cookieName").value = profile.name || "";
+      $("#cookieJson").value = JSON.stringify(profile.cookies, null, 2);
+      $("#cookieFormTitle").textContent = `Edit profile — ${profile.name}`;
+      $("#cookieAdd").textContent = "Save profile";
+      $("#cookieAdd").dataset.editIndex = String(p.index);
+      $("#cookieCancel").hidden = false;
+      $("#cookieJson").focus();
+      go("cookies");
     });
     row.querySelector("[data-del]").addEventListener("click", async () => {
       if (!confirm(`Delete cookie profile "${p.name}"? Accounts using it will move to profile 0.`)) return;
@@ -1099,12 +1273,23 @@ function renderRecordings() {
     });
   const total = list.reduce((s, r) => s + (r.size || 0), 0);
   $("#recMeta").textContent = `${list.length} files · ${fmtBytes(total)}`;
+  // Bulk actions must never touch a recording hidden by the search filter.
+  const visible = new Set(list.map((r) => r.path));
+  [...state.selectedRecordings].forEach((path) => {
+    if (!visible.has(path)) state.selectedRecordings.delete(path);
+  });
   $("#recSelectAll").checked = list.length > 0 && list.every((r) => state.selectedRecordings.has(r.path));
   updateRecordingBulkActions();
   const table = $("#recTable");
   table.innerHTML = "";
   if (!list.length) {
-    table.innerHTML = '<div class="empty-mini">No recordings yet.</div>';
+    table.innerHTML = q
+      ? `<div class="empty-mini">No recordings match “${esc($("#recSearch").value)}”. <button class="mini-btn" id="recClearSearch">Clear search</button></div>`
+      : '<div class="empty-mini">No recordings yet.</div>';
+    $("#recClearSearch")?.addEventListener("click", () => {
+      $("#recSearch").value = "";
+      renderRecordings();
+    });
     return;
   }
   list.forEach((rec) => {
@@ -1129,6 +1314,7 @@ function renderRecordings() {
       <div class="rec-actions">
         <button class="mini-btn" data-repair title="Re-encode to remove long frozen frames caused by timestamp jumps">Repair</button>
         ${rec.faststart === false ? '<button class="mini-btn" data-optimize title="Remux without re-encoding so seeking works">Optimize</button>' : ""}
+        <button class="mini-btn edit-action" data-edit title="Trim and save a new clip">Edit</button>
         <button class="mini-btn" data-play>Open</button>
         <button class="mini-btn" data-reveal>Reveal</button>
         <button class="mini-btn danger" data-del>Delete</button>
@@ -1155,6 +1341,9 @@ function renderRecordings() {
         loadRecordings();
       } catch (e) { toast(e.message, "error"); }
     });
+    row.querySelector("[data-edit]").addEventListener("click", () =>
+      openRecordingEditor(rec)
+    );
     row.querySelector("[data-play]").addEventListener("click", () =>
       openRecordingPlayer(rec)
     );
@@ -1173,7 +1362,10 @@ function renderRecordings() {
       loadRecordings();
     });
     table.appendChild(row);
-    if (!thumbnail && !rec.thumbnail) createRecordingThumbnail(rec);
+    if (!thumbnail && !rec.thumbnail && !state.thumbnailPending.has(rec.path)) {
+      state.thumbnailPending.add(rec.path);
+      createRecordingThumbnail(rec);
+    }
   });
 }
 
@@ -1207,10 +1399,14 @@ function createRecordingThumbnail(rec) {
       height
     );
     state.thumbnailCache.set(rec.path, canvas.toDataURL("image/jpeg", 0.72));
+    state.thumbnailPending.delete(rec.path);
     if (state.page === "recordings") renderRecordings();
     video.remove();
   }, { once: true });
-  video.addEventListener("error", () => video.remove(), { once: true });
+  video.addEventListener("error", () => {
+    state.thumbnailPending.delete(rec.path);
+    video.remove();
+  }, { once: true });
   video.load();
 }
 
@@ -1218,6 +1414,8 @@ function updateRecordingBulkActions() {
   const count = state.selectedRecordings.size;
   $("#recBulkReveal").disabled = count === 0;
   $("#recBulkDelete").disabled = count === 0;
+  $("#recBulkReveal").textContent = count ? `Reveal selected (${count})` : "Reveal selected";
+  $("#recBulkDelete").textContent = count ? `Delete selected (${count})` : "Delete selected";
 }
 
 function fmtClock(sec, precise = false) {
@@ -1538,6 +1736,7 @@ async function buildFilmstrip(token) {
 }
 
 async function openRecordingPlayer(rec) {
+  if ($("#editorModal")?.classList.contains("open")) closeRecordingEditor();
   const modal = $("#playerModal");
   const player = $("#recordingPlayer");
   state.scrubToken++;
@@ -1549,15 +1748,20 @@ async function openRecordingPlayer(rec) {
   $("#playerCurrent").textContent = "0:00";
   $("#playerDuration").textContent = "0:00";
   $("#playerTitle").textContent = rec.name;
-  $("#playerInfo").textContent = `${fmtBytes(rec.size)} · ${new Date(rec.mtime * 1000).toLocaleString()}`;
+  $("#playerInfo").textContent = [
+    rec.size ? fmtBytes(rec.size) : "",
+    rec.mtime ? new Date(rec.mtime * 1000).toLocaleString() : "",
+  ].filter(Boolean).join(" · ");
 
   const url = recordingUrl(rec);
   player.src = url;
   const scrubVideo = $("#scrubVideo");
   scrubVideo.src = url;
   player.playbackRate = Number($("#playbackSpeed").value) || 1;
+  state.modalReturnFocus = document.activeElement;
   modal.classList.add("open");
   modal.setAttribute("aria-hidden", "false");
+  $("#playToggle").focus();
   resetZoom(true);
   updatePlayToggle();
   cancelAnimationFrame(state.scrubRAF);
@@ -1587,6 +1791,8 @@ function closeRecordingPlayer() {
   resetZoom(true);
   $("#playerModal").classList.remove("open");
   $("#playerModal").setAttribute("aria-hidden", "true");
+  if (state.modalReturnFocus?.isConnected) state.modalReturnFocus.focus();
+  state.modalReturnFocus = null;
   state.playerMeta = null;
   state.filmstripURL = null;
   state.scrubbing = false;
@@ -1618,6 +1824,579 @@ async function onScrubHover(ev) {
   } finally {
     state.scrubSeeking = false;
   }
+}
+
+/* ------------------------------------------------------------ video editor */
+const EDIT_MIN_LEN = 0.1;
+
+function editDuration() {
+  const v = $("#editVideo");
+  if (Number.isFinite(v?.duration) && v.duration > 0) return v.duration;
+  const d = Number(state.editMeta?.duration);
+  return Number.isFinite(d) && d > 0 ? d : 0;
+}
+function editFps() {
+  const fps = Number(state.editMeta?.fps);
+  return Number.isFinite(fps) && fps > 0 ? fps : 30;
+}
+function snapEditTime(t) { return Math.round(Number(t) * editFps()) / editFps(); }
+
+// Same pattern as queueSeek, but with its own queue so hover previews and the
+// filmstrip never fight the recording player's #scrubVideo.
+function queueEditSeek(v, t) {
+  const run = () => seekHidden(v, t);
+  const job = state.editSeekQueue.then(run, run);
+  state.editSeekQueue = job.catch(() => {});
+  return job;
+}
+
+function editFraction(ev) {
+  const rect = $("#editTimeline").getBoundingClientRect();
+  return rect.width ? Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) : 0;
+}
+
+function editSeek(t, precise = false) {
+  const v = $("#editVideo");
+  const target = Math.max(0, Math.min(editDuration(), Number(t) || 0));
+  try {
+    if (!precise && typeof v.fastSeek === "function") v.fastSeek(target);
+    else v.currentTime = target;
+  } catch (_) { v.currentTime = target; }
+  updateEditReadout();
+}
+
+function editBounds(writeInputs = false) {
+  const dur = editDuration();
+  if (!dur) return { s: 0, e: 0, dur: 0 };
+  let s = Number($("#editStart").value);
+  let e = Number($("#editEnd").value);
+  if (!Number.isFinite(s)) s = 0;
+  if (!Number.isFinite(e)) e = dur;
+  s = Math.max(0, Math.min(s, dur));
+  e = Math.max(0, Math.min(e, dur));
+  if (e <= s + EDIT_MIN_LEN) {
+    if (e + EDIT_MIN_LEN <= dur) e = s + EDIT_MIN_LEN;
+    else { e = dur; s = Math.max(0, e - EDIT_MIN_LEN); }
+  }
+  if (writeInputs) {
+    $("#editStart").value = s.toFixed(2);
+    $("#editEnd").value = e.toFixed(2);
+  }
+  return { s, e, dur };
+}
+
+function updateEditReadout() {
+  const dur = editDuration();
+  const t = $("#editVideo").currentTime || 0;
+  $("#editCurrent").textContent = fmtClock(t, true);
+  $("#editPlayhead").style.left = dur
+    ? `${Math.max(0, Math.min(100, (t / dur) * 100))}%` : "0%";
+  const fps = editFps();
+  const total = state.editMeta?.frames || Math.round(dur * fps);
+  $("#editPlayBadge").textContent = dur
+    ? `${Math.round(t * fps)} / ${total || "—"} · ${fps.toFixed(2)} fps` : "—";
+}
+
+function updateEditSelection(writeInputs = false) {
+  const { s, e, dur } = editBounds(writeInputs);
+  const pct = (t) => (dur ? Math.max(0, Math.min(100, (t / dur) * 100)) : 0);
+  const left = pct(s), right = pct(e);
+  $("#editDimStart").style.width = `${left}%`;
+  $("#editDimEnd").style.width = `${100 - right}%`;
+  $("#editSelection").style.left = `${left}%`;
+  $("#editSelection").style.width = `${right - left}%`;
+  $("#editHandleStart").style.left = `${left}%`;
+  $("#editHandleEnd").style.left = `${right}%`;
+  $("#editHandleStart").setAttribute("aria-valuemin", "0");
+  $("#editHandleStart").setAttribute("aria-valuemax", String(Math.round(dur * 100) / 100));
+  $("#editHandleEnd").setAttribute("aria-valuemin", "0");
+  $("#editHandleEnd").setAttribute("aria-valuemax", String(Math.round(dur * 100) / 100));
+  $("#editHandleStart").setAttribute("aria-valuenow", s.toFixed(2));
+  $("#editHandleEnd").setAttribute("aria-valuenow", e.toFixed(2));
+  $("#editLength").textContent = dur ? fmtClock(e - s, true) : "—";
+  $("#editStartClock").textContent = dur ? fmtClock(s, true) : "—";
+  $("#editEndClock").textContent = dur ? fmtClock(e, true) : "—";
+  $("#editTotal").textContent = dur ? fmtClock(dur) : "—";
+  $("#editRulerMid").textContent = dur ? fmtClock(dur / 2) : "—";
+  $("#editRulerEnd").textContent = dur ? fmtClock(dur) : "—";
+  $("#editTimeline").classList.toggle("no-meta", !dur);
+  const metaText = $("#editMetaInfo").textContent;
+  $("#editMetaInfo").textContent = dur
+    ? `${editFps().toFixed(2)} fps · ${Math.round(dur * editFps())} frames`
+    : (metaText === "Loading metadata…" ? metaText : "Metadata unavailable — saving disabled");
+  $("#editSave").disabled = state.editBusy || !dur || !!state.editResult;
+  updateEditReadout();
+  return { s, e, dur };
+}
+
+function updateEditPlayToggle() {
+  const btn = $("#editPlayToggle");
+  if (!btn) return;
+  const playing = !$("#editVideo").paused;
+  btn.dataset.playing = playing ? "true" : "false";
+  btn.setAttribute("aria-label", playing ? "Pause" : "Play");
+  btn.title = playing ? "Pause (Space)" : "Play (Space)";
+}
+function editPause() {
+  const v = $("#editVideo");
+  if (!v.paused) v.pause();
+  updateEditPlayToggle();
+}
+function editTogglePlay() {
+  const v = $("#editVideo");
+  if (v.paused) v.play().then(updateEditPlayToggle).catch(() => {});
+  else v.pause();
+  updateEditPlayToggle();
+}
+function editStepFrames(delta) {
+  editPause();
+  editSeek(($("#editVideo").currentTime || 0) + delta / editFps(), true);
+}
+function editMarkIn() {
+  if (state.editBusy || !editDuration()) return;
+  const { e } = editBounds();
+  const t = snapEditTime($("#editVideo").currentTime || 0);
+  $("#editStart").value = Math.max(0, Math.min(t, Math.max(0, e - EDIT_MIN_LEN))).toFixed(2);
+  updateEditSelection(true);
+}
+function editMarkOut() {
+  if (state.editBusy || !editDuration()) return;
+  const { s, dur } = editBounds();
+  const t = snapEditTime($("#editVideo").currentTime || 0);
+  $("#editEnd").value = Math.min(dur, Math.max(t, Math.min(dur, s + EDIT_MIN_LEN))).toFixed(2);
+  updateEditSelection(true);
+}
+function editPreviewSelection() {
+  if (state.editBusy || !editDuration()) return;
+  const { s, e } = editBounds();
+  if (e - s < EDIT_MIN_LEN) { toast("Select a longer range first", "error"); return; }
+  state.editPreviewing = true;
+  $("#editVideo").currentTime = s;
+  $("#editVideo").play().then(updateEditPlayToggle).catch(() => {});
+}
+function editReset() {
+  if (state.editBusy) return;
+  const dur = editDuration();
+  editPause();
+  state.editPreviewing = false;
+  state.editResult = null;
+  editSeek(0, true);
+  $("#editStart").value = "0";
+  $("#editEnd").value = dur ? dur.toFixed(2) : "0";
+  $("#editName").value = `${String(state.editRec?.name || "clip").replace(/\.[^.]+$/, "")}_trim`;
+  $("#editMode").value = "precise";
+  $("#editOpenResult").hidden = true;
+  $("#editCancel").textContent = "Cancel";
+  hideEditProgress();
+  updateEditSelection(true);
+}
+
+function editLoopTick() {
+  if (!$("#editorModal").classList.contains("open")) return;
+  const v = $("#editVideo");
+  updateEditReadout();
+  if (!v.paused && state.editPreviewing && !state.editDrag) {
+    const { s, e } = editBounds();
+    if (v.currentTime >= e - 0.02) {
+      if ($("#editLoop").checked && e > s + EDIT_MIN_LEN) editSeek(s, true);
+      else { state.editPreviewing = false; editPause(); }
+    }
+  }
+  state.editRAF = requestAnimationFrame(editLoopTick);
+}
+
+async function buildEditFilmstrip(token) {
+  const v = $("#editScrubVideo");
+  const dur = editDuration();
+  if (!dur) return;
+  const count = 24;
+  const canvas = document.createElement("canvas");
+  canvas.width = 160 * count;
+  canvas.height = 90;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#0a0b0d";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  for (let i = 0; i < count; i++) {
+    if (token !== state.editToken) return;
+    await queueEditSeek(v, (dur * i) / (count - 1));
+    if (token !== state.editToken) return;
+    drawFrame(ctx, v, i * 160, 0, 160, 90);
+  }
+  if (token !== state.editToken) return;
+  state.editFilmstripURL = canvas.toDataURL("image/jpeg", 0.7);
+  $("#editFilmstrip").style.backgroundImage = `url(${state.editFilmstripURL})`;
+}
+
+function waitEditMetadata(v) {
+  if (Number.isFinite(v.duration) && v.duration > 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      v.removeEventListener("loadedmetadata", finish);
+      v.removeEventListener("error", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, 6000);
+    v.addEventListener("loadedmetadata", finish);
+    v.addEventListener("error", finish);
+  });
+}
+
+async function openRecordingEditor(rec) {
+  if (!rec) return;
+  // One modal at a time: the editor has its own scrub video and seek queue.
+  if ($("#playerModal").classList.contains("open")) closeRecordingPlayer();
+  state.editResult = null;  // so cancelEditSave() restores the "Cancel" label
+  const token = cancelEditSave();  // invalidate any earlier metadata load / poll
+  state.editRec = rec;
+  state.editMeta = null;
+  state.editSeekQueue = Promise.resolve();
+  state.editFilmstripURL = null;
+  state.editDrag = null;
+  state.editSeeking = false;
+  state.editScrubbing = false;
+  state.editPreviewing = false;
+  state.editLastHoverTime = -1;
+  cancelAnimationFrame(state.editRAF);
+
+  const v = $("#editVideo"), sv = $("#editScrubVideo");
+  const url = recordingUrl(rec);
+  v.pause(); sv.pause();
+  v.src = url;
+  sv.src = url;
+  $("#editFilmstrip").style.backgroundImage = "";
+  $("#editTooltip").classList.remove("show");
+  $("#editTitle").textContent = rec.name;
+  $("#editSubtitle").textContent = `${fmtBytes(rec.size)} · ${new Date((rec.mtime || 0) * 1000).toLocaleString()}`;
+  const stem = String(rec.name || "clip").replace(/\.[^.]+$/, "");
+  $("#editName").value = `${stem}_trim`;
+  $("#editMode").value = "precise";
+  $("#editStart").value = "0";
+  $("#editEnd").value = "0";
+  $("#editLoop").checked = true;
+  $("#editOpenResult").hidden = true;
+  const modal = $("#editorModal");
+  state.modalReturnFocus = document.activeElement;
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  $("#editPlayToggle").focus();
+  updateEditPlayToggle();
+  updateEditSelection();
+  $("#editMetaInfo").textContent = "Loading metadata…";
+
+  try {
+    const meta = await api(`/api/recordings/metadata?path=${encodeURIComponent(rec.path)}`);
+    if (token === state.editToken) state.editMeta = meta;
+  } catch (_) {}
+  if (token !== state.editToken) return;
+  await waitEditMetadata(v);
+  if (token !== state.editToken) return;
+  const dur = editDuration();
+  if (!dur) {
+    updateEditSelection();
+    $("#editMetaInfo").textContent = "Metadata unavailable — saving disabled";
+    editSeek(0, true);
+    return;
+  }
+  $("#editEnd").value = dur.toFixed(2);
+  updateEditSelection(true);
+  state.editRAF = requestAnimationFrame(editLoopTick);
+  buildEditFilmstrip(token);
+}
+
+function showEditProgress(p, msg, done = false) {
+  const wrap = $("#editProgressWrap");
+  wrap.hidden = false;
+  $("#editProgressBar").style.width = `${Math.max(0, Math.min(100, Number(p) || 0))}%`;
+  $("#editProgressBarTrack").classList.toggle("done", !!done);
+  $("#editProgressText").textContent = msg || `${Math.round(Number(p) || 0)}%`;
+}
+function hideEditProgress() {
+  $("#editProgressWrap").hidden = true;
+  $("#editProgressBar").style.width = "0%";
+  $("#editProgressBarTrack").classList.remove("done");
+}
+function setEditBusy(busy) {
+  state.editBusy = !!busy;
+  $("#editorModal").classList.toggle("busy", state.editBusy);
+  [
+    "editStart", "editEnd", "editMarkIn", "editMarkOut", "editPreview", "editReset",
+    "editLoop", "editName", "editMode", "editHandleStart", "editHandleEnd", "editTimeline",
+  ].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = state.editBusy;
+  });
+  $("#editSave").disabled = state.editBusy || !editDuration() || !!state.editResult;
+  $("#editCancel").textContent = state.editResult ? "Done" : (state.editBusy ? "Stop" : "Cancel");
+}
+function cancelEditSave() {
+  const token = ++state.editToken;  // stops any in-flight poll / filmstrip
+  clearTimeout(state.editPollTimer);
+  state.editPollTimer = 0;
+  setEditBusy(false);
+  hideEditProgress();
+  return token;
+}
+function closeRecordingEditor() {
+  if (!$("#editorModal").classList.contains("open")) return;
+  cancelEditSave();
+  cancelAnimationFrame(state.editRAF);
+  const v = $("#editVideo"), sv = $("#editScrubVideo");
+  v.pause(); v.removeAttribute("src"); v.load();
+  sv.pause(); sv.removeAttribute("src"); sv.load();
+  $("#editFilmstrip").style.backgroundImage = "";
+  $("#editTooltip").classList.remove("show");
+  $("#editOpenResult").hidden = true;
+  $("#editorModal").classList.remove("open");
+  $("#editorModal").setAttribute("aria-hidden", "true");
+  if (state.modalReturnFocus?.isConnected) state.modalReturnFocus.focus();
+  state.modalReturnFocus = null;
+  state.editMeta = null;
+  state.editRec = null;
+  state.editResult = null;
+  state.editFilmstripURL = null;
+  state.editDrag = null;
+  state.editSeeking = false;
+  state.editScrubbing = false;
+  state.editPreviewing = false;
+  state.editLastHoverTime = -1;
+  state.editSeekQueue = Promise.resolve();
+  state.editBusy = false;
+}
+
+function openEditorResult() {
+  const result = state.editResult;
+  if (!result) return;
+  // Prefer the refreshed list entry so the player shows real size/time.
+  const rec = state.recordings.find((r) => r.path === result.path)
+    || { path: result.path, name: result.name, size: 0, mtime: Date.now() / 1000 };
+  closeRecordingEditor();
+  openRecordingPlayer(rec);
+}
+
+function pollEditJob(jobId, token) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + 10 * 60 * 1000;
+    let failures = 0;
+    const finish = (fn, value) => {
+      clearTimeout(state.editPollTimer);
+      state.editPollTimer = 0;
+      fn(value);
+    };
+    const tick = async () => {
+      if (token !== state.editToken) { finish(reject, new Error("cancelled")); return; }
+      if (Date.now() > deadline) { finish(reject, new Error("Trim timed out — check Activity")); return; }
+      try {
+        const data = await api(`/api/video/job?id=${encodeURIComponent(jobId)}`);
+        if (token !== state.editToken) { finish(reject, new Error("cancelled")); return; }
+        failures = 0;
+        const job = data.job || {};
+        const progress = Math.max(0, Math.min(100, Number(job.progress) || 0));
+        const msg = job.message || (job.status === "running" ? "Trimming…" : "Queued…");
+        showEditProgress(progress, msg);
+        if (job.status === "done") {
+          showEditProgress(100, `Saved · ${fmtClock(job.duration || 0, true)}`, true);
+          finish(resolve, data);
+          return;
+        }
+        if (job.status === "error") { finish(reject, new Error(job.error || "Trim failed")); return; }
+      } catch (e) {
+        if (token !== state.editToken) { finish(reject, new Error("cancelled")); return; }
+        if (++failures >= 5) { finish(reject, e); return; }
+        showEditProgress(0, `Connection issue (${e.message}) — retrying…`);
+      }
+      state.editPollTimer = setTimeout(tick, 350);
+    };
+    tick();
+  });
+}
+
+async function saveEdit() {
+  if (state.editBusy || !state.editRec) return;
+  const dur = editDuration();
+  if (!dur) { toast("Metadata unavailable — cannot save", "error"); return; }
+  const { s, e } = editBounds(true);
+  if (e - s < EDIT_MIN_LEN) { toast("Select a longer range first", "error"); return; }
+  const rec = state.editRec;
+  const name = $("#editName").value.trim();
+  const mode = $("#editMode").value === "fast" ? "fast" : "precise";
+  const token = cancelEditSave();
+  editPause();
+  state.editPreviewing = false;
+  setEditBusy(true);
+  showEditProgress(0, "Starting trim…");
+
+  try {
+    const res = await api("/api/video/trim", {
+      method: "POST",
+      body: JSON.stringify({ path: rec.path, start: s, end: e, name, mode }),
+    });
+    if (token !== state.editToken) return;
+    const jobId = res?.job?.id;
+    if (!jobId) throw new Error("Trim job was not created");
+    const done = await pollEditJob(jobId, token);
+    if (token !== state.editToken) return;
+    const job = done.job || res.job || {};
+    state.editResult = {
+      path: done.path || job.output_path || res.path,
+      name: done.name || job.output_name || res.name || "trimmed clip",
+      duration: Number(job.duration) || (e - s),
+    };
+    setEditBusy(false);
+    $("#editOpenResult").hidden = false;
+    $("#editSave").disabled = true;
+    $("#editCancel").textContent = "Done";
+    toast(`Saved ${state.editResult.name} · ${fmtClock(state.editResult.duration, true)}`, "success");
+    loadRecordings();  // SSE also refreshes other open tabs
+  } catch (err) {
+    if (token !== state.editToken) return;  // closed or superseded — poll already stopped
+    state.editResult = null;
+    setEditBusy(false);
+    hideEditProgress();
+    toast(err.message || "Trim failed", "error");
+  }
+}
+
+async function onEditHover(ev) {
+  if (!$("#editorModal").classList.contains("open") || state.editBusy) return;
+  const dur = editDuration();
+  if (!dur) return;
+  const t = editFraction(ev) * dur;
+  const tip = $("#editTooltip");
+  const rect = $("#editTimeline").getBoundingClientRect();
+  tip.classList.add("show");
+  tip.style.left = `${Math.max(0, Math.min(rect.width - 196, ev.clientX - rect.left - 96))}px`;
+  $("#editTooltipTime").textContent = fmtClock(t, true);
+  if (Math.abs(t - state.editLastHoverTime) < 0.5 / editFps()) return;
+  state.editLastHoverTime = t;
+  if (state.editSeeking) return;
+  state.editSeeking = true;
+  try {
+    await queueEditSeek($("#editScrubVideo"), t);
+    if (!$("#editorModal").classList.contains("open")) return;
+    drawFrame($("#editTooltipCanvas").getContext("2d"), $("#editScrubVideo"), 0, 0, 192, 108);
+  } finally {
+    state.editSeeking = false;
+  }
+}
+
+function applyEditDrag(ev) {
+  const drag = state.editDrag;
+  const dur = editDuration();
+  if (!drag || !dur) return;
+  const t = Math.max(0, Math.min(dur, editFraction(ev) * dur));
+  if (drag.type === "seek") { editSeek(t); return; }
+  const snapped = Math.round(t * editFps()) / editFps();
+  const { s, e } = editBounds();
+  if (drag.type === "start") {
+    $("#editStart").value = Math.min(snapped, Math.max(0, e - EDIT_MIN_LEN)).toFixed(2);
+  } else {
+    $("#editEnd").value = Math.max(snapped, Math.min(dur, s + EDIT_MIN_LEN)).toFixed(2);
+  }
+  updateEditSelection();
+}
+
+function initVideoEditor() {
+  const modal = $("#editorModal");
+  if (!modal) return;
+  $$("[data-close-editor]").forEach((el) => el.addEventListener("click", closeRecordingEditor));
+  $("#editPlayToggle").addEventListener("click", editTogglePlay);
+  $("#editJumpStart").addEventListener("click", () => { editPause(); editSeek(0, true); });
+  $("#editJumpEnd").addEventListener("click", () => { editPause(); editSeek(editDuration(), true); });
+  $("#editStepBack").addEventListener("click", () => editStepFrames(-1));
+  $("#editStepFwd").addEventListener("click", () => editStepFrames(1));
+  $("#editMarkIn").addEventListener("click", editMarkIn);
+  $("#editMarkOut").addEventListener("click", editMarkOut);
+  $("#editPreview").addEventListener("click", editPreviewSelection);
+  $("#editReset").addEventListener("click", editReset);
+  ["editStart", "editEnd"].forEach((id) => {
+    const el = $("#" + id);
+    el.addEventListener("input", () => updateEditSelection(false));
+    el.addEventListener("change", () => updateEditSelection(true));
+  });
+  $("#editSave").addEventListener("click", saveEdit);
+  $("#editOpenResult").addEventListener("click", openEditorResult);
+  $("#editCancel").addEventListener("click", () => {
+    if (state.editBusy) { cancelEditSave(); toast("Stopped waiting — trim may still finish in background", "info"); }
+    else closeRecordingEditor();
+  });
+  ["timeupdate", "seeked", "loadedmetadata", "play", "pause"].forEach((evt) =>
+    $("#editVideo").addEventListener(evt, () => {
+      if (!modal.classList.contains("open")) return;
+      updateEditReadout();
+      updateEditPlayToggle();
+    })
+  );
+
+  const timeline = $("#editTimeline");
+  timeline.addEventListener("pointerdown", (ev) => {
+    if (!modal.classList.contains("open") || state.editBusy || !editDuration()) return;
+    if (ev.button !== undefined && ev.button !== 0) return;
+    state.editDrag = { type: "seek" };
+    editPause();
+    editSeek(editFraction(ev) * editDuration());
+    $("#editTooltip").classList.remove("show");
+    ev.preventDefault();
+  });
+  timeline.addEventListener("pointermove", (ev) => {
+    if (state.editDrag || state.editBusy) return;
+    onEditHover(ev);
+  });
+  timeline.addEventListener("pointerleave", () => {
+    $("#editTooltip").classList.remove("show");
+    state.editLastHoverTime = -1;
+  });
+  ["editHandleStart", "editHandleEnd"].forEach((id) => {
+    $(`#${id}`).addEventListener("pointerdown", (ev) => {
+      if (state.editBusy || !editDuration()) return;
+      ev.preventDefault();
+      ev.stopPropagation();  // don't start a seek drag from the timeline
+      state.editDrag = { type: id === "editHandleStart" ? "start" : "end" };
+      editPause();
+      $("#editTooltip").classList.remove("show");
+    });
+  });
+  window.addEventListener("pointermove", (ev) => {
+    if (modal.classList.contains("open") && state.editDrag) applyEditDrag(ev);
+  });
+  window.addEventListener("pointerup", () => {
+    if (!state.editDrag) return;
+    state.editDrag = null;
+    if (modal.classList.contains("open")) updateEditSelection(true);
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (!modal.classList.contains("open")) return;
+    if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closeRecordingEditor(); return; }
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(ev.target?.tagName || "") || ev.target?.isContentEditable) return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || state.editBusy) return;
+    const key = ev.key.toLowerCase();
+    if (ev.key === " ") { ev.preventDefault(); ev.stopPropagation(); editTogglePlay(); }
+    else if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+      const id = ev.target?.id;
+      if (id === "editHandleStart" || id === "editHandleEnd") {
+        // Focused trim handle owns the arrow keys; Shift moves in 10-frame steps.
+        ev.preventDefault(); ev.stopPropagation();
+        const isStart = id === "editHandleStart";
+        const step = (ev.shiftKey ? 10 : 1) / editFps();
+        const { s, e, dur } = editBounds();
+        const current = isStart ? s : e;
+        const next = current + (ev.key === "ArrowLeft" ? -step : step);
+        $(isStart ? "#editStart" : "#editEnd").value = Math.max(0, Math.min(dur, next)).toFixed(2);
+        updateEditSelection(true);
+      } else {
+        ev.preventDefault(); ev.stopPropagation();
+        editStepFrames(ev.key === "ArrowLeft" ? -1 : 1);
+      }
+    }
+    else if (ev.key === "Home") { ev.preventDefault(); ev.stopPropagation(); editPause(); editSeek(0, true); }
+    else if (ev.key === "End") { ev.preventDefault(); ev.stopPropagation(); editPause(); editSeek(editDuration(), true); }
+    else if (key === "i") { ev.preventDefault(); ev.stopPropagation(); editMarkIn(); }
+    else if (key === "o") { ev.preventDefault(); ev.stopPropagation(); editMarkOut(); }
+  }, true);
 }
 
 /* ------------------------------------------------------------------- stats */
@@ -1671,7 +2450,7 @@ function renderComparison(per) {
         <div class="compare-bar peak"><i style="width:${pct(peak)}"></i></div>
         <div class="compare-bar last"><i style="width:${pct(last)}"></i></div>
       </div>
-      <span class="compare-val">${fmtNum(peak)} · ${fmtNum(last)}<br/><small>${fmtHours(d.seconds || 0)}</small></span>`;
+      <span class="compare-val"><b>${fmtNum(peak)}</b> peak · <b>${fmtNum(last)}</b> last<br/><small>${fmtHours(d.seconds || 0)} recorded</small></span>`;
     wrap.appendChild(row);
   });
 }
@@ -1679,28 +2458,42 @@ function renderComparison(per) {
 function renderSessionTimeline() {
   const wrap = $("#sessionTimeline");
   if (!wrap) return;
-  const sessions = state.stats.sessions_log || [];
-  $("#sessionStat").textContent = `${sessions.length} session${sessions.length === 1 ? "" : "s"}`;
+  const sessions = (state.stats.sessions_log || []).slice();
+  $("#sessionStat").textContent = `${sessions.length} most recent session${sessions.length === 1 ? "" : "s"}`;
   wrap.innerHTML = "";
   if (!sessions.length) {
     wrap.innerHTML = '<div class="chart-empty">No finished recordings yet.</div>';
     return;
   }
-  const now = Date.now() / 1000;
-  const start = Math.min(...sessions.map((s) => s.start || now));
-  const end = Math.max(...sessions.map((s) => s.end || now));
-  const span = Math.max(1, end - start);
+  // Longest first, newest first on ties. Every bar starts at zero so its
+  // length can be read directly against the scale below the header.
+  sessions.sort((a, b) =>
+    (Number(b.seconds) || 0) - (Number(a.seconds) || 0) ||
+    (Number(b.start) || 0) - (Number(a.start) || 0));
+  const max = Math.max(1, ...sessions.map((s) => Number(s.seconds) || 0));
+  const axis = document.createElement("div");
+  axis.className = "timeline-row timeline-axis";
+  axis.innerHTML = `
+    <span class="timeline-label">Account</span>
+    <span class="timeline-when">Started</span>
+    <div class="timeline-scale"><span>0</span><span>${fmtDur(max)}</span></div>
+    <span class="timeline-meta">Length</span>`;
+  wrap.appendChild(axis);
   sessions.forEach((s) => {
-    const left = ((s.start - start) / span) * 100;
-    const width = Math.max(1, ((s.end - s.start) / span) * 100);
+    const seconds = Number(s.seconds) || 0;
+    const width = Math.max(1, (seconds / max) * 100);
+    const started = fmtWhen(s.start);
+    const ended = fmtWhen(s.end);
+    const tip = `@${s.username || "?"} · ${fmtDur(seconds)}\n${started} → ${ended}\n${s.status || "finished"}`;
     const row = document.createElement("div");
     row.className = "timeline-row";
     row.innerHTML = `
       <span class="timeline-label" title="@${esc(s.username || "")}">@${esc(s.username || "?")}</span>
-      <div class="timeline-track" title="${esc(new Date((s.start || 0) * 1000).toLocaleString())}">
-        <i class="${s.status === "error" ? "error" : ""}" style="left:${left}%;width:${width}%"></i>
+      <span class="timeline-when" title="${esc(new Date((s.start || 0) * 1000).toLocaleString())}">${esc(started)}</span>
+      <div class="timeline-track" title="${esc(tip)}">
+        <i class="${s.status === "error" ? "error" : ""}" style="width:${width}%"></i>
       </div>
-      <span class="timeline-meta">${fmtDur(s.seconds || 0)}</span>`;
+      <span class="timeline-meta">${fmtDur(seconds)}</span>`;
     wrap.appendChild(row);
   });
 }
@@ -1714,7 +2507,6 @@ async function loadRequestStats() {
     const cells = [
       ["Full checks", data.full_checks || 0, ""],
       ["Skipped by gate", data.skipped_checks || 0, ""],
-      ["Est. requests saved", data.estimated_saved || 0, "saved"],
       ["room/info", counts.room_info || 0, ""],
       ["Batch gate calls", counts.check_alive_batch || 0, ""],
       ["Room lookups", (counts.room_lookup_tiktok || 0) + (counts.room_lookup_legacy || 0) + (counts.room_lookup_page || 0), ""],
@@ -1729,7 +2521,7 @@ async function loadRequestStats() {
       .map(([label, value, cls]) => `<div class="request-cell ${cls}"><span>${esc(label)}</span><strong>${fmtNum(value)}</strong></div>`)
       .join("");
     $("#requestInfo").textContent = data.estimated_saved
-      ? `${fmtNum(data.estimated_saved)} requests avoided`
+      ? "Saved = checks skipped by the gate, not work performed"
       : "Counters are zero — run a few checks";
   } catch (e) { toast(e.message, "error"); }
 }
@@ -1791,7 +2583,9 @@ function renderLogs() {
   const atBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 30;
   const logs = state.logs || [];
   const shown = Math.min(logs.length, 400);
-  $("#logCount").textContent = `${shown} event${shown === 1 ? "" : "s"}`;
+  $("#logCount").textContent = logs.length > shown
+    ? `${shown} of ${logs.length} events (newest)`
+    : `${logs.length} event${logs.length === 1 ? "" : "s"}`;
   if (!logs.length) {
     wrap.innerHTML = '<div class="empty-mini">No activity yet. Checks, recordings and errors show up here.</div>';
     return;
@@ -1864,7 +2658,11 @@ function _numValue(id, fallback, lo, hi) {
   return Math.max(lo, Math.min(hi, n));
 }
 
-async function saveSettings() {
+async function saveSettings(savedMessage = "Settings saved") {
+  const saveBtn = $("#saveSettings");
+  if (saveBtn.disabled) return;
+  saveBtn.disabled = true;
+  saveBtn.textContent = "Saving…";
   if (
     $("#setNotifyAllLive").checked
     && "Notification" in window
@@ -1920,10 +2718,15 @@ async function saveSettings() {
     const res = await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
     state.settings = res.settings;
     document.body.dataset.theme = state.settings.theme || "dark";
+    fillSettings();  // show the canonical (clamped) values the server accepted
     renderAccounts();
-    toast("Settings saved", "success");
+    $("#settingsDirty").textContent = "";
+    toast(savedMessage, "success");
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    saveBtn.disabled = false;
+    saveBtn.textContent = "Save changes";
   }
 }
 
@@ -1953,9 +2756,17 @@ let es = null;
 function connectSSE() {
   if (es) try { es.close(); } catch (_) {}
   es = new EventSource("/api/events");
-  es.onopen = () => $("#conn").classList.remove("off");
+  es.onopen = () => {
+    const conn = $("#conn");
+    conn.classList.remove("off");
+    conn.title = "Live connection";
+    conn.setAttribute("aria-label", "Live connection");
+  };
   es.onerror = () => {
-    $("#conn").classList.add("off");
+    const conn = $("#conn");
+    conn.classList.add("off");
+    conn.title = "Reconnecting…";
+    conn.setAttribute("aria-label", "Reconnecting…");
     try { es.close(); } catch (_) {}
     setTimeout(connectSSE, 2500);
   };
@@ -2056,6 +2867,7 @@ async function bootstrap() {
     fillSettings();
     renderAll();
     renderLogs();
+    loadCookieProfiles();  // keep the nav badge accurate before the page is visited
     setView(state.view);
     connectSSE();
     const firstLive = state.accounts.find((a) => a.live);
@@ -2073,10 +2885,14 @@ $$(".nav-item").forEach((b) => b.addEventListener("click", () => go(b.dataset.pa
 $$("#viewSeg .seg-btn").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
 $("#manageAccounts").addEventListener("click", () => go("accounts"));
 
+let addingAccount = false;
 async function addAccount() {
+  if (addingAccount) return;
   const input = $("#quickAdd");
   const value = input.value.trim();
   if (!value) return;
+  addingAccount = true;
+  $("#addBtn").disabled = true;
   try {
     const res = await api("/api/accounts", { method: "POST", body: JSON.stringify({ username: value }) });
     input.value = "";
@@ -2086,6 +2902,10 @@ async function addAccount() {
     }, 600);
   } catch (e) {
     toast(e.message, "error");
+  } finally {
+    addingAccount = false;
+    $("#addBtn").disabled = false;
+    input.focus();
   }
 }
 $("#addBtn").addEventListener("click", addAccount);
@@ -2292,22 +3112,37 @@ async function removeQueuedAccount(key) {
   toast(`Removed @${acc.username}`);
 }
 
+function resetCookieForm() {
+  $("#cookieName").value = "";
+  $("#cookieJson").value = "";
+  $("#cookieFormTitle").textContent = "Add a profile";
+  $("#cookieAdd").textContent = "Add profile";
+  delete $("#cookieAdd").dataset.editIndex;
+  $("#cookieCancel").hidden = true;
+}
+
+$("#cookieCancel").addEventListener("click", resetCookieForm);
+
 $("#cookieAdd").addEventListener("click", async () => {
   const name = ($("#cookieName").value || "").trim();
   const raw = ($("#cookieJson").value || "").trim();
   if (!name || !raw) { toast("Enter a name and cookies JSON", "warn"); return; }
   let cookies;
   try { cookies = JSON.parse(raw); }
-  catch (e) { toast("Invalid cookies JSON", "error"); return; }
+  catch (e) { toast("Cookies must be valid JSON", "error"); return; }
+  if (!cookies || typeof cookies !== "object" || Array.isArray(cookies) || !Object.keys(cookies).length) {
+    toast("Cookies must be a non-empty JSON object", "error");
+    return;
+  }
+  const idx = $("#cookieAdd").dataset.editIndex;
   try {
-    const res = await api("/api/cookie-profiles", {
-      method: "POST",
+    const res = await api(idx ? `/api/cookie-profiles/${idx}` : "/api/cookie-profiles", {
+      method: idx ? "PATCH" : "POST",
       body: JSON.stringify({ name, cookies }),
     });
-    $("#cookieName").value = "";
-    $("#cookieJson").value = "";
+    resetCookieForm();
     renderCookieProfiles(res.profiles);
-    toast(`Profile "${name}" added`, "success");
+    toast(`Profile "${name}" ${idx ? "updated" : "added"}`, "success");
   } catch (e) { toast(e.message, "error"); }
 });
 
@@ -2338,12 +3173,14 @@ $("#audioToggle").addEventListener("click", async () => {
     state.audioEnabled = true;
     video.muted = false;
     video.volume = state.audioVolume;
-    $("#heroHint").textContent = `${$("#quality").selectedOptions[0]?.textContent?.split(" · ")[0] || "Auto"} · audio on`;
+    const live = !!video.currentSrc && $("#heroStage").classList.contains("playing");
+    const q = $("#quality").selectedOptions[0]?.textContent?.split(" · ")[0] || "Auto";
+    $("#heroHint").textContent = live ? `${q} · audio on` : "Audio on · applies when the stream starts";
     renderHero();
     // No loaded preview -> play() rejects with NotSupportedError, which is not
     // an autoplay-policy block. Keep the setting so the next stream is audible.
     // In grid mode the hero is deliberately destroyed/paused, so don't restart it.
-    if (!video.currentSrc || state.view === "grid" || state.page !== "studio") return;
+    if (!live || state.view === "grid" || state.page !== "studio") return;
     try {
       await video.play();
     } catch (e) {
@@ -2360,9 +3197,11 @@ $("#audioToggle").addEventListener("click", async () => {
   }
 });
 $("#fullscreenBtn").addEventListener("click", () => {
-  const stage = $("#heroStage");
+  // Fullscreen the whole card so the quality/audio/record controls stay usable.
+  const hero = $(".hero");
   if (document.fullscreenElement) document.exitFullscreen();
-  else stage.requestFullscreen?.();
+  else hero.requestFullscreen?.().catch?.(() => {});
+  $("#fullscreenBtn").setAttribute("aria-pressed", String(!document.fullscreenElement));
 });
 async function checkAllAccounts(button) {
   const buttons = [$("#checkAllBtn"), $("#checkAllBtn2")].filter(Boolean);
@@ -2419,6 +3258,7 @@ $("#recBulkReveal").addEventListener("click", async () => {
     try { await api("/api/recordings/reveal", { method: "POST", body: JSON.stringify({ path }) }); }
     catch (e) { toast(e.message, "error"); }
   }
+  if (paths.length) toast(`Revealed ${paths.length} recording${paths.length === 1 ? "" : "s"}`, "success");
 });
 $("#recBulkDelete").addEventListener("click", async () => {
   const paths = [...state.selectedRecordings];
@@ -2448,6 +3288,7 @@ $("#secondBack").addEventListener("click", () => stepSeconds(-1));
 $("#secondFwd").addEventListener("click", () => stepSeconds(1));
 $("#playToggle").addEventListener("click", togglePlay);
 initPlayerZoom();
+initVideoEditor();
 ["play", "pause", "seeked", "timeupdate", "loadedmetadata"].forEach((evt) =>
   $("#recordingPlayer").addEventListener(evt, updateScrubber)
 );
@@ -2500,6 +3341,7 @@ document.addEventListener("keydown", (e) => {
 $("#exportStats").addEventListener("click", () => {
   const kind = $("#exportStatsKind").value;
   window.location.href = `/api/stats/export?kind=${encodeURIComponent(kind)}`;
+  toast(`${$("#exportStatsKind").selectedOptions[0].textContent} CSV download started`, "success");
 });
 $("#resetRequests").addEventListener("click", async () => {
   try {
@@ -2511,6 +3353,11 @@ $("#resetRequests").addEventListener("click", async () => {
 $("#refreshRecs").addEventListener("click", loadRecordings);
 $("#recSearch").addEventListener("input", renderRecordings);
 $("#saveSettings").addEventListener("click", saveSettings);
+const markSettingsDirty = (e) => {
+  if (e.target.matches("input, select, textarea")) $("#settingsDirty").textContent = "Unsaved changes";
+};
+$("#page-settings").addEventListener("input", markSettingsDirty);
+$("#page-settings").addEventListener("change", markSettingsDirty);
 $("#healthBtn").addEventListener("click", async () => {
   try {
     const h = await api("/api/health");
@@ -2522,11 +3369,14 @@ $("#backupBtn").addEventListener("click", async () => {
   catch (e) { toast(e.message, "error"); }
 });
 $("#clearLogs").addEventListener("click", async () => {
+  const previous = state.logs;
   state.logs = [];
   renderLogs();
-  try { await api("/api/logs/clear", { method: "POST" }); } catch (_) {}
+  try { await api("/api/logs/clear", { method: "POST" }); }
+  catch (e) { state.logs = previous; renderLogs(); toast(e.message, "error"); }
 });
 $("#resetSettings").addEventListener("click", async () => {
+  if (!confirm("Reset all settings to defaults? This overwrites and saves your current configuration immediately.")) return;
   $("#setOutput").value = "";
   $("#setFfmpeg").value = "ffmpeg";
   $("#setBitrate").value = "";
@@ -2568,11 +3418,13 @@ $("#resetSettings").addEventListener("click", async () => {
   $("#setMaxDetectDelay").value = 120;
   $("#setHumanWindow").checked = false;
   $("#setTheme").value = "dark";
-  await saveSettings();
+  await saveSettings("Settings reset to defaults");
 });
 document.addEventListener("keydown", (e) => {
-  if ($("#playerModal").classList.contains("open")) return;
-  if (e.key === "/" && document.activeElement?.tagName !== "INPUT") {
+  if ($("#playerModal").classList.contains("open") || $("#editorModal").classList.contains("open")) return;
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")
+    || document.activeElement?.isContentEditable;
+  if (e.key === "/" && !typing) {
     e.preventDefault();
     // In Multiview the top bar is hidden, so focus the inline add box.
     const target = state.view === "grid" ? $("#mvAddInput") : $("#quickAdd");
@@ -2586,6 +3438,22 @@ document.addEventListener("keydown", (e) => {
     const pages = ["studio", "accounts", "cookies", "recordings", "stats", "activity", "settings"];
     go(pages[Number(e.key) - 1]);
   }
+});
+
+// Keep keyboard focus inside an open dialog so Tab can't walk into the page
+// behind the overlay.
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Tab") return;
+  const modal = $("#playerModal").classList.contains("open") ? $("#playerModal")
+    : $("#editorModal").classList.contains("open") ? $("#editorModal") : null;
+  if (!modal) return;
+  const focusable = $$('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])', modal)
+    .filter((el) => el.offsetParent !== null);
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+  else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
 });
 
 bootstrap();

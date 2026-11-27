@@ -78,6 +78,12 @@ class FlvTimestampNormalizer:
         self.gap_ms = gap_ms
         self.step_ms = step_ms
         self.on_splice = on_splice
+        # A CDN reconnect can bring a *different* H.264 decoder configuration
+        # (SPS/PPS, resolution, frame rate). ffmpeg's MP4 muxer keeps the first
+        # avcC only, so stream-copying a changed config corrupts every later
+        # frame. Track it here so conversion can re-encode instead.
+        self.first_avcc = None
+        self.avc_config_changed = False
 
     def feed(self, chunk: bytes) -> bytes:
         if not chunk:
@@ -122,49 +128,99 @@ class FlvTimestampNormalizer:
         # fresh FLV header (plus the first new tag) into its data. Validate the
         # full 9-byte header plus PreviousTagSize0 so payload bytes that happen
         # to look like "FLV\x01" are not mistaken for a reconnect.
-        idx = self._find_reconnect_header()
-        if idx >= 0:
+        # A header split across chunks must not be consumed as a tag body.
+        if self._partial_header_pending() and self._find_reconnect_header() is None:
+            return bytes(out)
+
+        # Handle every reconnect present in this chunk, not just the first.
+        # Multiple reconnects can arrive in one read after a burst of retries.
+        while True:
+            found = self._find_reconnect_header()
+            if found is None:
+                break
+            idx, skip = found
             old = self.buffer[:idx]          # old connection, header excluded
-            new = self.buffer[idx + 13:]     # new connection, header excluded
+            new = self.buffer[idx + skip:]   # new connection, header excluded
             # Drain only complete tags from the old connection. The trailing
-            # incomplete old tag is discarded together with the header, so no
-            # _drain_tags call can ever consume bytes past a detected header.
+            # incomplete old tag is discarded with the header, so no
+            # _drain_tags call can consume bytes past a detected header.
             self.buffer = bytearray(old)
             self._drain_tags(out)
             self.buffer = bytearray(new)
             self.reconnects += 1
             self.pending_resync = True
-            self._drain_tags(out)
-            return bytes(out)
 
         self._drain_tags(out)
         return bytes(out)
 
-    def _find_reconnect_header(self) -> int:
-        """Index of a valid reconnect FLV header in the raw buffer, or -1."""
-        idx = self.buffer.find(b"FLV\x01")
-        while idx >= 0 and idx + 13 <= len(self.buffer):
-            if (
-                self.buffer[idx + 4] in (1, 4, 5)  # audio/video flags
-                and self.buffer[idx + 5] == 0
-                and self.buffer[idx + 6] == 0
-                and self.buffer[idx + 7] == 0
-                and self.buffer[idx + 8] == 9  # header length
-                and self.buffer[idx + 9:idx + 13] == b"\x00\x00\x00\x00"
-            ):
-                return idx
-            idx = self.buffer.find(b"FLV\x01", idx + 1)
-        return -1
+    def _partial_header_pending(self) -> bool:
+        """True when the buffer ends with the start of an FLV header."""
+        tail = bytes(self.buffer[-12:])
+        i = tail.rfind(b"FLV")
+        return i >= 0 and len(tail) - i < 13
+
+    def _find_reconnect_header(self):
+        """Return (index, header+PreviousTagSize0 length) or None.
+
+        Tolerates the valid flag combinations (0, 1, 4, 5) and FLV headers
+        longer than the usual 9 bytes. A candidate with too few bytes waits
+        for the next chunk instead of being parsed as a tag.
+        """
+        start = 0
+        while True:
+            idx = self.buffer.find(b"FLV", start)
+            if idx < 0:
+                return None
+            start = idx + 1
+            if idx + 9 > len(self.buffer):
+                return None  # wait for more bytes
+            if self.buffer[idx + 4] & 0xFA:  # reserved flag bits must be zero
+                continue
+            offset = int.from_bytes(self.buffer[idx + 5:idx + 9], "big")
+            if offset < 9:
+                continue
+            if idx + offset + 4 > len(self.buffer):
+                return None  # wait for the full header + PreviousTagSize0
+            if self.buffer[idx + offset:idx + offset + 4] != b"\x00\x00\x00\x00":
+                continue
+            return idx, offset + 4
+
+    def _note_avc_config(self, tag: bytearray):
+        """Remember the first AVC decoder config and flag any later change.
+
+        An FLV video tag's data is: 1 byte frame/codec id, 1 byte packet type,
+        3 bytes composition time, then the payload. Packet type 0 is an
+        AVCDecoderConfigurationRecord (SPS/PPS). ffmpeg's MP4 muxer writes
+        extradata only once, so a changed config cannot be stream-copied.
+        """
+        if (
+            len(tag) >= 20
+            and tag[0] == 9            # video tag
+            and tag[11] == 0x17        # keyframe + AVC
+            and tag[12] == 0x00        # AVC sequence header
+        ):
+            avcc = bytes(tag[16:-4])
+            if self.first_avcc is None:
+                self.first_avcc = avcc
+            elif avcc != self.first_avcc:
+                self.avc_config_changed = True
 
     def _drain_tags(self, out: bytearray):
         """Rewrite and emit every complete tag currently in the buffer."""
         while len(self.buffer) >= 11:
+            # Recover from a desynchronised byte stream instead of trusting a
+            # random byte as a ~5 MB tag size and stalling forever.
+            if self.buffer[0] not in (8, 9, 18):
+                del self.buffer[:1]
+                continue
             data_size = (self.buffer[1] << 16) | (self.buffer[2] << 8) | self.buffer[3]
             total = 11 + data_size + 4  # tag header + data + PreviousTagSize
             if len(self.buffer) < total:
                 break
             tag = bytearray(self.buffer[:total])
             del self.buffer[:total]
+
+            self._note_avc_config(tag)
 
             ts = (tag[4] << 16) | (tag[5] << 8) | tag[6] | (tag[7] << 24)
             adjusted = ts + self.ts_offset
@@ -191,6 +247,11 @@ class FlvTimestampNormalizer:
                 if self.on_splice:
                     self.on_splice(self.splices)
             adjusted = max(0, adjusted)
+            # Several tags can share a timestamp after a reconnect (script tag,
+            # AVC sequence header, first frame). Never emit duplicate DTS.
+            if self.tag_count and adjusted <= self.last_ts:
+                self.ts_offset += self.last_ts + self.step_ms - adjusted
+                adjusted = self.last_ts + self.step_ms
             self.last_ts = adjusted
             tag[4] = (adjusted >> 16) & 0xFF
             tag[5] = (adjusted >> 8) & 0xFF
@@ -379,10 +440,19 @@ class RecordingJob:
                 pass
 
     def _build_output_path(self, user: str) -> str:
-        filename = f"TK_{user}_{time.strftime('%Y.%m.%d_%H-%M-%S', time.localtime())}_flv.mp4"
+        stamp = time.strftime('%Y.%m.%d_%H-%M-%S', time.localtime())
+        filename = f"TK_{user}_{stamp}_flv.mp4"
         if self.output_dir:
-            Path(self.output_dir).mkdir(parents=True, exist_ok=True)
-            return str(Path(self.output_dir) / filename)
+            root = Path(self.output_dir)
+            root.mkdir(parents=True, exist_ok=True)
+            path = root / filename
+            # Two jobs started in the same second must never share a capture
+            # path; -c copy/ffmpeg -y would overwrite one of them.
+            suffix = 1
+            while path.exists():
+                path = root / f"TK_{user}_{stamp}_{suffix}_flv.mp4"
+                suffix += 1
+            return str(path)
         return filename
 
     # -- public ----------------------------------------------------------
@@ -591,6 +661,11 @@ class RecordingJob:
         last_disk_check = 0.0
         # A duration/disk limit ends the whole job; a stall only rotates CDNs.
         abort_job = False
+        # Accumulated across CDN retries and rotations: any changed AVC config
+        # forces a full re-encode at conversion time.
+        avc_config_changed = False
+        splice_count = 0
+        reconnect_count = 0
 
         for index, live_url in enumerate(live_urls, start=1):
             if self.stop_event.is_set():
@@ -727,6 +802,17 @@ class RecordingJob:
                 self._push_stats()
                 return
 
+            avc_config_changed = avc_config_changed or normalizer.avc_config_changed
+            splice_count += normalizer.splices
+            reconnect_count += normalizer.reconnects
+            if normalizer.avc_config_changed:
+                self._emit(
+                    "log",
+                    message=(
+                        f"Stream {index} changed video encoding settings — "
+                        "re-encoding so the clip stays playable."
+                    ),
+                )
             if normalizer.splices or normalizer.reconnects:
                 parts = []
                 if normalizer.reconnects:
@@ -789,7 +875,14 @@ class RecordingJob:
             self.stats.message = "Converting to MP4…"
             self._push_stats()
             self._emit("log", message="Converting to MP4…")
-            final, converted = self._convert(output)
+            if avc_config_changed or splice_count or reconnect_count:
+                final, converted = self._convert(
+                    output,
+                    force_reencode=avc_config_changed,
+                    validate=True,
+                )
+            else:
+                final, converted = self._convert(output)
             self.stats.output_file = final
             if converted:
                 self.stats.status = "stopped" if stopped else "done"
@@ -828,26 +921,67 @@ class RecordingJob:
             self._last_push = now
             self._push_stats()
 
-    def _convert(self, output: str) -> tuple[str, bool]:
+    def _decode_ok(self, path: str) -> bool:
+        """Decode the whole MP4 and reject H.264 bitstream errors.
+
+        A stream copy of a stream whose SPS/PPS changed mid-recording still
+        exits ffmpeg successfully and has a valid moov atom, so return code and
+        file size alone are not enough to call the recording healthy.
+        """
+        markers = (
+            "error while decoding", "first_mb_in_slice", "decode_slice_header",
+            "cabac decode", "concealing", "corrupted", "invalid nal",
+            "non-existing pps", "out of range",
+        )
+        try:
+            proc = subprocess.run(
+                [self.ffmpeg_path or "ffmpeg", "-v", "error", "-i", path,
+                 "-f", "null", "-"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                timeout=900, text=True, errors="replace",
+            )
+        except Exception:
+            # Validation is a safety net; inability to run it must not turn a
+            # successful conversion into a failure.
+            return True
+        stderr = (getattr(proc, "stderr", "") or "").lower()
+        if proc.returncode != 0:
+            return False
+        return not any(marker in stderr for marker in markers)
+
+    def _convert(
+        self, output: str, force_reencode: bool = False, validate: bool = False
+    ) -> tuple[str, bool]:
         """Return (final_path, converted_ok).
+
+        ``force_reencode`` is required when a CDN reconnect changed the H.264
+        decoder configuration: MP4 stores extradata once, so stream-copy would
+        keep the first SPS/PPS and every later frame would decode with the
+        wrong parameters. ``validate`` decodes the result and refuses to ship
+        a file that still reports H.264 errors.
 
         On failure the raw capture is kept under an honest .flv name so an FLV
         is never served/reported as a completed MP4.
         """
         out_mp4 = _renamed(output, ".mp4")
         try:
+            video_args = ["-c", "copy"]
+            if self.bitrate or force_reencode:
+                from utils.encoder import resolve_encoder, encoder_args
+                enc = resolve_encoder(self.encoder, self.ffmpeg_path)
+                video_args = [
+                    *encoder_args(enc, bitrate=self.bitrate), "-c:a", "copy"
+                ]
+                if force_reencode:
+                    self._emit(
+                        "log",
+                        message="Re-encoding video after a stream change SPS/PPS update.",
+                    )
             # +faststart moves the moov index to the front so browsers can seek
             # without downloading the entire recording first.
             cmd = [self.ffmpeg_path or "ffmpeg", "-y", "-i", output,
                    "-fflags", "+genpts", "-avoid_negative_ts", "make_zero",
-                   "-c", "copy", "-movflags", "+faststart", out_mp4]
-            if self.bitrate:
-                from utils.encoder import resolve_encoder, encoder_args
-                enc = resolve_encoder(self.encoder, self.ffmpeg_path)
-                cmd = [self.ffmpeg_path or "ffmpeg", "-y", "-i", output,
-                       "-fflags", "+genpts", "-avoid_negative_ts", "make_zero",
-                       *encoder_args(enc, bitrate=self.bitrate), "-c:a", "copy",
-                       "-movflags", "+faststart", out_mp4]
+                   *video_args, "-movflags", "+faststart", out_mp4]
             proc = subprocess.run(
                 cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600
             )
@@ -857,6 +991,13 @@ class RecordingJob:
                 or Path(out_mp4).stat().st_size == 0
             ):
                 raise RuntimeError("ffmpeg produced no usable MP4")
+            stderr = getattr(proc, "stderr", "") or ""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", "replace")
+            if stderr.strip():
+                self._emit("log", message=f"ffmpeg conversion notes: {stderr.strip()[:400]}")
+            if validate and not self._decode_ok(out_mp4):
+                raise RuntimeError("converted MP4 failed decode validation")
             try:
                 Path(output).unlink(missing_ok=True)
             except Exception:

@@ -1650,7 +1650,12 @@ class AppState:
                 "viewers": acc.get("viewers") or 0,
                 "likes": acc.get("likes") or 0,
                 "recorded_at": stats.get("started_at") or time.time(),
-                "duration": stats.get("elapsed") or 0,
+                # Prefer the real media duration: wall-clock elapsed includes
+                # startup/reconnect gaps and disagrees with the MP4 timeline.
+                "duration": (
+                    self.recording_metadata(path).get("duration")
+                    or stats.get("elapsed") or 0
+                ),
                 "bytes": path.stat().st_size,
                 "file": path.name,
             }

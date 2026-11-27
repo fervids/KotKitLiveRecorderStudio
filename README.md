@@ -26,6 +26,7 @@
 - [First-run walkthrough](#first-run-walkthrough)
 - [Adding creators](#adding-creators)
 - [The UI, page by page](#the-ui-page-by-page)
+  - [Trimming a recording](#trimming-a-recording)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [How recording works](#how-recording-works)
   - [The FLV timeline problem](#the-flv-timeline-problem)
@@ -127,6 +128,7 @@ The result is recordings whose **duration matches the footage**, with no frozen 
 - Filmstrip scrubber with buffered-range display, hover frame previews, and one-frame stepping at the recording's real frame rate (from `ffprobe`).
 - Range-enabled file serving: seeking works instantly, without downloading the whole file.
 - Bulk select, reveal, delete, `Optimize` (`+faststart` remux), `Optimize all`, and `Repair`.
+- In-app trim editor with drag handles or mark in/out, precise and fast modes, and non-destructive output clips.
 - JSON metadata sidecar and JPG thumbnail for every finished recording.
 - Retention cleanup for old files.
 
@@ -234,7 +236,7 @@ Accounts can also store **tags**, **notes**, and a **priority** (double-click th
 | **Studio** | `Alt+1` | Live hero preview, quality picker, audio toggle, fullscreen, record/stop, live-now strip, hero/multiview switch, active sessions rail |
 | **Accounts** | `Alt+2` | Add/remove accounts, edit tags/notes/priority, per-account auto-record, room IDs, cookie-profile assignment, drag-to-reorder |
 | **Cookies** | `Alt+3` | Add, edit, and delete cookie profiles without hand-editing JSON; secrets are never displayed |
-| **Recordings** | `Alt+4` | Browse/play/search/sort records, thumbnails, player scrubber, bulk select/reveal/delete, export CSV, optimize and repair |
+| **Recordings** | `Alt+4` | Browse/play/search/sort records, thumbnails, player scrubber, trim (**Edit**), bulk select/reveal/delete, export CSV, optimize and repair |
 | **Stats** | `Alt+5` | Viewer time series, peak vs current viewers, sessions timeline, request counters, CSV export |
 | **Activity** | `Alt+6` | Real-time log of checks, recordings, repairs, reconnects, and errors; clear log |
 | **Settings** | `Alt+7` | Output folder, polling, concurrency, bitrate, encoder, proxy, webhooks, notifications, theme, retention, safety limits |
@@ -247,6 +249,24 @@ The in-app recording player behaves like an editor:
 - Frame stepping uses the recording's **real** frame rate, read from `ffprobe` (not a hard-coded 30 fps).
 - Drag the scrubber or use the keyboard for precise control.
 - Cursor-anchored zoom from 100–800%: scroll to zoom, double-click to toggle 200%, drag (or pinch) to pan, and use the toolbar's `−` / `+` / `100%` / fill controls. Panning is clamped so the frame cannot be lost.
+
+### Trimming a recording
+
+Select a recording and choose **Edit** on the **Recordings** page (`Alt+4`) to open the trim editor:
+
+- Drag the **in** and **out** handles on the timeline, or play to a point and use **Mark in** / **Mark out** to set the same range at the current position. The selected range must be at least 0.1 seconds long; the server clamps an out point that runs slightly past the end of the file.
+- **Precise** (the default) re-encodes the selected range with the configured encoder for frame-accurate boundaries. **Fast** stream-copies the video, which is much quicker but snaps the cut to the nearest keyframe.
+- The clip is saved in the **output folder** (the same folder as your recordings) as `<name>_trim.mp4` — or the name you enter. If that name is taken, `-2`, `-3`, … is appended before `.mp4`. The original MP4, its sidecar and its thumbnail are never modified.
+- Trimming runs as a background **job**: the editor polls `GET /api/video/job?id=…` for status and progress, and the finished clip appears in **Recordings** automatically through the live event stream. Jobs are kept in memory for the session (`id`, `status`, `progress`, `message`, `output_path`, `duration`, `error`, timestamps).
+
+Two JSON endpoints back the editor:
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/video/trim` | Start a trim with `{path, start, end, name?, mode?}`; returns `{job, path, name}` |
+| `GET /api/video/job?id=…` | Poll the live job; `404 {"error": "Job not found"}` for an unknown or missing id |
+
+The server validates the source (an existing MP4 in the output folder), the times (finite numbers, `0 <= start < end`), the mode (`precise` or `fast`) and the name (a safe basename that cannot overwrite the source). Bad requests return `400` — or `404` for a missing file — with a `{"error": "..."}` body.
 
 ---
 
@@ -526,6 +546,7 @@ Additional files use the named format:
 |---|---|
 | **Optimize** | Remux one MP4 with `+faststart` so it can be seeked immediately |
 | **Optimize all** | Optimize every recording that is not already faststart |
+| **Edit / Trim** | Cut a mark-in/mark-out range into a new MP4 in the output folder, precisely or by fast stream copy; the source is untouched |
 | **Repair** | Re-encode a file with multi-hour timestamp jumps onto a continuous timeline using `setpts=N/FRAME_RATE/TB` and `asetpts=N/SR/TB` |
 | **Retention cleanup** | Delete recordings older than `retention_days` |
 | **Export CSV** | Inventory of recordings; stats exports also available |
@@ -548,6 +569,7 @@ The UI and the Python backend talk over a small JSON API on localhost. Everythin
 | `GET /api/recordings/file?path=…` | Stream a recording with full HTTP Range support |
 | `GET /api/recordings/thumb?path=…` | Thumbnail JPEG |
 | `GET /api/recordings/metadata?path=…` | ffprobe-derived metadata |
+| `GET /api/video/job?id=…` | Live trim job status/progress |
 | `GET /api/stats`, `/api/stats/export` | Stats and CSV export |
 | `GET /api/logs`, `/api/events` | Activity log and Server-Sent Events stream |
 | `GET /api/preview/<name>?q=…` | Resolve preview mode/URL |
@@ -566,6 +588,7 @@ The UI and the Python backend talk over a small JSON API on localhost. Everythin
 | `/api/settings` | Update settings |
 | `/api/recordings/delete`, `/reveal`, `/play`, `/export` | Recording actions |
 | `/api/recordings/optimize`, `/optimize-all`, `/repair` | Maintenance |
+| `/api/video/trim` | Start an async trim (returns job, path and name) |
 | `/api/maintenance/retention`, `/api/backup` | Cleanup and backup |
 | `/api/logs/clear`, `/api/request-stats/reset`, `/api/open-folder` | Utilities |
 
@@ -589,6 +612,7 @@ jargon/
 │   │   ├── live_info.py           # Viewer/metadata fetcher
 │   │   └── webapp/
 │   │       ├── server.py          # Local HTTP API, Range serving, SSE, proxies
+│   │       ├── video_editor.py    # Trim core: probe, ffmpeg jobs, job registry
 │   │       ├── state.py           # Accounts, settings, stats, jobs, maintenance
 │   │       ├── storage.py         # Embedded SQLite state store (thread-safe, atomic)
 │   │       ├── stream.py          # FLV/HLS same-origin proxying
@@ -689,6 +713,7 @@ The suite uses only the Python standard library (`unittest`) — no pytest requi
 | `test_recorder_health.py` | FLV tag parsing, timestamp jumps, reconnect headers, conversion failure handling, disk guard |
 | `test_preview_timestamps.py` | Preview proxy normalization, split chunks, non-FLV passthrough, opt-out |
 | `test_server_ranges.py` | Range/HEAD requests, metadata endpoints, memory-safe file serving |
+| `test_video_editor_api.py` | Trim API validation, job polling, name collisions and completion notifications |
 | `test_state.py` | State persistence and safe defaults |
 | `test_stats_and_limits.py` | Metrics, batch gate, stats enrichment and CSV export |
 | `test_new_features.py` | Faststart detection, webhook formatting |

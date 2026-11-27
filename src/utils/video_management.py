@@ -39,9 +39,14 @@ class VideoManagement:
         file: str | Path,
         bitrate: str | None = None,
         ffmpeg_path: str | None = None,
+        force_reencode: bool = False,
     ) -> None:
         """
         Convert the video from flv format to mp4 format with a bounded ffmpeg run.
+
+        ``force_reencode`` is needed when a reconnect changed the H.264 decoder
+        configuration: MP4 stores SPS/PPS once, so -c copy would keep the old
+        config and every later frame would be undecodable.
         """
         file = str(file)
         logger.info("Converting {} to MP4 format...".format(file))
@@ -60,11 +65,15 @@ class VideoManagement:
             }
             output_file = file.replace("_flv.mp4", ".mp4")
 
-            if bitrate:
-                output_args["b:v"] = bitrate
+            if bitrate or force_reencode:
                 del output_args["c"]
                 output_args["c:v"] = "libx264"
                 output_args["c:a"] = "copy"
+                output_args["preset"] = "veryfast"
+                if bitrate:
+                    output_args["b:v"] = bitrate
+                else:
+                    output_args["crf"] = "23"
 
             # Compile the ffmpeg-python stream into an argument list, then run
             # it ourselves so we can bound the wait and check the exit status.
