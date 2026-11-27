@@ -41,6 +41,9 @@ class LoggerManager:
         if self.logger is None:
             self.logger = logging.getLogger("logger")
             self.logger.setLevel(logging.DEBUG)
+            # A dependency configuring the root logger must not duplicate our
+            # records on the console.
+            self.logger.propagate = False
 
             fmt_datefmt = "%Y-%m-%d %H:%M:%S"
 
@@ -53,9 +56,11 @@ class LoggerManager:
             info_handler.addFilter(MaxLevelFilter(logging.INFO))
             self.logger.addHandler(info_handler)
 
-            # 2) Console ERROR handler (stderr)
+            # 2) Console WARNING+ handler (stderr). WARNING used to fall in the
+            #    gap between the INFO-only stdout filter and this handler, so
+            #    warnings were silently dropped from the console entirely.
             error_handler = logging.StreamHandler()
-            error_handler.setLevel(logging.ERROR)
+            error_handler.setLevel(logging.WARNING)
             error_handler.setFormatter(
                 logging.Formatter("[!] %(asctime)s - %(message)s", fmt_datefmt)
             )

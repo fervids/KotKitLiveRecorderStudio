@@ -139,11 +139,19 @@ class RequestPacer:
         # guaranteed thread-safe) so concurrent callers cannot race a burst.
         self._lock = threading.RLock()
         self._last_call: dict[str, float] = {}
+        self._last_returned: dict[str, float] = {}
+        # Next allowed monotonic time for each context. Slots are claimed
+        # under the lock at decision time so concurrent callers get distinct
+        # wake-up times instead of waking together.
+        self._next_allowed: dict[str, float] = {}
         self._latencies: deque[float] = deque(maxlen=_HISTORY)
         self._statuses: deque[int] = deque(maxlen=_HISTORY)
         self._rate_limit_hits = 0
         self._adaptive = 1.0
         self._clean_streak = 0
+        # True once the multiplicative slow-p95 penalty has been applied;
+        # it is charged only on the transition into the slow state.
+        self._slow_p95 = False
         self._cooldown_until = 0.0
 
         self._wall_anchor = time.time()
@@ -201,6 +209,47 @@ class RequestPacer:
                 self._cooldown_until, self._clock() + max(0.0, delay)
             )
 
+    def _cooldown_locked(self) -> float:
+        """Non-locking variant of :meth:`cooldown_remaining` (caller holds lock)."""
+        return max(0.0, self._cooldown_until - self._clock())
+
+    @staticmethod
+    def _finite(value: Any, default: float) -> float:
+        """Coerce policy/config floats, rejecting NaN/inf and bad types."""
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return float(default)
+        return number if math.isfinite(number) else float(default)
+
+    def _gap_duration_locked(self) -> float:
+        """Jittered, adaptive base gap in seconds (caller holds the lock)."""
+        policy = self.policy
+        gap = (
+            self._finite(policy.min_gap_ms, 500)
+            + self._rng.uniform(0.0, max(0.0, self._finite(policy.gap_jitter_ms, 700)))
+        ) / 1000.0
+        return max(0.0, gap * self._adaptive)
+
+    def _claim_slot_locked(self, context: str, gap: float) -> float:
+        """Claim a unique slot and return the delay until it (lock held).
+
+        If the previously claimed slot is still in the future we queue behind
+        it; once it has passed we anchor to the real current time. This keeps
+        spacing correct for sequential callers and prevents concurrent ones
+        from waking together.
+        """
+        now = self._clock()
+        prior = self._next_allowed.get(context)
+        if prior is None:
+            # No reservation yet: this caller owns the whole requested gap.
+            slot = now + max(0.0, gap)
+            self._next_allowed[context] = slot
+            return max(0.0, gap)
+        slot = max(now, prior) + max(0.0, gap)
+        self._next_allowed[context] = slot
+        return max(0.0, slot - now)
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -229,28 +278,72 @@ class RequestPacer:
         Spacing is per context (typically a host), so requests to different
         services do not needlessly slow each other down. The very first call
         needs no gap because there is no preceding request to space from.
+        A pending ``Retry-After`` cooldown is always included.
         """
         if not self.policy.enabled:
-            return 0.0
+            return self.cooldown_remaining() if self.policy.respect_retry_after else 0.0
         with self._lock:
             now = self._clock()
             last = self._last_call.get(context)
+            previous_delay = self._last_returned.get(context, 0.0)
             self._last_call[context] = now
-            gap = (
-                self.policy.min_gap_ms
-                + self._rng.uniform(0, self.policy.gap_jitter_ms)
-            ) / 1000.0
-            gap *= self._adaptive
+            gap = self._gap_duration_locked()
+            cooldown = self._cooldown_locked() if self.policy.respect_retry_after else 0.0
+
         if last is None:
-            return 0.0
-        return max(0.0, gap - (now - last))
+            result = cooldown
+        elif previous_delay > 0 and (now - last) >= previous_delay - 1e-9:
+            # The caller actually slept the previously returned delay, so the
+            # request happened around ``now``. Space from the request rather
+            # than from the earlier decision (which produced zero-gap pairs).
+            result = gap + cooldown
+        else:
+            result = max(0.0, gap - (now - last)) + cooldown
+        with self._lock:
+            self._last_returned[context] = result
+        return result
+
+    def reserve(self, context: str = "api") -> float:
+        """Atomically claim the next slot and return its delay (never sleeps).
+
+        Unlike :meth:`next_gap`, this reserves the slot now rather than
+        recording a decision-time timestamp: two callers that arrive together
+        get consecutive slots and cannot fire as a burst.
+        """
+        if not self.policy.enabled:
+            return self.cooldown_remaining() if self.policy.respect_retry_after else 0.0
+        with self._lock:
+            gap = self._gap_duration_locked()
+            cooldown = self._cooldown_locked() if self.policy.respect_retry_after else 0.0
+            if context not in self._next_allowed:
+                # First call has no predecessor to space from.
+                self._next_allowed[context] = self._clock()
+                return cooldown
+            return self._claim_slot_locked(context, gap) + cooldown
+
+    def commit(self, context: str = "api", sent_at: float | None = None) -> None:
+        """Re-anchor a claimed slot to when the request was actually sent.
+
+        ``sent_at`` uses the same monotonic clock as the pacer; omit it to use
+        the current time. A later slot already claimed by another caller is
+        never overwritten.
+        """
+        with self._lock:
+            when = self._clock() if sent_at is None else self._finite(sent_at, self._clock())
+            self._last_call[context] = when
+            current = self._next_allowed.get(context)
+            if current is None or when >= current:
+                self._next_allowed[context] = when
 
     def wait_turn(self, context: str = "api", sleep: Callable[[float], None] | None = None) -> None:
-        """Sleep for ``next_gap(context)`` seconds, if any."""
+        """Sleep for the claimed slot's delay, if any."""
         delay = self.next_gap(context)
         if delay <= 0:
             return
-        (sleep or self._sleep)(delay)
+        # Claim a distinct slot atomically so concurrent waiters wake in turn.
+        with self._lock:
+            slot_delay = self._claim_slot_locked(context, delay)
+        (sleep or self._sleep)(slot_delay)
         # The turn actually began after the wait; re-anchor so the *next*
         # caller measures spacing from the request, not from the decision.
         with self._lock:
@@ -264,38 +357,51 @@ class RequestPacer:
         loops (``live``/``auto_record``) are capped so staleness is bounded.
         """
         policy = self.policy
-        try:
-            base = max(0.0, float(base_seconds))
-        except (TypeError, ValueError):
-            base = 0.0
+        # nan/inf (or unvalidated policy floats) must not reach the lognormal
+        # maths: previous versions could raise OverflowError here.
+        base = min(max(0.0, self._finite(base_seconds, 0.0)), 1e9)
         if not policy.enabled:
             return base
 
         with self._lock:
-            cv = max(0.0, float(policy.jitter_cv))
-            low = max(0.0, float(policy.jitter_min_s))
-            high = max(low, float(policy.jitter_max_s))
-            if str(policy.jitter_profile).lower() == "uniform":
-                half = base * cv
-                sample = self._rng.uniform(max(0.0, base - half), base + half)
-            else:
-                sigma = math.sqrt(math.log1p(cv * cv))
-                # Median is shifted so E[X] ~= base for the given CV.
-                mu = math.log(max(base, 1e-6)) - (sigma * sigma) / 2.0
-                sample = math.exp(mu + sigma * self._rng.gauss(0.0, 1.0))
-            delay = min(high, max(low, sample))
+            cv = min(max(0.0, self._finite(policy.jitter_cv, 0.35)), 100.0)
+            low = min(max(0.0, self._finite(policy.jitter_min_s, 3.0)), 1e9)
+            high = max(low, min(max(0.0, self._finite(policy.jitter_max_s, 25.0)), 1e9))
+            try:
+                if str(policy.jitter_profile).lower() == "uniform":
+                    half = base * cv
+                    sample = self._rng.uniform(max(0.0, base - half), base + half)
+                else:
+                    sigma = math.sqrt(math.log1p(cv * cv))
+                    # Median is shifted so E[X] ~= base for the given CV.
+                    mu = math.log(max(base, 1e-6)) - (sigma * sigma) / 2.0
+                    sample = math.exp(mu + sigma * self._rng.gauss(0.0, 1.0))
+                delay = min(high, max(low, sample))
+            except (OverflowError, ValueError, ZeroDivisionError):
+                delay = min(high, max(low, base))
             delay *= self._adaptive
 
             if policy.human_window_enabled:
-                hour = datetime.fromtimestamp(self._now_epoch()).hour
+                try:
+                    hour = datetime.fromtimestamp(self._now_epoch()).hour
+                except (OverflowError, OSError, ValueError):
+                    hour = 12
                 if not self._is_active_hour(hour, policy.active_hours):
-                    delay *= max(1.0, float(policy.quiet_hours_scale))
-                if policy.idle_probability > 0 and self._rng.random() < policy.idle_probability:
-                    delay += self._rng.uniform(0.0, max(0.0, float(policy.idle_max_s)))
+                    delay *= max(1.0, self._finite(policy.quiet_hours_scale, 3.0))
+                idle_probability = min(
+                    max(0.0, self._finite(policy.idle_probability, 0.1)), 1.0
+                )
+                if idle_probability > 0 and self._rng.random() < idle_probability:
+                    delay += self._rng.uniform(
+                        0.0, max(0.0, self._finite(policy.idle_max_s, 180.0))
+                    )
+            cooldown = self._cooldown_locked() if policy.respect_retry_after else 0.0
 
         if kind in ("live", "auto_record"):
-            delay = min(delay, max(0.0, float(policy.max_detect_delay_s)))
-        return max(0.0, delay)
+            delay = min(
+                delay, max(0.0, self._finite(policy.max_detect_delay_s, 120.0))
+            )
+        return max(0.0, delay) + cooldown
 
     def retry_delay(self, status: Any, headers: Any = None, attempt: int = 0) -> float:
         """Seconds to wait before retrying, honouring the server if it speaks.
@@ -314,12 +420,12 @@ class RequestPacer:
         if policy.respect_retry_after and raw is not None:
             parsed = retry_after_seconds(raw, now=self._now_epoch())
             if parsed is not None:
-                cap = max(0.0, float(policy.retry_after_cap_s))
+                cap = max(0.0, self._finite(policy.retry_after_cap_s, 1800.0))
                 delay = min(max(0.0, parsed), cap)
                 self._set_cooldown(delay)
                 return delay
 
-        cap = max(0.0, float(policy.retry_after_cap_s))
+        cap = max(0.0, self._finite(policy.retry_after_cap_s, 1800.0))
         floor = min(_BACKOFF_FLOOR_403_S if code == 403 else _BACKOFF_FLOOR_429_S, cap)
         try:
             shift = min(max(int(attempt), 0), 30)
@@ -375,17 +481,25 @@ class RequestPacer:
                 ):
                     self._adaptive = max(1.0, self._adaptive - _ADAPTIVE_ADDITIVE)
             p95 = self._percentile(self._latencies, 0.95)
-            if (
-                self.policy.adaptive_enabled
-                and not throttled
-                and p95 > _P95_SLOW_MS
-            ):
-                self._adaptive = min(_ADAPTIVE_MAX, self._adaptive * _ADAPTIVE_MULTIPLIER)
+            slow = (not throttled) and p95 > _P95_SLOW_MS
+            # Charge the multiplicative penalty only once when entering the
+            # slow-p95 state; otherwise it compounds on every clean outcome
+            # and saturates at _ADAPTIVE_MAX within a handful of calls.
+            if slow and not self._slow_p95:
+                if self.policy.adaptive_enabled:
+                    self._adaptive = min(
+                        _ADAPTIVE_MAX, self._adaptive * _ADAPTIVE_MULTIPLIER
+                    )
+                self._slow_p95 = True
+            elif not slow:
+                self._slow_p95 = False
             if retry_after is not None:
                 parsed = retry_after_seconds(retry_after, now=self._now_epoch())
                 if parsed is not None:
+                    cap = max(0.0, self._finite(self.policy.retry_after_cap_s, 1800.0))
                     self._cooldown_until = max(
-                        self._cooldown_until, self._clock() + parsed
+                        self._cooldown_until,
+                        self._clock() + min(max(0.0, parsed), cap),
                     )
 
         hook = self._on_outcome

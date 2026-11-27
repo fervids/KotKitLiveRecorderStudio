@@ -1,9 +1,19 @@
 """Live-info fetcher: resolves room/user and extracts display metadata."""
 from __future__ import annotations
 
+import logging
 import re
+import sys
 import threading
 from dataclasses import dataclass, field
+from pathlib import Path
+
+# One guarded insertion at import time instead of on every _api() call.
+_SRC_DIR = str(Path(__file__).resolve().parent.parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -120,9 +130,6 @@ class LiveInfoFetcher:
         self.use_tikrec = bool(use_tikrec)
 
     def _api(self):
-        import sys
-        from pathlib import Path
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         from core.tiktok_api import TikTokAPI
         return TikTokAPI(
             proxy=self.proxy or None,
@@ -253,9 +260,17 @@ class LiveInfoFetcher:
 
     def fetch_async(self, username="", live_url="", room_id=None, callback=None):
         def _run():
-            result = self.fetch(username=username, live_url=live_url, room_id=room_id)
+            try:
+                result = self.fetch(username=username, live_url=live_url, room_id=room_id)
+            except Exception:
+                _log.exception("Async live-info fetch failed")
+                return
             if callback:
-                callback(result)
+                try:
+                    callback(result)
+                except Exception:
+                    # A GUI callback must never kill the background worker.
+                    _log.exception("Live-info callback failed")
         t = threading.Thread(target=_run, daemon=True)
         t.start()
         return t

@@ -1,3 +1,4 @@
+import re
 import time
 from http.client import HTTPException
 from pathlib import Path
@@ -9,8 +10,17 @@ from core.tiktok_api import TikTokAPI
 from utils.logger_manager import logger
 from utils.recorder_config import RecorderConfig
 from utils.video_management import VideoManagement
-from utils.custom_exceptions import LiveNotFound, UserLiveError, TikTokRecorderError
+from utils.custom_exceptions import (
+    ArgsParseError,
+    LiveNotFound,
+    UserLiveError,
+    TikTokRecorderError,
+)
 from utils.enums import Mode, Error, TimeOut, TikTokError
+
+
+class UnsafeUsernameError(ValueError, ArgsParseError):
+    """A username that cannot safely become part of an output filename."""
 
 
 class TikTokRecorder:
@@ -20,13 +30,6 @@ class TikTokRecorder:
         # to the single HttpClient owned by TikTokAPI.
         self._profile = getattr(config, "profile", None)
         self._pacing = getattr(config, "pacing", None)
-        self.tiktok = TikTokAPI(
-            proxy=config.proxy,
-            cookies=config.cookies,
-            use_tikrec=self.use_tikrec,
-            profile=self._profile,
-            pacing=self._pacing,
-        )
 
         self.url = config.url
         self.user = config.user
@@ -40,6 +43,41 @@ class TikTokRecorder:
         self.use_telegram = config.use_telegram
         self._proxy = config.proxy
         self._cookies = config.cookies
+        # Effective proxy of the current self.tiktok. After _setup() switches
+        # downloads to a direct connection this becomes None, so freshly
+        # spawned per-thread APIs inherit the very same transport settings.
+        self._api_proxy = config.proxy
+        self.tiktok = self._new_api()
+
+    def _new_api(self):
+        """Build an isolated API with this recorder's browser/proxy settings."""
+        return TikTokAPI(
+            proxy=getattr(self, "_api_proxy", self._proxy),
+            cookies=self._cookies,
+            use_tikrec=self.use_tikrec,
+            profile=self._profile,
+            pacing=self._pacing,
+        )
+
+    @staticmethod
+    def _close_api(api):
+        """Close an API defensively (test doubles need not implement close)."""
+        if api is None:
+            return
+        close = getattr(api, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as e:
+                logger.warning(f"Failed to close API session: {e}")
+
+    def shutdown(self):
+        """Release the HTTP sessions owned by the recorder's API."""
+        self._close_api(getattr(self, "tiktok", None))
+
+    def close(self):
+        """Alias for shutdown(), for callers that use a context-manager name."""
+        self.shutdown()
 
     def _setup(self):
         """Resolve user/room data and validate prerequisites via network calls."""
@@ -75,13 +113,10 @@ class TikTokRecorder:
         # If proxy was used for the initial checks, switch to a direct connection
         # for the actual stream download to avoid proxy bottlenecks
         if self._proxy:
-            self.tiktok = TikTokAPI(
-                proxy=None,
-                cookies=self._cookies,
-                use_tikrec=self.use_tikrec,
-                profile=self._profile,
-                pacing=self._pacing,
-            )
+            old = self.tiktok
+            self._api_proxy = None
+            self.tiktok = self._new_api()
+            self._close_api(old)
 
     def run(self):
         """
@@ -160,12 +195,20 @@ class TikTokRecorder:
 
                         logger.info(f"@{follower} is live. Starting recording...")
 
-                        thread = Thread(
-                            target=self.start_recording,
-                            args=(follower, room_id, streams),
-                            daemon=True,
-                        )
-                        thread.start()
+                        # One API (and one HTTP session) per recording thread:
+                        # sharing self.tiktok across threads is not safe.
+                        api = self._new_api()
+                        try:
+                            thread = Thread(
+                                target=self.start_recording,
+                                args=(follower, room_id, streams),
+                                kwargs={"api": api},
+                                daemon=True,
+                            )
+                            thread.start()
+                        except Exception:
+                            self._close_api(api)
+                            raise
                         active_recordings[follower] = thread
 
                         time.sleep(2.5)
@@ -198,21 +241,51 @@ class TikTokRecorder:
                 logger.error(Error.CONNECTION_CLOSED_AUTOMATIC)
                 time.sleep(TimeOut.CONNECTION_CLOSED * TimeOut.ONE_MINUTE)
 
+            except TikTokRecorderError as ex:
+                # RateLimitedError and other TikTokRecorderError siblings are
+                # not fatal here: back off and check followers again.
+                logger.error(f"Error while checking followers: {ex}")
+                time.sleep(self.automatic_interval * TimeOut.ONE_MINUTE)
+
+    @staticmethod
+    def _safe_user_component(user) -> str:
+        """Reduce a TikTok username to a safe single filename component."""
+        raw = str(user or "").strip()
+        if not raw or ".." in raw or "/" in raw or "\\" in raw or "\x00" in raw:
+            raise UnsafeUsernameError(f"Unsafe username for output path: {user!r}")
+        safe = re.sub(r"[^A-Za-z0-9_.]", "", raw)
+        if not safe or safe in (".", ".."):
+            raise UnsafeUsernameError(f"Unsafe username for output path: {user!r}")
+        return safe
+
     def _build_output_path(self, user: str) -> str:
+        safe_user = self._safe_user_component(user)
         filename = (
-            f"TK_{user}_{time.strftime('%Y.%m.%d_%H-%M-%S', time.localtime())}_flv.mp4"
+            f"TK_{safe_user}_{time.strftime('%Y.%m.%d_%H-%M-%S', time.localtime())}_flv.mp4"
         )
+        if Path(filename).name != filename:
+            raise UnsafeUsernameError(f"Unsafe output filename: {filename!r}")
+        assert Path(filename).name == filename  # never allow a directory component
         if self.output:
             return str(Path(self.output) / filename)
         return filename
 
-    def start_recording(self, user, room_id, live_urls=None):
+    def start_recording(self, user, room_id, live_urls=None, api=None):
         """
         Start recording live. Pass `live_urls` from a prior resolve_stream()
-        call to avoid fetching room info a second time.
+        call to avoid fetching room info a second time. A follower thread
+        supplies its own `api`; manual/automatic modes keep using self.tiktok.
         """
+        owned_api = api is not None and api is not self.tiktok
+        try:
+            return self._start_recording(user, room_id, live_urls, api or self.tiktok)
+        finally:
+            if owned_api:
+                self._close_api(api)
+
+    def _start_recording(self, user, room_id, live_urls, api):
         if live_urls is None:
-            _alive, _payload, live_urls = self.tiktok.resolve_stream(room_id, user=user)
+            _alive, _payload, live_urls = api.resolve_stream(room_id, user=user)
         urls = [
             s.get("url")
             for s in (live_urls or [])
@@ -237,6 +310,8 @@ class TikTokRecorder:
             buffer_size = 512 * 1024  # 512 KB buffer
             buffer = bytearray()
             bytes_written = 0
+            # The duration covers the whole recording, including CDN reconnects.
+            start_time = time.time()
 
             logger.info("[PRESS CTRL + C ONCE TO STOP]")
             Path(output).parent.mkdir(parents=True, exist_ok=True)
@@ -247,12 +322,11 @@ class TikTokRecorder:
                     try:
                         # Keep the username: restricted rooms can be confirmed
                         # live only through the /@user/live fallback.
-                        if not self.tiktok.resolve_stream(room_id, user=user)[0]:
+                        if not api.resolve_stream(room_id, user=user)[0]:
                             logger.info("User is no longer live. Stopping recording.")
                             break
 
-                        start_time = time.time()
-                        for chunk in self.tiktok.download_live_stream(live_url):
+                        for chunk in api.download_live_stream(live_url):
                             buffer.extend(chunk)
                             bytes_written += len(chunk)
                             if len(buffer) >= buffer_size:

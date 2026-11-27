@@ -48,6 +48,10 @@ def _version_parts(version: str) -> tuple[str, str]:
         raw = raw[7:]
     elif lowered.startswith("chrome"):
         raw = raw[6:]
+    # "chrome 136" (and "chrome/ 136") leave leading whitespace behind after
+    # the prefix is removed; without another strip the major becomes " 136"
+    # and both the UA build and the impersonation target are mangled.
+    raw = raw.strip()
     parts = raw.split(".")
     major = parts[0] or "136"
     build = raw if len(parts) > 1 else _CHROME_BUILDS.get(major, f"{major}.0.0.0")
@@ -76,10 +80,18 @@ def _origin(url: str | None) -> str:
         parsed = urlparse(text)
     except Exception:
         return ""
-    if not parsed.scheme or not parsed.hostname:
+    if not parsed.scheme:
         return ""
-    host = parsed.hostname.lower().rstrip(".")
-    port = parsed.port
+    try:
+        # .port raises ValueError for malformed ports (e.g. "https://h:bad/").
+        # A garbage port must not break request-header construction.
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return ""
+    if not hostname:
+        return ""
+    host = hostname.lower().rstrip(".")
     if port and not ((parsed.scheme == "https" and port == 443) or (parsed.scheme == "http" and port == 80)):
         host = f"{host}:{port}"
     return f"{parsed.scheme.lower()}://{host}"

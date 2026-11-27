@@ -90,8 +90,12 @@ def record_outcome(
         _statuses.append(code)
         _outcome_count += 1
         throttled = code in (429, 403)
-        if throttled:
-            _rate_limit_hits += 1
+        if throttled or latency > _P95_SLOW_MS:
+            # Penalise only the offending response. Using the rolling p95 here
+            # re-applied the penalty to every later clean outcome and pinned
+            # the factor at the cap after a single slow response.
+            if throttled:
+                _rate_limit_hits += 1
             _clean_streak = 0
             _adaptive_factor = min(
                 _ADAPTIVE_MAX, _adaptive_factor * _ADAPTIVE_MULTIPLIER
@@ -103,10 +107,6 @@ def record_outcome(
                 and _clean_streak >= _CLEAN_BEFORE_RECOVERY
             ):
                 _adaptive_factor = max(1.0, _adaptive_factor - _ADAPTIVE_ADDITIVE)
-        if not throttled and _p95(_latencies) > _P95_SLOW_MS:
-            _adaptive_factor = min(
-                _ADAPTIVE_MAX, _adaptive_factor * _ADAPTIVE_MULTIPLIER
-            )
 
 
 def reset() -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections import OrderedDict
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
@@ -23,6 +24,13 @@ except ImportError:  # pragma: no cover - standalone launch without src on path
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from http_utils.fingerprint import BrowserProfile, KIND_MEDIA, is_tiktok_host
 
+try:
+    from utils.logger_manager import logger
+except ImportError:  # pragma: no cover - standalone launch without src on path
+    import logging
+
+    logger = logging.getLogger(__name__)
+
 _MEDIA_PROFILE = BrowserProfile()
 
 # Kept for callers that imported these constants before the shared profile.
@@ -35,9 +43,11 @@ _FLV_TIMEOUT = (10, 30)
 _PLAYLIST_TIMEOUT = 15
 _COOKIE_DOMAIN = ".tiktok.com"
 
-# One long-lived session per (proxy, device, cookies) configuration instead of
-# a fresh session (and TCP/TLS handshake) for every playlist or media chunk.
-_MEDIA_SESSIONS: dict[tuple, requests.Session] = {}
+# A requests.Session is not thread-safe, so each thread gets its own session
+# for a given (proxy, device, cookies) configuration. The cache is a bounded
+# LRU: editing cookies or switching threads must not leak sockets forever.
+_MAX_MEDIA_SESSIONS = 16
+_MEDIA_SESSIONS: "OrderedDict[tuple, requests.Session]" = OrderedDict()
 _MEDIA_SESSION_LOCK = threading.Lock()
 
 
@@ -64,8 +74,27 @@ def _cookie_items(cookies) -> tuple:
         return ()
 
 
+def _close_session(session: requests.Session):
+    try:
+        session.close()
+    except Exception:
+        pass
+
+
+def close_sessions():
+    """Close every cached media session (call on application shutdown)."""
+    with _MEDIA_SESSION_LOCK:
+        sessions = list(_MEDIA_SESSIONS.values())
+        _MEDIA_SESSIONS.clear()
+    for session in sessions:
+        _close_session(session)
+
+
 def _session(cookies: dict | None = None, device_id: str | None = None, proxy: str | None = None) -> requests.Session:
-    key = (proxy or "", str(device_id or ""), _cookie_items(cookies))
+    # The thread id is part of the key: never hand one Session to two threads.
+    key = (
+        threading.get_ident(), proxy or "", str(device_id or ""), _cookie_items(cookies)
+    )
     with _MEDIA_SESSION_LOCK:
         session = _MEDIA_SESSIONS.get(key)
         if session is None:
@@ -74,17 +103,27 @@ def _session(cookies: dict | None = None, device_id: str | None = None, proxy: s
             if proxy:
                 session.proxies.update({"http": proxy, "https": proxy})
             _MEDIA_SESSIONS[key] = session
+        else:
+            _MEDIA_SESSIONS.move_to_end(key)
 
         # Cookies live in the jar with an explicit TikTok domain. requests
         # enforces that scope, so CDN assets never receive them.
-        for name, value in key[2]:
+        for name, value in key[3]:
             try:
                 session.cookies.set(name, value, domain=_COOKIE_DOMAIN, path="/")
             except (AttributeError, TypeError):
-                try:
-                    session.cookies.update({name: value})
-                except Exception:
-                    pass
+                # A jar that cannot store a domain-scoped cookie would turn
+                # this into a domain-less cookie sent to every CDN/third-party
+                # host. Dropping it is the only safe option.
+                logger.debug(
+                    "Skipping cookie %r: media session jar cannot store a "
+                    "domain-scoped cookie",
+                    name,
+                )
+
+        while len(_MEDIA_SESSIONS) > _MAX_MEDIA_SESSIONS:
+            _, evicted = _MEDIA_SESSIONS.popitem(last=False)
+            _close_session(evicted)
     return session
 
 

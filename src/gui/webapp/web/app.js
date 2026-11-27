@@ -14,6 +14,7 @@ const state = {
   page: "studio",
   hero: null,
   heroToken: 0,
+  heroNeedsResume: false,
   quality: 0,
   player: null,
   hls: null,
@@ -23,12 +24,14 @@ const state = {
   audioEnabled: false,
   audioVolume: 1,
   selectedRecordings: new Set(),
+  recordingsToken: 0,
   thumbnailCache: new Map(),
   playerMeta: null,
   filmstripURL: null,
   scrubRAF: 0,
   scrubToken: 0,
   scrubSeeking: false,
+  seekQueue: Promise.resolve(),
   lastHoverTime: -1,
   zoom: {
     scale: 1, x: 0, y: 0,
@@ -163,14 +166,54 @@ function go(page) {
   if (page === "stats") { renderStats(); loadRequestStats(); }
   if (page === "activity") renderLogs();
   if (page !== "studio") {
-    // stop burning bandwidth while the studio is not visible
-    try { $("#hero").pause(); } catch (_) {}
+    // Stop burning bandwidth while the studio is not visible: tear the hero
+    // stream down fully and remember it so it can reconnect on return.
+    if (state.hero) state.heroNeedsResume = true;
+    destroyPlayer();
     destroyGridPlayers();
-  } else if (state.hero) {
-    try { $("#hero").play().catch(() => {}); } catch (_) {}
-    if (state.view === "grid") { gridSignature = ""; renderStrip(); }
+    // Hidden <video autoplay> tiles must not linger and keep streaming after
+    // an SSE update rebuilds the strip on another page.
+    gridSignature = "";
+    const strip = $("#strip");
+    if (strip) { strip.innerHTML = ""; strip.classList.remove("grid-mode"); }
+  } else if (state.view === "hero") {
+    // Only the hero view may resume the hero; grid mode keeps it paused.
+    if (state.heroNeedsResume || (state.hero && !heroStreamActive() && currentHero()?.live)) {
+      resumeHero();
+    } else if (state.hero) {
+      try { $("#hero").play().catch(() => {}); } catch (_) {}
+    }
+  } else {
+    // Grid mode: hero stays down, tiles are rendered only while visible.
+    gridSignature = "";
+    renderStrip();
   }
 }
+
+// Returning to the hero view (or the Studio tab) reconnects a hero whose
+// player was destroyed when Multiview was entered or the page was left.
+function resumeHero() {
+  state.heroNeedsResume = false;
+  const acc = currentHero();
+  if (!acc || !acc.live) return;
+  playHero(acc, state.quality, true);
+}
+
+// SSE updates must not create (or recreate) autoplaying grid tiles while the
+// Studio is hidden — those players would stream audio/video in the background.
+function studioVisible() {
+  return state.page === "studio" && !document.hidden;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || state.page !== "studio") return;
+  if (state.view === "grid") {
+    gridSignature = "";
+    renderStrip();
+  } else if (state.hero) {
+    if (state.heroNeedsResume || (!heroStreamActive() && currentHero()?.live)) resumeHero();
+  }
+});
 
 /* ------------------------------------------------------------------ player */
 function destroyPlayer() {
@@ -317,6 +360,20 @@ function currentHero() {
   return state.accounts.find((a) => a.username === state.hero.username) || state.hero;
 }
 
+// An SSE check can take the hero account offline (or remove it) while its
+// stream is still attached to #hero. Drop the player so the video stops
+// rendering stale frames behind the OFFLINE pill, but keep the selection so
+// resumeHero()/the live reconnect guard can bring it back when it goes live.
+function pruneHeroStream() {
+  if (!state.hero) return false;
+  const acc = state.accounts.find((a) => a.username === state.hero.username);
+  if (acc && acc.live) return false;
+  destroyPlayer();
+  state.heroNeedsResume = true;
+  renderHero();
+  return true;
+}
+
 function renderHero() {
   const acc = currentHero();
   const pill = $("#heroPill");
@@ -375,11 +432,16 @@ function setView(view) {
   if (studio) studio.classList.toggle("multiview", view === "grid");
   document.body.classList.toggle("mv", view === "grid");
   if (view === "grid") {
-    // the hero would just duplicate one of the tiles and waste bandwidth
-    try { $("#hero").pause(); } catch (_) {}
+    // The hero would duplicate one of the tiles and waste bandwidth. Pausing
+    // alone leaves state.player/state.hls and the /stream connection alive, so
+    // destroy the player and reconnect it when the hero view comes back.
+    if (state.hero) state.heroNeedsResume = true;
+    destroyPlayer();
   } else {
     destroyGridPlayers();
-    if (state.hero) {
+    if (state.heroNeedsResume) {
+      resumeHero();
+    } else if (state.hero) {
       try { $("#hero").play().catch(() => {}); } catch (_) {}
     }
   }
@@ -434,6 +496,9 @@ window.addEventListener("resize", () => {
 });
 
 function renderStrip() {
+  // SSE account updates fire on every page; never rebuild autoplaying tiles
+  // while the Studio is hidden.
+  if (!studioVisible()) return;
   const strip = $("#strip");
   const live = state.accounts
     .filter((a) => a.live)
@@ -475,6 +540,7 @@ function renderStrip() {
 }
 
 function renderGrid(live) {
+  if (!studioVisible()) return;
   const strip = $("#strip");
   // Viewer counts reorder the live list constantly; only membership changes
   // should tear down and recreate the tile players.
@@ -551,6 +617,7 @@ function updateGridMeta(live) {
 }
 
 async function startTilePlayer(acc, video, tile) {
+  if (!studioVisible()) return;
   const gen = gridSignature;
   try {
     const res = await api(`/api/preview/${encodeURIComponent(acc.username)}?q=0`);
@@ -910,12 +977,21 @@ function renderCookieProfiles(profiles) {
 
 /* -------------------------------------------------------------- recordings */
 async function loadRecordings() {
+  // Overlapping refreshes (navigation, SSE, repair/optimize callbacks) must not
+  // apply an older response after a newer one has already landed.
+  const token = ++state.recordingsToken;
   try {
     const data = await api("/api/recordings");
+    if (token !== state.recordingsToken) return;
     state.recordings = data.recordings || [];
+    // Drop selections for files that disappeared on disk since the last load.
+    const paths = new Set(state.recordings.map((r) => r.path));
+    [...state.selectedRecordings].forEach((path) => {
+      if (!paths.has(path)) state.selectedRecordings.delete(path);
+    });
     renderRecordings();
   } catch (e) {
-    toast(e.message, "error");
+    if (token === state.recordingsToken) toast(e.message, "error");
   }
 }
 
@@ -1296,21 +1372,43 @@ function scrubLoop() {
   state.scrubRAF = requestAnimationFrame(scrubLoop);
 }
 
+// All seeks of #scrubVideo go through one queue. The filmstrip builder and
+// the hover preview used to attach their own `seeked` listeners to the same
+// element, so a seek from one would resolve the other's promise prematurely.
+function queueSeek(v, t) {
+  const run = () => seekHidden(v, t);
+  const job = state.seekQueue.then(run, run);
+  state.seekQueue = job.catch(() => {});
+  return job;
+}
+
 function seekHidden(v, t) {
   return new Promise((resolve) => {
+    const target = Number(t) || 0;
+    // Browsers don't fire `seeked` when the requested frame is already current.
+    if (Math.abs((v.currentTime || 0) - target) <= 0.02) { resolve(); return; }
     let done = false;
+    let timer = 0;
     const finish = () => {
       if (done) return;
       done = true;
-      v.removeEventListener("seeked", finish);
+      clearTimeout(timer);  // early success: don't leave the fallback timer running
+      v.removeEventListener("seeked", onSeeked);
       resolve();
     };
-    v.addEventListener("seeked", finish);
+    const onSeeked = () => {
+      // Verify the media actually reached the requested time — a stale seek
+      // event must not resolve this request (and paint the wrong frame).
+      if (Math.abs((v.currentTime || 0) - target) > 0.25) return;
+      finish();
+    };
+    v.addEventListener("seeked", onSeeked);
     try {
-      if (typeof v.fastSeek === "function") v.fastSeek(t);
-      else v.currentTime = t;
+      // Exact assignment (fastSeek may land on a distant keyframe, which
+      // would never satisfy the target check above).
+      v.currentTime = target;
     } catch (_) { finish(); }
-    setTimeout(finish, 4000);
+    timer = setTimeout(finish, 4000);
   });
 }
 
@@ -1337,7 +1435,9 @@ async function buildFilmstrip(token) {
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   for (let i = 0; i < count; i++) {
     if (token !== state.scrubToken) return;
-    await seekHidden(v, (dur * i) / (count - 1));
+    // Respect the shared seek lock/queue: a hover preview may be seeking the
+    // same element, so never issue this seek concurrently with one.
+    await queueSeek(v, (dur * i) / (count - 1));
     if (token !== state.scrubToken) return;
     drawFrame(ctx, v, i * 160, 0, 160, 90);
   }
@@ -1350,6 +1450,7 @@ async function openRecordingPlayer(rec) {
   const modal = $("#playerModal");
   const player = $("#recordingPlayer");
   state.scrubToken++;
+  state.seekQueue = Promise.resolve();  // drop queued seeks from the previous recording
   const token = state.scrubToken;
   state.playerMeta = null;
   $("#filmstrip").style.backgroundImage = "";
@@ -1381,6 +1482,7 @@ async function openRecordingPlayer(rec) {
 
 function closeRecordingPlayer() {
   state.scrubToken++;
+  state.seekQueue = Promise.resolve();  // abandon any in-flight/queued seek
   cancelAnimationFrame(state.scrubRAF);
   const player = $("#recordingPlayer");
   player.pause();
@@ -1420,7 +1522,7 @@ async function onScrubHover(ev) {
   if (state.scrubSeeking) return;
   state.scrubSeeking = true;
   try {
-    await seekHidden($("#scrubVideo"), t);
+    await queueSeek($("#scrubVideo"), t);
     drawFrame($("#scrubCanvas").getContext("2d"), $("#scrubVideo"), 0, 0, 192, 108);
   } finally {
     state.scrubSeeking = false;
@@ -1593,6 +1695,9 @@ function clockTime(ts) {
 function renderLogs() {
   const wrap = $("#logList");
   if (!wrap) return;
+  // Remember whether the user was at the bottom before replacing innerHTML;
+  // otherwise one new log yanks them away from whatever they were reading.
+  const atBottom = wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 30;
   const logs = state.logs || [];
   const shown = Math.min(logs.length, 400);
   $("#logCount").textContent = `${shown} event${shown === 1 ? "" : "s"}`;
@@ -1611,7 +1716,7 @@ function renderLogs() {
       </div>`;
     })
     .join("");
-  wrap.scrollTop = wrap.scrollHeight;
+  if (atBottom) wrap.scrollTop = wrap.scrollHeight;
 }
 
 /* ---------------------------------------------------------------- settings */
@@ -1785,6 +1890,7 @@ function handleEvent(msg) {
     }
     case "accounts":
       state.accounts = msg.accounts || state.accounts;
+      pruneHeroStream();  // hero went offline or disappeared from the account list
       renderAccounts();
       renderStrip();
       renderWatchlist();
@@ -1797,13 +1903,15 @@ function handleEvent(msg) {
       if (!acc) break;
       const i = state.accounts.findIndex((a) => a.username === acc.username);
       if (i >= 0) state.accounts[i] = acc; else state.accounts.push(acc);
+      pruneHeroStream();  // don't keep playing a stream for an offline hero
       renderAccounts();
       renderStrip();
       renderWatchlist();
       renderSessions();
       renderEngine();
       renderHero();
-      if (state.hero?.username === acc.username && acc.live && !heroStreamActive() && state.view === "hero") playHero(acc, 0);
+      if (state.hero?.username === acc.username && acc.live && !heroStreamActive()
+          && state.view === "hero" && state.page === "studio") playHero(acc, 0);
       break;
     }
     case "job": {
@@ -1860,7 +1968,10 @@ async function bootstrap() {
     setView(state.view);
     connectSSE();
     const firstLive = state.accounts.find((a) => a.live);
-    if (firstLive) playHero(firstLive, 0);
+    // setView("grid") tears the hero down (styles.css hides it in multiview),
+    // so starting a hidden stream here would waste bandwidth. Grid tiles own
+    // playback in that view.
+    if (firstLive && studioVisible() && state.view === "hero") playHero(firstLive, 0);
   } catch (e) {
     toast(`Cannot reach the recorder: ${e.message}`, "error");
   }
@@ -1934,10 +2045,14 @@ $("#audioToggle").addEventListener("click", async () => {
     state.audioEnabled = true;
     video.muted = false;
     video.volume = state.audioVolume;
+    $("#heroHint").textContent = `${$("#quality").selectedOptions[0]?.textContent?.split(" · ")[0] || "Auto"} · audio on`;
+    renderHero();
+    // No loaded preview -> play() rejects with NotSupportedError, which is not
+    // an autoplay-policy block. Keep the setting so the next stream is audible.
+    // In grid mode the hero is deliberately destroyed/paused, so don't restart it.
+    if (!video.currentSrc || state.view === "grid" || state.page !== "studio") return;
     try {
       await video.play();
-      $("#heroHint").textContent = `${$("#quality").selectedOptions[0]?.textContent?.split(" · ")[0] || "Auto"} · audio on`;
-      renderHero();
     } catch (e) {
       state.audioEnabled = false;
       video.muted = true;

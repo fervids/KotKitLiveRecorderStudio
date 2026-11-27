@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import csv
 import io
+import math
 import mimetypes
 import os
 import re
@@ -22,6 +23,7 @@ from gui.webapp.state import (
     add_cookie_profile,
     update_cookie_profile,
     delete_cookie_profile,
+    unlink_recording_sidecars,
 )
 from gui.webapp import stream as stream_mod
 from utils.enums import Info
@@ -29,6 +31,45 @@ from utils.request_metrics import snapshot as request_snapshot, reset as reset_r
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 VERSION = str(Info.VERSION)
+
+# Requests with a body are bounded: an unbounded (or negative) Content-Length
+# makes rfile.read() block forever or exhaust memory.
+MAX_BODY_BYTES = 1024 * 1024
+_EXPORT_KINDS = ("summary", "sessions", "samples")
+
+
+class _RequestError(Exception):
+    """A client error that must be returned verbatim (no internal details)."""
+
+    def __init__(self, message: str, code: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def _coerce_setting_number(data: dict, current: dict, key: str, default,
+                           minimum: float, maximum: float | None = None,
+                           integer: bool = True):
+    """Validate one numeric setting, returning a clamped int/float.
+
+    Raises ``_RequestError`` for non-numeric input so callers can reject the
+    whole settings payload before touching STATE.settings.
+    """
+    raw = data[key] if key in data else current.get(key, default)
+    if raw is None or raw == "":
+        raw = default
+    if isinstance(raw, bool):
+        raise _RequestError(f"{key} must be a number")
+    try:
+        value = int(raw) if integer else float(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise _RequestError(f"{key} must be a number")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise _RequestError(f"{key} must be a number")
+    value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
 
 
 def _json_bytes(obj) -> bytes:
@@ -134,12 +175,68 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, message: str, code=400):
         self._json({"error": message}, code)
 
+    def _origin_allowed(self, origin: str) -> bool:
+        """Only the page served by this very server may mutate state."""
+        try:
+            parsed = urlparse(origin.strip())
+            if parsed.scheme != "http" or parsed.username or parsed.password:
+                return False
+            if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+                return False
+            host = (parsed.hostname or "").lower()
+            # A server bound on ::1 is still reached through loopback names.
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                return False
+            if parsed.port != self.server.server_address[1]:
+                return False
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    def _read_body_bytes(self) -> bytes:
+        """Read a validated body once (also used by handlers that ignore it)."""
+        cached = getattr(self, "_cached_body", None)
+        if cached is not None:
+            return cached
+        transfer = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in transfer:
+            raise _RequestError("Length Required", 411)
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            self._cached_body = b""
+            return b""
+        try:
+            length = int(raw_length.strip())
+        except (AttributeError, TypeError, ValueError):
+            raise _RequestError("Invalid Content-Length")
+        if length < 0:
+            raise _RequestError("Invalid Content-Length")
+        if length > MAX_BODY_BYTES:
+            raise _RequestError("Payload Too Large", 413)
+        self._cached_body = self.rfile.read(length)
+        return self._cached_body
+
+    def _guard(self):
+        """Reject cross-origin and malformed mutating requests before handling."""
+        # Drain the declared body *before* rejecting the request. Closing a
+        # connection with unread bytes makes Windows abort the client socket
+        # (WinError 10053) while it is still reading the error response.
+        self._read_body_bytes()
+        origin = self.headers.get("Origin")
+        if origin is not None and not self._origin_allowed(origin):
+            raise _RequestError("Forbidden origin", 403)
+        ctype = self.headers.get("Content-Type")
+        if ctype is not None and ctype.split(";", 1)[0].strip().lower() != "application/json":
+            raise _RequestError("Unsupported Media Type", 415)
+
     def _body(self) -> dict:
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            if not length:
+            raw = self._read_body_bytes()
+            if not raw:
                 return {}
-            return json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            return json.loads(raw.decode("utf-8") or "{}")
+        except _RequestError:
+            raise
         except Exception:
             return {}
 
@@ -264,6 +361,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
+    # --------------------------------------------------------------- OPTIONS
+    def do_OPTIONS(self):
+        # The local UI uses same-origin JSON requests; there is nothing to
+        # preflight, so answer explicitly instead of BaseHTTPRequestHandler's
+        # 501 (and never advertise CORS to other origins).
+        self.close_connection = True
+        return self._send(
+            405,
+            _json_bytes({"error": "Method Not Allowed"}),
+            extra={"Allow": "GET, HEAD, POST, PUT, PATCH, DELETE"},
+        )
+
     # ------------------------------------------------------------------ GET
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -318,7 +427,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stats":
                 return self._json(STATE.stats_public())
             if path == "/api/stats/export":
+                # Never interpolate query text into a response header: an
+                # unknown kind (including CRLF payloads) falls back to summary.
                 kind = qs.get("kind", ["summary"])[0]
+                if kind not in _EXPORT_KINDS:
+                    kind = "summary"
                 stats = STATE.stats_public()
                 output = io.StringIO()
                 writer = csv.writer(output)
@@ -456,6 +569,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
+            self._guard()
             if path == "/api/accounts":
                 data = self._body()
                 acc = STATE.add_account(data.get("username", ""))
@@ -495,6 +609,7 @@ class Handler(BaseHTTPRequestHandler):
                 p = STATE.safe_recording_path(data.get("path", ""), must_exist=True)
                 if p and p.suffix.lower() == ".mp4":
                     p.unlink()
+                    unlink_recording_sidecars(p)
                     STATE.log("info", f"Deleted {p.name}")
                     return self._json({"ok": True})
                 return self._error("File not found", 404)
@@ -588,6 +703,9 @@ class Handler(BaseHTTPRequestHandler):
                         STATE.stop_recording(name)
                         return self._json({"ok": True, "account": STATE.public_account(name)})
             return self._error("Not found", 404)
+        except _RequestError as e:
+            self.close_connection = True
+            return self._error(e.message, e.code)
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             return
         except Exception as e:
@@ -603,6 +721,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
+            self._guard()
             if path.startswith("/api/cookie-profiles/"):
                 try:
                     index = int(path.rsplit("/", 1)[-1])
@@ -624,14 +743,24 @@ class Handler(BaseHTTPRequestHandler):
                 account = STATE.update_account(name, data)
                 return self._json({"ok": True, "account": account})
             return self._error("Not found", 404)
+        except _RequestError as e:
+            self.close_connection = True
+            return self._error(e.message, e.code)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
         except Exception as e:
-            return self._error(f"{e}", 500)
+            STATE.log("error", f"PATCH {path} failed: {e}")
+            try:
+                return self._error("Internal server error", 500)
+            except Exception:
+                return
 
     # ----------------------------------------------------------------- DELETE
     def do_DELETE(self):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
+            self._guard()
             if path.startswith("/api/cookie-profiles/"):
                 try:
                     index = int(path.rsplit("/", 1)[-1])
@@ -647,45 +776,78 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.remove_account(name)
                 return self._json({"ok": True})
             return self._error("Not found", 404)
+        except _RequestError as e:
+            self.close_connection = True
+            return self._error(e.message, e.code)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
         except Exception as e:
-            return self._error(f"{e}", 500)
+            STATE.log("error", f"DELETE {path} failed: {e}")
+            try:
+                return self._error("Internal server error", 500)
+            except Exception:
+                return
 
     # ------------------------------------------------------------------- PUT
     def do_PUT(self):
         parsed = urlparse(self.path)
-        if parsed.path == "/api/settings":
-            data = self._body()
-            error = _validate_human_settings(data, STATE.settings)
-            if error:
-                return self._error(error)
-            bool_keys = (
-                "auto_record", "notify_all_live", "telegram", "use_tikrec",
-                "notify_on_live", "notify_on_start", "notify_on_finish",
-                "notify_on_error", "notify_sound", "rate_saver",
-            )
-            for k, v in data.items():
-                if k in STATE.settings or k in _HUMAN_KEYS:
-                    if k in bool_keys and not isinstance(v, bool):
-                        v = str(v).lower() in ("1", "true", "yes", "on")
-                    STATE.settings[k] = v
-            STATE.settings["poll_interval"] = max(
-                65, int(STATE.settings.get("poll_interval") or 90)
-            )
-            STATE.settings["check_concurrency"] = max(
-                1, min(8, int(STATE.settings.get("check_concurrency") or 3))
-            )
-            STATE.settings["offline_backoff_max"] = max(
-                65, min(7200, int(STATE.settings.get("offline_backoff_max") or 900))
-            )
-            STATE.settings["min_free_gb"] = max(0, float(STATE.settings.get("min_free_gb") or 0))
-            STATE.settings["retention_days"] = max(0, int(STATE.settings.get("retention_days") or 0))
-            STATE.settings["max_recording_seconds"] = max(0, int(STATE.settings.get("max_recording_seconds") or 0))
-            if STATE.settings.get("theme") not in ("dark", "light"):
-                STATE.settings["theme"] = "dark"
-            STATE.save()
-            STATE.log("info", "Settings saved.")
-            return self._json({"settings": STATE.settings})
-        return self._error("Not found", 404)
+        path = parsed.path
+        try:
+            self._guard()
+            if path == "/api/settings":
+                data = self._body()
+                error = _validate_human_settings(data, STATE.settings)
+                if error:
+                    return self._error(error)
+                bool_keys = (
+                    "auto_record", "notify_all_live", "telegram", "use_tikrec",
+                    "notify_on_live", "notify_on_start", "notify_on_finish",
+                    "notify_on_error", "notify_sound", "rate_saver",
+                )
+                numeric = {}
+                for key, default, minimum, maximum, integer in (
+                    ("poll_interval", 90, 65, None, True),
+                    ("check_concurrency", 3, 1, 8, True),
+                    ("offline_backoff_max", 900, 65, 7200, True),
+                    ("min_free_gb", 0, 0, None, False),
+                    ("retention_days", 0, 0, None, True),
+                    ("max_recording_seconds", 0, 0, None, True),
+                    # A zero here would block every future recording forever.
+                    ("max_concurrent", 9, 1, None, True),
+                ):
+                    numeric[key] = _coerce_setting_number(
+                        data, STATE.settings, key, default, minimum, maximum, integer
+                    )
+
+                # Build the whole update before touching live settings: a bad
+                # value must not leave STATE.settings half-written.
+                updates = {}
+                for k, v in data.items():
+                    if k in STATE.settings or k in _HUMAN_KEYS:
+                        if k in bool_keys and not isinstance(v, bool):
+                            v = str(v).lower() in ("1", "true", "yes", "on")
+                        updates[k] = v
+                updates.update(numeric)
+                if updates.get("theme", STATE.settings.get("theme")) not in ("dark", "light"):
+                    updates["theme"] = "dark"
+                with STATE.lock:
+                    STATE.settings.update(updates)
+                    STATE.save()
+                    settings = dict(STATE.settings)
+                STATE.log("info", "Settings saved.")
+                return self._json({"settings": settings})
+            return self._error("Not found", 404)
+        except _RequestError as e:
+            self.close_connection = True
+            return self._error(e.message, e.code)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
+        except Exception as e:
+            STATE.log("error", f"Request failed: {e}")
+            try:
+                return self._error("Internal server error", 500)
+            except Exception:
+                return
 
     # --------------------------------------------------------------- helpers
     def _bootstrap(self):
@@ -717,8 +879,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _events(self):
         q = STATE.subscribe()
-        self._chunk_start("text/event-stream", {"Connection": "keep-alive"})
         try:
+            # subscribe() must always be paired with unsubscribe(), even when
+            # starting the response itself fails.
+            self._chunk_start("text/event-stream", {"Connection": "keep-alive"})
             self._chunk(b"retry: 2000\n\n")
             self._chunk(
                 b"event: hello\ndata: "

@@ -8,13 +8,50 @@ Wraps the same TikTok webcast APIs as the CLI recorder but:
 """
 from __future__ import annotations
 
+import inspect
 import random
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+# The project's ``src`` directory is the parent of this file's package. Add it
+# once at import time instead of re-inserting it on every API/helper call (which
+# grew sys.path without bound during long GUI sessions).
+_SRC_DIR = str(Path(__file__).resolve().parent.parent)
+
+
+def _ensure_src_path():
+    if _SRC_DIR not in sys.path:
+        sys.path.insert(0, _SRC_DIR)
+
+
+_ensure_src_path()
+
+
+def _renamed(path: str, extension: str) -> str:
+    """Return ``path`` with only its *filename* changed to ``extension``.
+
+    A plain ``str.replace("_flv.mp4", ...)`` also rewrites parent directories
+    that happen to contain that substring, sending the output to a path nobody
+    created. Only the final name is a capture suffix.
+    """
+    p = Path(path)
+    name = p.name
+    if name.endswith("_flv.mp4"):
+        base = name[:-len("_flv.mp4")]
+    else:
+        base = p.stem
+    return str(p.with_name(base + extension))
+
+
+def _do_telegram_upload(file_path: str) -> bool:
+    """Single, patchable seam for the (potentially blocking) Telegram upload."""
+    from upload.telegram import Telegram
+    return bool(Telegram().upload(file_path))
 
 
 class FlvTimestampNormalizer:
@@ -78,19 +115,33 @@ class FlvTimestampNormalizer:
             self.buffer.clear()
             return bytes(out)
 
-        # Drain complete tags first: the reconnect scan below discards bytes up
-        # to a header and must not eat tags that were already complete.
-        self._drain_tags(out)
+        # Scan the RAW buffer for a reconnect header before draining tags. An
+        # IncompleteRead can leave a partial tag pending whose declared size
+        # reaches into the next connection: once enough new bytes arrive that
+        # partial tag looks "complete", and draining first would swallow the
+        # fresh FLV header (plus the first new tag) into its data. Validate the
+        # full 9-byte header plus PreviousTagSize0 so payload bytes that happen
+        # to look like "FLV\x01" are not mistaken for a reconnect.
+        idx = self._find_reconnect_header()
+        if idx >= 0:
+            old = self.buffer[:idx]          # old connection, header excluded
+            new = self.buffer[idx + 13:]     # new connection, header excluded
+            # Drain only complete tags from the old connection. The trailing
+            # incomplete old tag is discarded together with the header, so no
+            # _drain_tags call can ever consume bytes past a detected header.
+            self.buffer = bytearray(old)
+            self._drain_tags(out)
+            self.buffer = bytearray(new)
+            self.reconnects += 1
+            self.pending_resync = True
+            self._drain_tags(out)
+            return bytes(out)
 
-        # A CDN reconnect opens a fresh connection whose bytes start with
-        # another FLV header. An IncompleteRead can leave a partial tag pending
-        # in the buffer, so the new header lands *inside* that tag's data and a
-        # tag-boundary check misses it. Find it in the remaining (incomplete)
-        # bytes, discard the orphaned partial tag and skip the header: parsing
-        # it as a tag yields a bogus ~5 MB size that swallows the whole new
-        # connection and silently freezes the recording. Validate the full
-        # 9-byte header plus PreviousTagSize0 so payload bytes that happen to
-        # look like "FLV\x01" are not mistaken for a reconnect.
+        self._drain_tags(out)
+        return bytes(out)
+
+    def _find_reconnect_header(self) -> int:
+        """Index of a valid reconnect FLV header in the raw buffer, or -1."""
         idx = self.buffer.find(b"FLV\x01")
         while idx >= 0 and idx + 13 <= len(self.buffer):
             if (
@@ -101,14 +152,9 @@ class FlvTimestampNormalizer:
                 and self.buffer[idx + 8] == 9  # header length
                 and self.buffer[idx + 9:idx + 13] == b"\x00\x00\x00\x00"
             ):
-                del self.buffer[:idx + 13]
-                self.reconnects += 1
-                self.pending_resync = True
-                break
+                return idx
             idx = self.buffer.find(b"FLV\x01", idx + 1)
-
-        self._drain_tags(out)
-        return bytes(out)
+        return -1
 
     def _drain_tags(self, out: bytearray):
         """Rewrite and emit every complete tag currently in the buffer."""
@@ -226,6 +272,10 @@ class RecordingJob:
         self.stats = RecordingStats(username=self.username, room_id=self.room_id)
         self._start_time: float = 0.0
         self._finished_sent = False
+        self._last_push = 0.0
+        # Kept on the job so request_stop() can interrupt pacing/backoff waits
+        # inside the active API client instead of waiting out the full sleep.
+        self._api_client = None
 
     # -- helpers ---------------------------------------------------------
     def _emit(self, kind: str, **payload):
@@ -254,8 +304,7 @@ class RecordingJob:
         return self.stop_event.wait(delay)
 
     def _api(self, proxy_override="__unset__"):
-        import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        _ensure_src_path()
         from core.tiktok_api import TikTokAPI
         proxy = self.proxy if proxy_override == "__unset__" else proxy_override
         kwargs = dict(
@@ -269,11 +318,65 @@ class RecordingJob:
             extras["profile"] = self.profile
         if self.pacing is not None:
             extras["pacing"] = self.pacing
+
+        # Decide from the signature rather than catching TypeError from the
+        # whole constructor: the latter also hides genuine constructor bugs and
+        # silently drops profile/pacing even on builds that do support them.
         try:
-            return TikTokAPI(**kwargs, **extras)
-        except TypeError:
-            # Older API signature — the recorder still honours its own waits.
-            return TikTokAPI(**kwargs)
+            params = inspect.signature(TikTokAPI).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+        def supported(name: str) -> bool:
+            return accepts_var_kw or name in params
+
+        if not supported("profile"):
+            extras.pop("profile", None)
+        if not supported("pacing"):
+            extras.pop("pacing", None)
+        return TikTokAPI(**kwargs, **extras)
+
+    def _shutdown_api(self):
+        """Interrupt pacing/backoff waits in the currently active API client.
+
+        Kept deliberately lightweight: request_stop() calls this from the GUI
+        thread to wake in-flight waits, without tearing down sockets that the
+        recorder thread may still be using.
+        """
+        api = getattr(self, "_api_client", None)
+        if api is None:
+            return
+        try:
+            shutdown = getattr(api, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
+        except Exception:
+            pass
+
+    def _close_api(self, api):
+        """Best-effort full teardown of an API client that will not be reused.
+
+        ``shutdown()`` only sets a stop event; ``close()`` releases the HTTP
+        sessions. Both are optional on older/alternative API implementations,
+        so each is guarded independently and failures are never fatal.
+        """
+        if api is None:
+            return
+        shutdown = getattr(api, "shutdown", None)
+        if callable(shutdown):
+            try:
+                shutdown()
+            except Exception:
+                pass
+        close = getattr(api, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
 
     def _build_output_path(self, user: str) -> str:
         filename = f"TK_{user}_{time.strftime('%Y.%m.%d_%H-%M-%S', time.localtime())}_flv.mp4"
@@ -286,7 +389,14 @@ class RecordingJob:
     def start(self):
         if self.thread and self.thread.is_alive():
             return
+        # A job object may be started again for a new session: clear all
+        # per-run state so stale stats or a spent "finished" flag cannot leak.
         self.stop_event.clear()
+        self._finished_sent = False
+        self._last_push = 0.0
+        self._api_client = None
+        fresh = RecordingStats(username=self.username, room_id=self.room_id)
+        self.stats.__dict__.update(fresh.__dict__)
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"rec-{self.username or self.room_id}")
         self.thread.start()
 
@@ -295,6 +405,9 @@ class RecordingJob:
         if not self.is_running():
             return False
         self.stop_event.set()
+        # Wake the API's cooperative waits now; otherwise the recorder can stay
+        # stuck in pacing/backoff sleeps long after the watchdog fired.
+        self._shutdown_api()
         # Report "stopping" right away so the UI never claims it is still recording.
         if self.stats.status in ("starting", "recording"):
             self.stats.status = "stopping"
@@ -343,10 +456,21 @@ class RecordingJob:
             else:
                 self._run_once()
         except Exception as e:
-            self.stats.status = "error"
-            self.stats.message = str(e)
-            self._emit("error", message=str(e))
+            if self.stop_event.is_set():
+                # Closing a stream during a requested stop commonly surfaces as
+                # a connection/generator error; that is a clean stop, not a bug.
+                self.stats.status = "stopped"
+                self.stats.message = "Stopped by user"
+                self._emit("log", message=f"Stopped: {e}")
+            else:
+                self.stats.status = "error"
+                self.stats.message = str(e)
+                self._emit("error", message=str(e))
         finally:
+            # The API is no longer used on any exit path: release its sessions,
+            # not just its pacing event. request_stop() still uses the lighter
+            # _shutdown_api() for cross-thread stop signalling.
+            self._close_api(getattr(self, "_api_client", None))
             # Every exit path must land on a terminal status and emit "finished",
             # otherwise the UI keeps believing the job is still running.
             if self.stats.status in ("starting", "recording", "stopping"):
@@ -362,8 +486,7 @@ class RecordingJob:
                 self._finish()
 
     def _run_automatic(self):
-        import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        _ensure_src_path()
         from utils.custom_exceptions import LiveNotFound, UserLiveError
         self._emit("log", message=f"Automatic mode: watching @{self.username} every {self.automatic_interval} min")
         while not self.stop_event.is_set():
@@ -392,13 +515,13 @@ class RecordingJob:
             self._push_stats()
 
     def _run_once(self):
-        import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        _ensure_src_path()
         from utils.custom_exceptions import LiveNotFound, UserLiveError
 
         if self.stop_event.is_set():
             return
         api = self._api()
+        self._api_client = api
 
         user = self.username or None
         room_id = self.room_id
@@ -422,10 +545,15 @@ class RecordingJob:
         self.stats.username = user
         self.stats.room_id = room_id
 
-        # direct connection for download if proxy was used for checks
+        # direct connection for download if proxy was used for checks. The
+        # first client is superseded, so tear it down fully before dropping it.
         if self.proxy:
             try:
-                api = self._api(proxy_override=None)
+                new_api = self._api(proxy_override=None)
+                old_api = api
+                self._close_api(old_api)
+                api = new_api
+                self._api_client = api
             except Exception:
                 pass
 
@@ -447,15 +575,17 @@ class RecordingJob:
         self._record_stream(api, user, room_id, live_urls, output)
 
     def _record_stream(self, api, user, room_id, live_urls, output):
-        import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        _ensure_src_path()
         from utils.custom_exceptions import LiveNotFound
 
         min_stream_bytes = 4096
-        self._start_time = time.time()
+        # One timer for the whole session. stats.elapsed must agree with the
+        # started_at recorded once below, even when recording rotates CDNs.
+        session_start = time.time()
+        self._start_time = session_start
         self.stats.status = "recording"
         self.stats.message = "Recording…"
-        self.stats.started_at = time.time()
+        self.stats.started_at = session_start
         self.stats.elapsed = 0
         self.stats.bytes_written = 0
         last_disk_check = 0.0
@@ -471,82 +601,76 @@ class RecordingJob:
             buffer = bytearray()
             normalizer = FlvTimestampNormalizer()
             bytes_written = 0
-            start_time = time.time()
-            self._start_time = start_time
-            last_chunk_ts = start_time
+            # Per-CDN timer, used only for stall detection.
+            last_chunk_ts = time.time()
             stop_this = False
             stream_ended = False
 
             Path(output).parent.mkdir(parents=True, exist_ok=True)
+            io_error = None
+            stream_error = None
             try:
                 with open(output, "wb") as out_file:
-                    while not self.stop_event.is_set() and not stop_this:
-                        try:
-                            now = time.time()
-                            # The stream itself is the liveness signal: while
-                            # bytes arrive the room is live, so we never poll
-                            # the API mid-recording. A stall rotates CDNs.
-                            if self.min_free_gb > 0 and now - last_disk_check >= 30:
-                                last_disk_check = now
-                                try:
-                                    free = shutil.disk_usage(Path(output).parent).free / (1024 ** 3)
-                                    if free < self.min_free_gb:
-                                        self._emit("log", message=f"Low disk space ({free:.1f} GB) — stopping.")
-                                        self.stats.message = "Stopped: low disk space"
-                                        self.stop_event.set()
+                    try:
+                        while not self.stop_event.is_set() and not stop_this:
+                            try:
+                                now = time.time()
+                                # The stream itself is the liveness signal: while
+                                # bytes arrive the room is live, so we never poll
+                                # the API mid-recording. A stall rotates CDNs.
+                                if self.min_free_gb > 0 and now - last_disk_check >= 30:
+                                    last_disk_check = now
+                                    try:
+                                        free = shutil.disk_usage(Path(output).parent).free / (1024 ** 3)
+                                        if free < self.min_free_gb:
+                                            self._emit("log", message=f"Low disk space ({free:.1f} GB) — stopping.")
+                                            self.stats.message = "Stopped: low disk space"
+                                            self.stop_event.set()
+                                            stop_this = True
+                                            break
+                                    except OSError:
+                                        pass
+
+                                for chunk in api.download_live_stream(live_url):
+                                    if self.stop_event.is_set():
                                         stop_this = True
                                         break
-                                except OSError:
-                                    pass
-
-                            for chunk in api.download_live_stream(live_url):
-                                if self.stop_event.is_set():
+                                    if chunk:
+                                        fixed = normalizer.feed(chunk)
+                                        if fixed:
+                                            buffer.extend(fixed)
+                                            bytes_written += len(fixed)
+                                        last_chunk_ts = time.time()
+                                    if len(buffer) >= buffer_size:
+                                        # Clear first so a failed write cannot
+                                        # leave bytes to be written twice in the
+                                        # guaranteed tail flush below.
+                                        pending = bytes(buffer)
+                                        buffer.clear()
+                                        out_file.write(pending)
+                                    self.stats.elapsed = time.time() - session_start
+                                    self.stats.bytes_written = bytes_written
+                                    # throttle UI updates: push every ~0.5s
+                                    self._push_stats_throttled()
+                                    if self.duration and (time.time() - session_start) >= self.duration:
+                                        self._emit("log", message=f"Duration limit reached ({self.duration}s).")
+                                        self.stats.message = "Stopped: duration limit reached"
+                                        stop_this = True
+                                        abort_job = True
+                                        break
+                                else:
+                                    stream_ended = True
+                                if (
+                                    not stop_this
+                                    and not stream_ended
+                                    and time.time() - last_chunk_ts >= self.stall_timeout
+                                ):
+                                    self._emit("log", message=f"No data for {int(self.stall_timeout)}s — trying next stream…")
                                     stop_this = True
+                                if stream_ended or stop_this:
                                     break
-                                if chunk:
-                                    fixed = normalizer.feed(chunk)
-                                    if fixed:
-                                        buffer.extend(fixed)
-                                        bytes_written += len(fixed)
-                                    last_chunk_ts = time.time()
-                                if len(buffer) >= buffer_size:
-                                    out_file.write(buffer)
-                                    buffer.clear()
-                                self.stats.elapsed = time.time() - start_time
-                                self.stats.bytes_written = bytes_written
-                                # throttle UI updates: push every ~0.5s
-                                self._push_stats_throttled()
-                                if self.duration and (time.time() - start_time) >= self.duration:
-                                    self._emit("log", message=f"Duration limit reached ({self.duration}s).")
-                                    self.stats.message = "Stopped: duration limit reached"
-                                    stop_this = True
-                                    abort_job = True
-                                    break
-                            else:
-                                stream_ended = True
-                            if (
-                                not stop_this
-                                and not stream_ended
-                                and time.time() - last_chunk_ts >= self.stall_timeout
-                            ):
-                                self._emit("log", message=f"No data for {int(self.stall_timeout)}s — trying next stream…")
-                                stop_this = True
-                            if stream_ended or stop_this:
-                                break
-                        except ConnectionError:
-                            self._emit("log", message="Connection hiccup — retrying shortly…")
-                            if time.time() - last_chunk_ts >= self.stall_timeout:
-                                self._emit("log", message="Stream stalled — trying next stream…")
-                                stop_this = True
-                                break
-                            if self._wait_jittered(2.0, spread=0.5, low=0.75):
-                                stop_this = True
-                                break
-                        except Exception as ex:
-                            # requests / http errors
-                            name = type(ex).__name__
-                            if "Request" in name or "HTTP" in name or "Chunk" in name or "Connect" in name:
-                                self._emit("log", message=f"Network hiccup ({ex}) — retrying shortly…")
+                            except ConnectionError:
+                                self._emit("log", message="Connection hiccup — retrying shortly…")
                                 if time.time() - last_chunk_ts >= self.stall_timeout:
                                     self._emit("log", message="Stream stalled — trying next stream…")
                                     stop_this = True
@@ -554,24 +678,54 @@ class RecordingJob:
                                 if self._wait_jittered(2.0, spread=0.5, low=0.75):
                                     stop_this = True
                                     break
-                            else:
-                                raise
-                    tail = normalizer.finish()
-                    if tail:
-                        buffer.extend(tail)
-                    if buffer:
+                            except Exception as ex:
+                                # requests / http errors are retried; anything
+                                # else is fatal and reported truthfully below.
+                                name = type(ex).__name__
+                                if "Request" in name or "HTTP" in name or "Chunk" in name or "Connect" in name:
+                                    self._emit("log", message=f"Network hiccup ({ex}) — retrying shortly…")
+                                    if time.time() - last_chunk_ts >= self.stall_timeout:
+                                        self._emit("log", message="Stream stalled — trying next stream…")
+                                        stop_this = True
+                                        break
+                                    if self._wait_jittered(2.0, spread=0.5, low=0.75):
+                                        stop_this = True
+                                        break
+                                else:
+                                    raise
+                    finally:
+                        # Always persist buffered bytes, including when the loop
+                        # exits via an exception. Skipping this used to lose up
+                        # to 512 KiB and the next CDN's "wb" truncated the file.
                         try:
-                            out_file.write(buffer)
-                        except Exception:
-                            pass
-                        buffer.clear()
-                    try:
-                        out_file.flush()
-                    except Exception:
-                        pass
+                            tail = normalizer.finish()
+                            if tail:
+                                buffer.extend(tail)
+                            if buffer:
+                                out_file.write(bytes(buffer))
+                            out_file.flush()
+                        except Exception as ex:
+                            # A write/OS failure is not a network hiccup: never
+                            # silently rotate CDNs and claim a healthy capture.
+                            io_error = ex
+                        finally:
+                            buffer.clear()
             except Exception as ex:
-                self._emit("log", message=f"Stream {index} error: {ex}")
-                continue
+                stream_error = ex
+
+            error = io_error or stream_error
+            if error is not None:
+                if self.stop_event.is_set():
+                    # Teardown errors after a stop request are expected.
+                    self._emit("log", message=f"Stream {index} ended while stopping: {error}")
+                    break
+                kind = "Write/disk error" if io_error is not None else "Recording error"
+                self.stats.status = "error"
+                self.stats.message = f"{kind}: {error}"
+                self._emit("log", message=f"Stream {index} error: {self.stats.message}")
+                self._emit("error", message=self.stats.message)
+                self._push_stats()
+                return
 
             if normalizer.splices or normalizer.reconnects:
                 parts = []
@@ -587,7 +741,7 @@ class RecordingJob:
                     ),
                 )
             self.stats.bytes_written = bytes_written
-            self.stats.elapsed = time.time() - start_time
+            self.stats.elapsed = time.time() - session_start
             self._push_stats()
 
             if self.stop_event.is_set():
@@ -608,6 +762,13 @@ class RecordingJob:
                 break
             self._emit("log", message=f"Stream {index} returned only {bytes_written} bytes — trying next…")
         else:
+            if self.stop_event.is_set():
+                # All CDNs were exhausted at the same moment a stop arrived;
+                # that is a clean stop, not "all CDNs failed".
+                self.stats.status = "stopped"
+                self.stats.message = "Stopped by user"
+                self._push_stats()
+                return
             try:
                 Path(output).unlink(missing_ok=True)
             except Exception:
@@ -673,7 +834,7 @@ class RecordingJob:
         On failure the raw capture is kept under an honest .flv name so an FLV
         is never served/reported as a completed MP4.
         """
-        out_mp4 = output.replace("_flv.mp4", ".mp4")
+        out_mp4 = _renamed(output, ".mp4")
         try:
             # +faststart moves the moov index to the front so browsers can seek
             # without downloading the entire recording first.
@@ -703,7 +864,7 @@ class RecordingJob:
             return out_mp4, True
         except Exception as e:
             raw_path = output
-            raw_flv = output.replace("_flv.mp4", ".flv")
+            raw_flv = _renamed(output, ".flv")
             if raw_flv != output and Path(output).exists():
                 try:
                     Path(output).rename(raw_flv)
@@ -713,15 +874,64 @@ class RecordingJob:
             self._emit("error", message=f"ffmpeg conversion failed — kept raw capture: {e}")
             return raw_path, False
 
-    def _telegram_upload(self, file_path: str):
+    def _telegram_upload(self, file_path: str, timeout: float = 60.0):
+        """Upload without blocking shutdown indefinitely.
+
+        Telethon's upload can hang on a dead connection. Run it on a daemon
+        worker, join with a bounded timeout, and honour stop requests before
+        and after. A timed-out worker is left as a daemon so it cannot keep the
+        process alive (Python cannot forcibly kill a thread).
+
+        The single-upload guard is owned by *this* thread: it is acquired with
+        the same bounded timeout and always released here, even when the worker
+        is abandoned. A Python Lock cannot be released by a non-owner, so the
+        guard is an ownership-free Semaphore from the telegram module. Each
+        attempt also uses its own copy of the authorized Telethon session, so
+        an abandoned worker cannot contend with a later upload's session file.
+        """
+        if self.stop_event.is_set():
+            return
         try:
-            import sys
-            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-            from upload.telegram import Telegram
-            self._emit("log", message="Uploading to Telegram…")
-            if Telegram().upload(file_path):
+            limit = max(0.01, float(timeout))
+        except (TypeError, ValueError):
+            limit = 60.0
+
+        _ensure_src_path()
+        from upload import telegram as telegram_mod
+
+        if not telegram_mod.acquire_upload_slot(limit):
+            self._emit(
+                "log",
+                message="Telegram upload skipped: another upload is still in progress.",
+            )
+            return
+
+        outcome = {}
+
+        def _worker():
+            try:
+                outcome["ok"] = _do_telegram_upload(file_path)
+            except Exception as e:
+                outcome["error"] = e
+
+        self._emit("log", message="Uploading to Telegram…")
+        try:
+            worker = threading.Thread(target=_worker, daemon=True, name="telegram-upload")
+            worker.start()
+            worker.join(limit)
+
+            if self.stop_event.is_set():
+                self._emit("log", message="Telegram upload skipped: stopping.")
+                return
+            if worker.is_alive():
+                self._emit("log", message=f"Telegram upload timed out after {int(limit)}s; continuing.")
+            elif "error" in outcome:
+                self._emit("log", message=f"Telegram upload failed: {outcome['error']}")
+            elif outcome.get("ok"):
                 self._emit("log", message="Telegram upload finished.")
             else:
                 self._emit("log", message="Telegram upload did not complete.")
-        except Exception as e:
-            self._emit("log", message=f"Telegram upload failed: {e}")
+        finally:
+            # Always handed back by the parent, never left with a worker that
+            # may still be stuck on a dead connection.
+            telegram_mod.release_upload_slot()

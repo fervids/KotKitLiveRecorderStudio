@@ -7,6 +7,7 @@ import queue
 import re
 import shutil
 import subprocess
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
@@ -122,6 +123,15 @@ DEFAULT_SETTINGS = {
 }
 
 
+def unlink_recording_sidecars(path: Path) -> None:
+    """Remove the metadata and thumbnail files belonging to a deleted video."""
+    for suffix in (".json", ".jpg"):
+        try:
+            path.with_suffix(suffix).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 # Only these keys take part in the cached pacer/profile identity, so ordinary
 # settings (output dir, theme, …) never rebuild a shared pacing object.
 _PACING_KEYS = (
@@ -227,40 +237,46 @@ def _cached(cache: dict, key: tuple, factory):
 
 _COOKIE_CACHE: tuple | None = None
 _COOKIE_CACHE_DATA: list = []
+# Signature and data must always be swapped together, or one thread can pair
+# a fresh signature with data read before the last cookie edit.
+_COOKIE_CACHE_LOCK = threading.Lock()
 
 
 def invalidate_cookie_cache():
-    global _COOKIE_CACHE
-    _COOKIE_CACHE = None
+    global _COOKIE_CACHE, _COOKIE_CACHE_DATA
+    with _COOKIE_CACHE_LOCK:
+        _COOKIE_CACHE = None
+        _COOKIE_CACHE_DATA = []
 
 
 def _read_cookie_sources() -> list[tuple[Path, dict]]:
     """Read cookie files, caching by mtime/size so checks don't hit the disk."""
     global _COOKIE_CACHE, _COOKIE_CACHE_DATA
-    files = [COOKIES_PATH]
-    files.extend(
-        p for p in sorted(COOKIES_PATH.parent.glob("cookies-*.json")) if p.is_file()
-    )
-    signature = []
-    for path in files:
-        try:
-            st = path.stat()
-            signature.append((str(path), st.st_mtime_ns, st.st_size))
-        except OSError:
-            signature.append((str(path), None, None))
-    current = tuple(signature)
-    if current == _COOKIE_CACHE:
-        return _COOKIE_CACHE_DATA
-    sources: list[tuple[Path, dict]] = []
-    for path in files:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
-        sources.append((path, data))
-    _COOKIE_CACHE = current
-    _COOKIE_CACHE_DATA = sources
-    return sources
+    with _COOKIE_CACHE_LOCK:
+        files = [COOKIES_PATH]
+        files.extend(
+            p for p in sorted(COOKIES_PATH.parent.glob("cookies-*.json")) if p.is_file()
+        )
+        signature = []
+        for path in files:
+            try:
+                st = path.stat()
+                signature.append((str(path), st.st_mtime_ns, st.st_size))
+            except OSError:
+                signature.append((str(path), None, None))
+        current = tuple(signature)
+        if current == _COOKIE_CACHE:
+            return _COOKIE_CACHE_DATA
+        sources: list[tuple[Path, dict]] = []
+        for path in files:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+            sources.append((path, data))
+        _COOKIE_CACHE = current
+        _COOKIE_CACHE_DATA = sources
+        return sources
 
 
 def read_cookie_profiles() -> list[dict]:
@@ -335,28 +351,30 @@ def cookie_profiles_public() -> list[dict]:
     return out
 
 
+_COOKIE_PROFILE_LOCK = threading.Lock()
+
+
 def _cookie_profile_path(name: str) -> Path:
     slug = re.sub(r"[^A-Za-z0-9_-]+", "-", (name or "account").strip()).strip("-")[
         :48
     ] or "account"
-    path = COOKIES_PATH.parent / f"cookies-{slug}.json"
-    if path.exists():
-        path = COOKIES_PATH.parent / f"cookies-{slug}-{int(time.time())}.json"
-    return path
+    # A random suffix is unique even for several adds in the same second.
+    return COOKIES_PATH.parent / f"cookies-{slug}-{uuid.uuid4().hex[:16]}.json"
 
 
 def add_cookie_profile(name: str, cookies: dict) -> list[dict] | None:
     if not isinstance(cookies, dict) or not cookies:
         return None
-    path = _cookie_profile_path(name)
-    path.write_text(
-        json.dumps(
-            {"name": str(name or path.stem)[:80], "cookies": cookies}, indent=2
-        ),
-        encoding="utf-8",
-    )
-    invalidate_cookie_cache()
-    return cookie_profiles_public()
+    with _COOKIE_PROFILE_LOCK:
+        path = _cookie_profile_path(name)
+        path.write_text(
+            json.dumps(
+                {"name": str(name or path.stem)[:80], "cookies": cookies}, indent=2
+            ),
+            encoding="utf-8",
+        )
+        invalidate_cookie_cache()
+        return cookie_profiles_public()
 
 
 def update_cookie_profile(index: int, data: dict) -> list[dict] | None:
@@ -1162,7 +1180,9 @@ class AppState:
                         break
             return True
         finally:
-            executor.shutdown(wait=False, cancel_futures=True)
+            # Wait for already-started checks before releasing the gate;
+            # otherwise a new pool can overlap with the previous one.
+            executor.shutdown(wait=True, cancel_futures=True)
             with self.lock:
                 self._check_all_running = False
 
@@ -1716,6 +1736,7 @@ class AppState:
             path = self.safe_recording_path(recording["path"], must_exist=True)
             if path and path.suffix.lower() == ".mp4":
                 path.unlink()
+                unlink_recording_sidecars(path)
                 deleted += 1
         if deleted:
             self.log("info", f"Retention cleanup removed {deleted} recording(s).")
@@ -1761,6 +1782,14 @@ class AppState:
             watcher.join(timeout=2.0)
         self.stop_all()
         self.save()
+        try:
+            # Cached media proxy sessions hold open sockets; release them all
+            # when the application shuts down.
+            from gui.webapp.stream import close_sessions as _close_media_sessions
+
+            _close_media_sessions()
+        except Exception:
+            pass
         try:
             self.storage.close()
         except Exception:

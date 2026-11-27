@@ -13,12 +13,15 @@ def banner() -> None:
 
 def read_cookies():
     """
-    Loads the config file and returns it.
+    Load the bundled cookies template, returning {} when it is absent.
     """
     script_dir = os.path.dirname(os.path.abspath(__file__))
     config_path = os.path.join(script_dir, "..", "cookies.json")
-    with open(config_path, "r") as f:
-        return json.load(f)
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
 
 
 def read_telegram_config():

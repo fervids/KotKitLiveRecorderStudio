@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import copy
 import secrets
+import threading
+import time
 
 import requests
 
@@ -29,10 +31,43 @@ except ImportError:  # pragma: no cover - only when pacing is not yet landed
     RequestPacer = None
 
 
-# A proxy probe is a diagnostic network call; never repeat it for every client.
-_PROXY_RESULTS: dict[str, bool] = {}
+# A proxy probe is a diagnostic network call; never repeat it for every
+# client. Entries are ``(usable, probed_at_monotonic)`` and expire so a proxy
+# that comes back (or dies) is eventually noticed. The lock only guards the
+# cache itself: the probe is deliberately performed outside it.
+_PROXY_TTL_S = 300.0
+_PROXY_RESULTS: dict[str, tuple[bool, float]] = {}
+_PROXY_LOCK = threading.Lock()
 
 _TIKTOK_COOKIE_DOMAIN = ".tiktok.com"
+
+
+def reset_proxy_cache() -> None:
+    """Forget all memoised proxy probes (also handy for tests/reconnects)."""
+    with _PROXY_LOCK:
+        _PROXY_RESULTS.clear()
+
+
+def reset_proxy_results() -> None:
+    """Back-compatible alias for :func:`reset_proxy_cache`."""
+    reset_proxy_cache()
+
+
+class _TimedSession(requests.Session):
+    """A plain ``requests`` session that really applies a default timeout.
+
+    ``requests.Session`` has no ``.timeout`` attribute: setting one is a
+    no-op, so media/third-party calls could hang forever. The timeout is
+    injected at request time and an explicit per-call value always wins.
+    """
+
+    def __init__(self, timeout=None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._timeout = timeout
+
+    def request(self, method, url, *args, **kwargs):
+        kwargs.setdefault("timeout", self._timeout)
+        return super().request(method, url, *args, **kwargs)
 
 
 class _NoopPacer:
@@ -62,6 +97,7 @@ class HttpClient:
         self.proxy = proxy
         self.cookies = cookies
         self.default_timeout = default_timeout
+        self._closed = False
 
         if profile is None:
             profile = BrowserProfile(device_id=device_id or _device_id())
@@ -97,12 +133,11 @@ class HttpClient:
     # Session setup
     # ------------------------------------------------------------------
     def configure_session(self) -> None:
-        self.req_stream = requests.Session()
-        self.req_stream.timeout = self.default_timeout
+        self._closed = False
+        self.req_stream = _TimedSession(timeout=self.default_timeout)
 
         # Third-party calls must not inherit TikTok cookies or client hints.
-        self.req_third_party = requests.Session()
-        self.req_third_party.timeout = self.default_timeout
+        self.req_third_party = _TimedSession(timeout=self.default_timeout)
 
         if is_termux():
             # curl_cffi is not supported there; the plain session is the
@@ -169,12 +204,15 @@ class HttpClient:
                     path="/",
                 )
             except (AttributeError, TypeError):
-                # Minimal/fake cookie jars have only update(); still keep the
-                # values available without attaching a global Cookie header.
-                try:
-                    session.cookies.update({str(name): str(value)})
-                except Exception:
-                    pass
+                # A jar that cannot store a domain/path would turn these into
+                # domain-less cookies sent to *every* host (CDN + third
+                # parties). Never fall back to ``cookies.update()`` here: if
+                # scoping is impossible, dropping the cookie is the only safe
+                # option.
+                logger.debug(
+                    "Skipping cookie %r: session jar cannot store a domain-scoped cookie",
+                    str(name),
+                )
 
     # ------------------------------------------------------------------
     # Proxy diagnostics
@@ -190,8 +228,11 @@ class HttpClient:
         if not self.proxy:
             return None
 
-        if self.proxy in _PROXY_RESULTS:
-            usable = _PROXY_RESULTS[self.proxy]
+        probed_at = time.monotonic()
+        with _PROXY_LOCK:
+            cached = _PROXY_RESULTS.get(self.proxy)
+        if cached is not None and probed_at - cached[1] < _PROXY_TTL_S:
+            usable = cached[0]
         else:
             logger.info(f"Testing {self.proxy}...")
             proxies = {"http": self.proxy, "https": self.proxy}
@@ -211,7 +252,8 @@ class HttpClient:
                 logger.warning(
                     f"Proxy test returned HTTP {status}; continuing without proxy."
                 )
-            _PROXY_RESULTS[self.proxy] = usable
+            with _PROXY_LOCK:
+                _PROXY_RESULTS[self.proxy] = (usable, time.monotonic())
 
         if usable:
             proxies = {"http": self.proxy, "https": self.proxy}
@@ -234,11 +276,54 @@ class HttpClient:
         return headers
 
     def pause(self, context: str = "api") -> float:
-        """Return the pacer's next gap without sleeping (caller waits)."""
+        """Claim the next pacing slot and return its delay without sleeping.
+
+        The slot is reserved atomically here (not re-recorded at decision
+        time), so sequential pause/sleep/send pairs keep a real gap and
+        concurrent callers cannot wake as a burst. Custom/injected pacers that
+        only expose ``next_gap`` keep working via the fallback.
+        """
+        reserve = getattr(self.pacer, "reserve", None)
+        if callable(reserve):
+            try:
+                return max(0.0, float(reserve(context)))
+            except Exception:  # pragma: no cover - defensive for injected pacers
+                pass
         try:
-            return float(self.pacer.next_gap(context))
+            return max(0.0, float(self.pacer.next_gap(context)))
         except Exception:  # pragma: no cover - defensive for injected pacers
             return 0.0
+
+    def commit(self, context: str = "api", sent_at: float | None = None) -> None:
+        """Re-anchor a reserved slot to when the request was actually sent."""
+        commit = getattr(self.pacer, "commit", None)
+        if callable(commit):
+            try:
+                commit(context, sent_at)
+            except Exception:  # pragma: no cover - defensive for injected pacers
+                pass
+
+    def close(self) -> None:
+        """Close all sessions once, even when they alias each other.
+
+        Termux uses the plain session for ``req`` as well, and callers may
+        call ``close()`` more than once.
+        """
+        if getattr(self, "_closed", False):
+            return
+        seen: set[int] = set()
+        for session in (self.req, self.req_stream, self.req_third_party):
+            if session is None:
+                continue
+            key = id(session)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                session.close()
+            except Exception:  # pragma: no cover - defensive for fake sessions
+                pass
+        self._closed = True
 
     def is_tiktok(self, url: str | None) -> bool:
         """Convenience for callers deciding whether to send device hints."""

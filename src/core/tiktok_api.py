@@ -4,13 +4,14 @@ import re
 import secrets
 import threading
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlparse
 
 from http_utils.http_client import HttpClient
 from utils.enums import StatusCode, TikTokError
 from utils.logger_manager import logger
 from utils.request_metrics import bump
 from utils.custom_exceptions import (
+    ArgsParseError,
     UserLiveError,
     TikTokRecorderError,
     LiveNotFound,
@@ -57,6 +58,23 @@ _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_PACER = None
 
 _RETRY_STATUSES = frozenset({403, 429, 503})
+# All genuine redirects (302 alone misses 301/303/307/308 short links).
+_REDIRECT_STATUSES = frozenset({300, 301, 302, 303, 307, 308})
+
+# A redirect is only a country/login gate when it actually points at one of
+# these path/host segments. Bare URL normalisation (``/live`` -> ``/live/`` via
+# 308) must not look like a block to callers.
+_GATE_SEGMENTS = frozenset(
+    {
+        "login", "passport", "signup", "signin", "sign-in", "auth",
+        "authenticate", "challenge", "captcha", "verify", "verification",
+        "region", "restricted", "blocked", "unavailable",
+    }
+)
+_GATE_QUERY_MARKERS = (
+    "login", "challenge", "captcha", "verify", "region_block",
+    "country_block", "access_denied",
+)
 
 _REGION_TZ = {
     "US": "America/New_York",
@@ -68,6 +86,10 @@ _REGION_TZ = {
     "JP": "Asia/Tokyo",
     "CH": "Europe/Zurich",
 }
+
+
+class InvalidRedirectError(LiveNotFound, ArgsParseError):
+    """A 3xx response whose Location is missing, looped, or unusable."""
 
 
 class RateLimitedError(TikTokRecorderError):
@@ -194,6 +216,27 @@ class TikTokAPI:
         """Interrupt any in-progress pacing wait."""
         self._shutdown_event.set()
 
+    def close(self):
+        """Stop pacing waits and release the sessions owned by this API."""
+        self.shutdown()
+        client = getattr(self, "_shared_client", None)
+        close = getattr(client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as e:
+                # Closing is best-effort: older clients may not support it.
+                logger.warning(f"Failed to close HTTP client: {e}")
+
+    @staticmethod
+    def _is_redirect(status) -> bool:
+        """True for any HTTP 3xx redirect (304 is not a redirect)."""
+        try:
+            status = int(status)
+        except (TypeError, ValueError):
+            return False
+        return status in _REDIRECT_STATUSES or (300 <= status < 400 and status != 304)
+
     def _sleep(self, seconds):
         try:
             seconds = float(seconds or 0)
@@ -225,6 +268,16 @@ class TikTokAPI:
                 except Exception:
                     delay = 0
         self._sleep(delay)
+        # The slot was claimed atomically in pause(); re-anchor it to when the
+        # request actually goes out so the next caller measures its gap from
+        # the send time instead of the earlier decision time. Defensive so
+        # injected clients/pacers without commit() keep working unchanged.
+        commit = getattr(client, "commit", None)
+        if callable(commit):
+            try:
+                commit(context)
+            except Exception:
+                pass
 
     @staticmethod
     def _retry_after_header(response):
@@ -476,15 +529,62 @@ class TikTokAPI:
         content = response.text
         return "login-title" not in content
 
-    def is_country_blacklisted(self) -> bool:
-        """
-        Checks if the user is in a blacklisted country that requires login
-        """
-        response = self._get_browser(
-            f"{self.BASE_URL}/live", KIND_NAV, allow_redirects=False
-        )
+    @staticmethod
+    def _redirect_is_gate(target: str) -> bool:
+        """True when a redirect destination is a login/CAPTCHA/region gate."""
+        parsed = urlparse(target)
+        host_parts = re.split(r"[.\-_]", (parsed.hostname or "").lower())
+        path_parts = re.split(r"[/.\-_]+", parsed.path.lower())
+        # ``/@username/live`` is an ordinary profile URL, not a gate even if
+        # the username happens to contain a marker word.
+        path_parts = [part for part in path_parts if part and not part.startswith("@")]
+        if any(part in _GATE_SEGMENTS for part in host_parts + path_parts):
+            return True
+        query = parsed.query.lower()
+        return any(marker in query for marker in _GATE_QUERY_MARKERS)
 
-        return response.status_code == StatusCode.REDIRECT
+    def is_country_blacklisted(self) -> bool:
+        """Check whether the LIVE page is behind a login/CAPTCHA/region gate.
+
+        A bare 3xx is not a block: TikTok routinely normalises ``/live`` to
+        ``/live/`` with a 308. Follow benign same-host redirects and flag only
+        destinations that actually look like a gate, so a harmless
+        normalisation cannot abort a recording run.
+        """
+        return self._is_gated_redirect(f"{self.BASE_URL}/live", 0)
+
+    def _is_gated_redirect(self, url: str, depth: int) -> bool:
+        response = self._get_browser(url, KIND_NAV, allow_redirects=False)
+        if not self._is_redirect(getattr(response, "status_code", None)):
+            return False
+
+        headers = getattr(response, "headers", None) or {}
+        try:
+            location = headers.get("Location") or headers.get("location") or ""
+        except Exception:
+            location = ""
+        if not isinstance(location, str) or not location.strip():
+            # A Location-less 3xx cannot be identified as a gate.
+            return False
+
+        # Relative Locations resolve against the URL that produced them.
+        target = urljoin(url, location.strip())
+        if self._redirect_is_gate(target):
+            return True
+        parsed = urlparse(target)
+        host = (parsed.hostname or "").lower()
+        request_host = (urlparse(url).hostname or "").lower()
+        if (
+            depth >= 3
+            or target == url
+            or "tiktok.com" not in host
+            or host != request_host
+        ):
+            # Off-site, looping or unknown destinations are not a provable
+            # country gate; never abort the run on them.
+            return False
+        # Benign same-host normalisation: judge the destination, not the 3xx.
+        return self._is_gated_redirect(target, depth + 1)
 
     @staticmethod
     def parse_room_streams(data: dict) -> list[dict]:
@@ -537,11 +637,22 @@ class TikTokAPI:
                     add(label, main.get("flv"), "flv", lvl)
                     add(label, main.get("hls") or main.get("m3u8"), "hls", lvl)
 
+            # Iterate every key: TikTok keeps adding quality labels and the
+            # CDN probe tries all of them, so the parser must agree.
             flv_pull = stream_url.get("flv_pull_url") or {}
             if isinstance(flv_pull, dict):
-                for key in ("FULL_HD1", "HD1", "SD2", "SD1"):
-                    add(key, flv_pull.get(key), "flv")
+                for key, url in flv_pull.items():
+                    add(key, url, "flv")
+            elif isinstance(flv_pull, str):
+                add("FLV", flv_pull, "flv")
             add("HLS", stream_url.get("hls_pull_url"), "hls")
+
+            rtmp_pull = stream_url.get("rtmp_pull_url")
+            if isinstance(rtmp_pull, dict):
+                for key, url in rtmp_pull.items():
+                    add(key, url, "rtmp")
+            elif isinstance(rtmp_pull, str):
+                add("RTMP", rtmp_pull, "rtmp")
         except Exception:
             pass
 
@@ -626,9 +737,27 @@ class TikTokAPI:
         if status_code == 4003110:
             # 4003110 can mean a restricted room or a stale room id. The
             # check_alive gate alone is not enough to keep ended streams live.
-            if self._has_playable_stream_from_page(payload):
+            if streams and self._has_playable_stream_from_page(payload):
                 return True, payload, streams
             page_user = owner.get("display_id") or owner.get("unique_id") or user
+            if not streams:
+                # A restricted room often exposes no URLs at all in its payload.
+                # Recover one from the creator's public LIVE page before giving up.
+                if not page_user:
+                    return False, payload, []
+                fallback_url = self._get_stream_url_from_page(page_user)
+                if not fallback_url:
+                    return False, payload, []
+                fmt = "hls" if ".m3u8" in fallback_url.lower() else "flv"
+                streams = [
+                    {
+                        "label": "Live page",
+                        "url": fallback_url,
+                        "format": fmt,
+                        "level": 0,
+                    }
+                ]
+                return True, payload, streams
             page_room_id = self._get_room_id_from_live_page(page_user) if page_user else None
             return bool(page_room_id and str(page_room_id) == str(room_id)), payload, streams
 
@@ -742,16 +871,30 @@ class TikTokAPI:
         content = response.text or ""
         status = response.status_code
 
-        if status == StatusCode.REDIRECT:
+        if self._is_redirect(status):
             location = ""
             try:
-                location = response.headers.get("Location", "")
+                location = response.headers.get("Location", "") or ""
             except Exception:
                 pass
-            if location and "tiktok.com" in location and depth < 5:
-                # vm.tiktok.com and region redirects land on the real profile.
-                return self.get_room_and_user_from_url(location, depth + 1)
-            raise UserLiveError(TikTokError.COUNTRY_BLACKLISTED)
+            if not location or not isinstance(location, str):
+                raise InvalidRedirectError(TikTokError.INVALID_TIKTOK_LIVE_URL)
+            # Location may be relative ("/@user/live") — resolve it against the
+            # URL that produced the redirect, not against the site root.
+            target = urljoin(live_url, location)
+            parsed = urlparse(target)
+            if (
+                parsed.scheme not in ("http", "https")
+                or not parsed.netloc
+                or depth >= 5
+                or target.rstrip("/") == live_url.rstrip("/")
+                or "tiktok.com" not in parsed.netloc.lower()
+            ):
+                # Loop, bad scheme or off-site Location: never label this as a
+                # country block (it is a broken/short link, not a region gate).
+                raise InvalidRedirectError(TikTokError.INVALID_TIKTOK_LIVE_URL)
+            # vm.tiktok.com and region redirects land on the real profile.
+            return self.get_room_and_user_from_url(target, depth + 1)
 
         user = None
         # /live URLs, profile URLs, and URLs with query strings all work.
@@ -764,11 +907,6 @@ class TikTokAPI:
             if match:
                 user = match.group(1).strip("/")
                 break
-
-        if not user and status == StatusCode.MOVED:  # legacy mobile redirect
-            matches = re.findall(r"com/@(.*?)/live", content)
-            if matches:
-                user = matches[0].strip("/")
 
         if not user:
             raise LiveNotFound(TikTokError.INVALID_TIKTOK_LIVE_URL)
