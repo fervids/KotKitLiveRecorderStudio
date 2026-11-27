@@ -142,6 +142,13 @@ _PACING_KEYS = (
 )
 _FINGERPRINT_KEYS = ("fingerprint_profile", "locale", "http2_enabled", "tls_version")
 
+# A quick-add resolves the live status inline, so it must never hang the HTTP
+# worker forever. Network calls already carry timeouts; these are the defensive
+# wall-clock bounds around the synchronous check and any in-flight poll.
+_QUICK_ADD_CHECK_TIMEOUT_S = 60.0
+_QUICK_ADD_CHECK_WAIT_S = 30.0
+_QUICK_ADD_ERROR = "Could not resolve live status right now. Please try again."
+
 _PACER_CACHE: dict = {}
 _PROFILE_CACHE: dict = {}
 _PACING_LOCK = threading.Lock()
@@ -756,7 +763,13 @@ class AppState:
                 if n in self.accounts
             ]
 
-    def add_account(self, username: str) -> dict | None:
+    def _insert_account(self, username: str) -> tuple[dict | None, bool]:
+        """Parse and insert ``username``, returning ``(public, created)``.
+
+        ``created`` is decided under the same lock that performs the insert, so
+        concurrent adds of the same creator cannot both report that they
+        created it (the network work in parse_input happens before the lock).
+        """
         parsed = LiveInfoFetcher.parse_input(username)
         name = parsed["username"]
         if not name and parsed["url"]:
@@ -774,11 +787,11 @@ class AppState:
             except Exception:
                 name = ""
         if not name:
-            return None
+            return None, False
         key = name.lower()
         with self.lock:
             if key in self.accounts:
-                return self.public_account(key)
+                return self.public_account(key), False
             self.accounts[key] = {
                 "username": name,
                 "auto_record": False,
@@ -805,7 +818,107 @@ class AppState:
         self.save()
         self.log("info", f"Added @{name} to the watchlist.")
         self.broadcast("accounts", {"accounts": self.accounts_public()})
-        return self.public_account(key)
+        return self.public_account(key), True
+
+    def add_account(self, username: str) -> dict | None:
+        """Public add API. Returns only the account (as before)."""
+        account, _created = self._insert_account(username)
+        return account
+
+    def _wait_for_check(
+        self, key: str, timeout: float = _QUICK_ADD_CHECK_WAIT_S
+    ) -> bool | None:
+        """Wait (bounded) for an in-flight check of ``key`` to finish.
+
+        Returns ``True`` when a check was observed and then actually completed,
+        ``False`` when nothing was in flight, and ``None`` when the deadline
+        expired while a check was still running. Never holds ``self.lock``
+        while sleeping, so check_account can take it itself.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        waited = False
+        while True:
+            with self.lock:
+                busy = key in self._checking
+            if not busy:
+                return True if waited else False
+            waited = True
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
+
+    def _checked_account(self, username: str) -> dict | None:
+        """Run check_account synchronously, but with a hard wall-clock bound.
+
+        check_account is deliberately run on a daemon worker so a hung
+        third-party call can never hold the HTTP handler open indefinitely.
+        The caller still blocks until the check finishes (or times out), so the
+        result is resolved before it is returned to the UI. Exceptions are
+        re-raised here and handled by quick_add_and_resolve; check_account's own
+        broadcasts (account/stats/log) are left completely untouched.
+
+        ``wait_for_check=True`` makes check_account reuse an already in-flight
+        check (waiting for it to finish) instead of returning a stale guard
+        snapshot or starting a competing network request.
+        """
+        outcome: dict = {}
+
+        def worker():
+            try:
+                outcome["account"] = self.check_account(
+                    username, wait_for_check=True
+                )
+            except Exception as exc:
+                outcome["error"] = exc
+
+        thread = threading.Thread(
+            target=worker, daemon=True, name="quick-add-check"
+        )
+        thread.start()
+        thread.join(max(0.0, _QUICK_ADD_CHECK_TIMEOUT_S))
+        if thread.is_alive():
+            raise TimeoutError("live status check timed out")
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("account")
+
+    def quick_add_and_resolve(self, username: str) -> tuple[dict | None, bool, str | None]:
+        """Add an account and resolve its live status in a single call.
+
+        Returns ``(public_account, added, error)``. ``error`` is ``None`` when
+        the status was resolved and a short, human-readable message when the
+        check failed. Internal exception text/paths are never returned.
+        """
+        # ``created`` is determined under the insert lock, so two simultaneous
+        # adds of the same name cannot both claim to have created the account.
+        account, added = self._insert_account(username)
+        if not account:
+            return None, False, None
+        key = str(account.get("username") or "").lower()
+
+        # check_account runs in wait mode: a scheduled poll or another
+        # simultaneous quick-add that is already resolving this creator is
+        # awaited and its finished snapshot reused. No competing check is
+        # launched, so no extra full-check is counted and the returned payload
+        # always reflects a completed check (or an explicit failure).
+        check_failed = False
+        try:
+            resolved = self._checked_account(account["username"])
+        except Exception:
+            # Raised by check_account (or raised by our timeout guard): the
+            # account is still added, but its status could not be resolved.
+            resolved = None
+            check_failed = True
+        if not resolved:
+            resolved = self.public_account(key) or dict(account)
+
+        result = dict(resolved)
+        if check_failed or str(result.get("error") or ""):
+            # Public payloads can carry raw fetcher/exception text; replace it
+            # with a safe message before handing the account to the UI.
+            result["error"] = _QUICK_ADD_ERROR
+            return result, added, _QUICK_ADD_ERROR
+        return result, added, None
 
     def remove_account(self, name: str):
         key = name.lower()
@@ -857,17 +970,42 @@ class AppState:
         self.broadcast("accounts", {"accounts": self.accounts_public()})
 
     # ------------------------------------------------------------------- check
-    def check_account(self, name: str, respect_schedule: bool = False) -> dict | None:
+    def check_account(
+        self,
+        name: str,
+        respect_schedule: bool = False,
+        wait_for_check: bool = False,
+    ) -> dict | None:
+        """Check a creator's live status.
+
+        When ``wait_for_check`` is set (quick-add mode), an already in-flight
+        check for the same key is awaited and its finished snapshot returned
+        instead of a stale guard snapshot or a competing network request. A
+        no-op never counts as a full check.
+        """
         key = name.lower()
-        with self.lock:
-            acc = self.accounts.get(key)
-            if not acc:
-                return None
-            if respect_schedule and time.time() < self._next_check.get(key, 0):
-                return self.public_account(key)
-            if key in self._checking:
-                return self.public_account(key)
-            self._checking.add(key)
+        while True:
+            if wait_for_check:
+                outcome = self._wait_for_check(key, _QUICK_ADD_CHECK_WAIT_S)
+                if outcome is None:
+                    raise TimeoutError("live status check timed out")
+                if outcome is True:
+                    # A real check finished while we waited: reuse its result.
+                    return self.public_account(key)
+            with self.lock:
+                acc = self.accounts.get(key)
+                if not acc:
+                    return None
+                if respect_schedule and time.time() < self._next_check.get(key, 0):
+                    return self.public_account(key)
+                if key in self._checking:
+                    if wait_for_check:
+                        # A check started between the wait and taking the lock;
+                        # loop so we wait for that one rather than go stale.
+                        continue
+                    return self.public_account(key)
+                self._checking.add(key)
+            break
         # Count only checks that actually perform a network request, so the
         # "Full checks" metric (and the savings estimate) stays honest.
         bump("checks_full")

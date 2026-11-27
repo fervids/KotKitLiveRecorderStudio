@@ -577,6 +577,24 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error("Invalid username")
                 threading.Thread(target=STATE.check_account, args=(acc["username"],), daemon=True).start()
                 return self._json({"account": acc})
+            if path == "/api/accounts/quick-add":
+                # Must be matched before the generic /api/accounts/<name>/<action>
+                # routes at the bottom of this method.
+                data = self._body()
+                username = data.get("username")
+                if not isinstance(username, str) or not username.strip():
+                    return self._error("Username is required")
+                account, added, error = STATE.quick_add_and_resolve(username)
+                if not account:
+                    return self._error("Invalid username")
+                return self._json(
+                    {
+                        "account": account,
+                        "added": bool(added),
+                        "live": bool(account.get("live")),
+                        "error": error,
+                    }
+                )
             if path == "/api/accounts/reorder":
                 data = self._body()
                 STATE.reorder(data.get("order") or [])

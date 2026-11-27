@@ -53,6 +53,10 @@ html, body {
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; border: 0; background: none; }
 svg { stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: #2a2d32; border-radius: 10px; border: 3px solid var(--bg); }
 ::-webkit-scrollbar-thumb:hover { background: #3a3e45; }
@@ -318,6 +322,32 @@ svg { stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round
 .strip-head { display: flex; align-items: center; justify-content: space-between; padding: 0 2px; }
 .strip-head h2 { font-size: 12.5px; margin: 0; font-weight: 600; }
 .strip-actions { display: flex; align-items: center; gap: 10px; }
+
+/* Inline add box — stays available in Multiview where the top bar is hidden. */
+.mv-add {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 4px 0 8px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+}
+.mv-add:hover { background: var(--panel-2); }
+.mv-add:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.mv-add svg { width: 13px; height: 13px; color: var(--faint); flex: 0 0 auto; }
+.mv-add.is-busy svg { color: var(--accent-hover); animation: pulse 1s ease-in-out infinite; }
+.mv-add-input {
+  width: 150px; min-width: 0; height: 100%;
+  border: 0; outline: 0; background: none; color: var(--text); font-size: 11.5px;
+}
+.mv-add-input::placeholder { color: var(--faint); }
+.mv-add-input:disabled { color: var(--muted); }
+.mv-add button {
+  flex: 0 0 auto; height: 22px; padding: 0 9px; border-radius: 6px;
+  background: var(--accent); color: #fff; font-size: 10.5px; font-weight: 600;
+  white-space: nowrap; transition: background .13s ease, opacity .13s ease;
+}
+.mv-add button:hover:not(:disabled) { background: var(--accent-hover); }
+.mv-add button:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; }
+.mv-add button:disabled { opacity: .5; cursor: default; }
 .seg { display: inline-flex; background: #101113; border: 1px solid var(--border); border-radius: 8px; padding: 2px; }
 .seg-btn {
   font-size: 11px; padding: 3px 9px; border-radius: 6px; color: var(--muted);
@@ -427,6 +457,25 @@ body.mv .strip.grid-mode .tile.video { aspect-ratio: auto; min-height: 0; height
 }
 .tile.video .tile-body,
 .tile.video .tile-badge { z-index: 2; pointer-events: none; }
+
+/* Placeholder tiles: resolving or queued accounts never create a player. */
+.tile.video.is-pending,
+.tile.video.is-queued { cursor: default; }
+.tile.video.is-pending { border-color: rgba(94,106,210,.6); }
+.tile.video.is-queued { border-style: dashed; opacity: .78; }
+.tile.video.is-queued .tile-fallback { color: #565c66; }
+.tile.video.is-pending .tile-badge i { background: var(--accent-hover); animation: pulse 1s ease-in-out infinite; }
+.tile.video.is-queued .tile-badge i { background: var(--muted); }
+/* A queued tile that is checking again keeps the accent dot, not the gray one. */
+.tile.video.is-pending.is-queued .tile-badge i { background: var(--accent-hover); }
+.tile.video.is-pending .tile-actions,
+.tile.video.is-queued .tile-actions { opacity: 1; }
+.tile-spinner {
+  position: absolute; top: 50%; left: 50%; z-index: 2;
+  width: 22px; height: 22px; margin: -11px 0 0 -11px;
+  border: 2px solid rgba(255,255,255,.16); border-top-color: var(--accent-hover);
+  border-radius: 50%; animation: spin .75s linear infinite;
+}
 
 /* ------------------------------------------------------------------- rail */
 .sessions-list { display: flex; flex-direction: column; }
@@ -697,10 +746,18 @@ textarea.input { height: auto; min-height: 110px; padding: 9px 10px; resize: ver
   .studio { grid-template-columns: 1fr; }
   .studio-rail { position: static; }
   .stat-grid { grid-template-columns: repeat(2, 1fr); }
+  .mv-add-input { width: 128px; }
 }
 @media (max-width: 900px) {
   .app { grid-template-columns: 68px 1fr; }
   .brand-text, .nav-item span, .engine-meta, .side-foot, .topbar-sub { display: none; }
   .nav-item { justify-content: center; }
   .settings-grid { grid-template-columns: 1fr; }
+  .mv-add-input { width: 108px; }
+}
+@media (max-width: 640px) {
+  .strip-actions { gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .mv-add-input { width: 92px; }
+  body.mv .content { padding: 8px; }
+  body.mv .strip-head { flex-wrap: wrap; }
 }

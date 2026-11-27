@@ -20,6 +20,14 @@ const state = {
   hls: null,
   view: (() => { try { return localStorage.getItem("tk.view") || "hero"; } catch (_) { return "hero"; } })(),
   gridPlayers: {},
+  // Names (lowercased) currently being resolved by quick-add, and accounts
+  // that resolved offline but stay queued in Multiview as placeholder tiles.
+  pendingAdds: new Set(),
+  queuedAdds: new Set(),
+  // In-flight quick-add requests keyed by normalized username. Cancelling a
+  // resolving tile aborts its controller and drops the token so the late
+  // response (or AbortError) can no longer add the account or show a toast.
+  addControllers: new Map(),
   recordingBusy: false,
   audioEnabled: false,
   audioVolume: 1,
@@ -73,6 +81,21 @@ const ago = (ts) => {
 };
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const initial = (name) => (name || "?").replace(/^@/, "").slice(0, 1).toUpperCase();
+// The server keys accounts by lowercase username; keep grid bookkeeping in
+// the same form so a pasted "@Name" and a returned "name" are the same tile.
+const userKey = (name) => String(name ?? "").replace(/^@/, "").trim().toLowerCase();
+const findAccount = (name) => {
+  const key = userKey(name);
+  return state.accounts.find((a) => userKey(a.username) === key) || null;
+};
+function upsertAccount(acc) {
+  if (!acc || !acc.username) return null;
+  const key = userKey(acc.username);
+  const i = state.accounts.findIndex((a) => userKey(a.username) === key);
+  if (i >= 0) state.accounts[i] = acc;
+  else state.accounts.push(acc);
+  return acc;
+}
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {
@@ -542,9 +565,38 @@ function renderStrip() {
 function renderGrid(live) {
   if (!studioVisible()) return;
   const strip = $("#strip");
-  // Viewer counts reorder the live list constantly; only membership changes
-  // should tear down and recreate the tile players.
-  const sig = live.map((a) => a.username).sort().join("|");
+  // A queued tile must still point at a tracked, still-offline account (it may
+  // have gone live or been removed while Multiview was hidden).
+  for (const name of [...state.queuedAdds]) {
+    const acc = findAccount(name);
+    if (!acc || acc.live) state.queuedAdds.delete(name);
+  }
+  // Live feeds, in-flight adds and newly added offline accounts share one
+  // grid. Membership (not viewer counts) decides when players are rebuilt.
+  // Pending and queued accounts are the same placeholder slot: resolving an
+  // add updates just that tile in place instead of restarting every player.
+  const members = [];
+  const seen = new Set();
+  const addMember = (username, acc, player = false) => {
+    const key = userKey(username);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    members.push({ key, username, acc: acc || null, player });
+  };
+  live.forEach((a) => addMember(a.username, a, true));
+  state.pendingAdds.forEach((key) => {
+    const acc = findAccount(key);
+    addMember(acc?.username || key, acc);
+  });
+  state.queuedAdds.forEach((key) => {
+    const acc = findAccount(key);
+    if (acc && !acc.live) addMember(acc.username, acc);
+  });
+
+  // Only a real player <-> placeholder slot change rebuilds the grid. A
+  // pending -> queued transition keeps both the key and the slot kind, so the
+  // existing tile stays put and is settled in place by quickAdd().
+  const sig = members.map((m) => `${m.player ? "player" : "slot"}:${m.key}`).sort().join("|");
   if (sig === gridSignature && strip.querySelector(".tile.video")) {
     updateGridMeta(live);
     applyGridLayout();
@@ -554,20 +606,59 @@ function renderGrid(live) {
   destroyGridPlayers();
   strip.innerHTML = "";
 
-  if (!live.length) {
-    strip.innerHTML = `<div class="strip-empty">No one is live right now. Multiview shows up to 9 live feeds at once.</div>`;
+  if (!members.length) {
+    strip.innerHTML = `<div class="strip-empty">No one is live right now. Add an @username above to check them here — Multiview shows up to 9 live feeds at once.</div>`;
     return;
   }
 
-  live.forEach((acc) => {
+  members.forEach((m) => {
     const el = document.createElement("div");
     el.className = "tile video";
-    el.dataset.user = acc.username;
-    const ambient = acc.cover || acc.avatar || "";
+    el.dataset.user = m.username;
+    const ambient = m.acc?.cover || m.acc?.avatar || "";
     if (ambient) {
       el.style.setProperty("--tile-ambient", `url(${JSON.stringify(ambient)})`);
       el.classList.add("has-ambient");
     }
+
+    if (!m.player) {
+      // Placeholder tiles deliberately have no <video>: only live members
+      // may start a stream player.
+      const pending = state.pendingAdds.has(m.key);
+      el.classList.add(pending ? "is-pending" : "is-queued");
+      el.innerHTML = `
+        ${pending ? '<div class="tile-spinner" aria-hidden="true"></div>' : ""}
+        <div class="tile-fallback">${esc(initial(m.username))}</div>
+        <div class="tile-shade"></div>
+        <div class="tile-badge ${pending ? "pending" : "offline"}"><i></i>${pending ? "RESOLVING…" : "OFFLINE"}</div>
+        <div class="tile-actions">
+          ${pending ? "" : '<button data-check title="Check live status again">Check</button>'}
+          <button data-remove title="${pending ? "Cancel adding this account" : "Remove this account"}">${pending ? "Cancel" : "Remove"}</button>
+        </div>
+        <div class="tile-body">
+          <div class="tile-name">@${esc(m.username)}</div>
+          <div class="tile-meta">${pending ? "Checking TikTok…" : "Added — not live yet"}</div>
+        </div>`;
+      strip.appendChild(el);
+      if (pending) {
+        el.querySelector("[data-remove]").addEventListener("click", (e) => {
+          e.stopPropagation();
+          cancelQuickAdd(m.key);
+        });
+      } else {
+        el.querySelector("[data-check]").addEventListener("click", (e) => {
+          e.stopPropagation();
+          checkQueuedAccount(m.key);
+        });
+        el.querySelector("[data-remove]").addEventListener("click", (e) => {
+          e.stopPropagation();
+          removeQueuedAccount(m.key);
+        });
+      }
+      return;
+    }
+
+    const acc = m.acc;
     el.innerHTML = `
       <video muted playsinline autoplay></video>
       <div class="tile-fallback">${esc(initial(acc.username))}</div>
@@ -1998,6 +2089,209 @@ async function addAccount() {
   }
 }
 $("#addBtn").addEventListener("click", addAccount);
+$("#quickAdd").addEventListener("keydown", (e) => { if (e.key === "Enter") addAccount(); });
+
+function mvAddBusy(busy) {
+  const input = $("#mvAddInput");
+  const btn = $("#mvAddBtn");
+  if (!input || !btn) return;
+  input.disabled = busy;
+  btn.disabled = busy;
+  btn.textContent = busy ? "Adding…" : "Add";
+  $("#mvAdd")?.classList.toggle("is-busy", busy);
+  $("#mvAdd")?.setAttribute("aria-busy", busy ? "true" : "false");
+}
+
+/* Add an account without leaving Multiview. The backend resolves live status
+   synchronously; a placeholder tile appears immediately so the wait is visible. */
+async function quickAdd() {
+  if (!studioVisible()) return;
+  const input = $("#mvAddInput");
+  const btn = $("#mvAddBtn");
+  if (!input || !btn || btn.disabled) return;
+  const raw = (input.value || "").trim();
+  const key = userKey(raw);
+  if (!key) return;
+  if (state.pendingAdds.has(key)) {
+    toast(`@${key} is already being checked…`, "warn");
+    return;
+  }
+  const controller = new AbortController();
+  state.addControllers.set(key, controller);
+  state.pendingAdds.add(key);
+  mvAddBusy(true);
+  renderStrip();
+
+  // Cancel deletes this token and aborts the fetch. Any late response or
+  // AbortError is then ignored: no upsert, no input clearing, no toast.
+  const isCurrent = () => state.addControllers.get(key) === controller;
+  let addedKey = key;
+  try {
+    const res = await api("/api/accounts/quick-add", {
+      method: "POST",
+      body: JSON.stringify({ username: raw }),
+      signal: controller.signal,  // api() forwards fetch options to fetch()
+    });
+    if (!isCurrent()) return;
+    const acc = res?.account || null;
+    addedKey = acc?.username ? userKey(acc.username) : key;
+    if (acc) upsertAccount(acc);
+    input.value = "";  // only clear after the backend accepted the account
+    if (res?.live) {
+      state.queuedAdds.delete(key);
+      state.queuedAdds.delete(addedKey);
+    } else if (acc) {
+      state.queuedAdds.add(addedKey);  // offline, but visible as a queued tile
+    }
+    // Offline resolution keeps the same grid member, so settle the existing
+    // tile instead of rebuilding (which would restart every live player).
+    if (acc && !res?.live) settlePlaceholderTile([key, addedKey], acc.username);
+    renderAccounts();
+    renderWatchlist();
+    renderEngine();
+    const name = `@${acc?.username || key}`;
+    if (res?.live) {
+      toast(`${name} is live — ${res.added ? "added to" : "already in"} Multiview`, "success");
+    } else {
+      const note = res?.error ? ` (${res.error})` : "";
+      toast(`${name} ${res.added ? "added, currently offline" : "already tracked, offline"}${note} — queued in Multiview`, "warn");
+    }
+  } catch (e) {
+    if (!isCurrent()) return;  // an abort is expected after Cancel
+    toast(e.message, "error");
+  } finally {
+    if (!isCurrent()) return;  // a newer add (or Cancel) owns the cleanup now
+    state.addControllers.delete(key);
+    state.pendingAdds.delete(key);
+    state.pendingAdds.delete(addedKey);
+    mvAddBusy(state.addControllers.size > 0);
+    renderStrip();
+    if (studioVisible()) input.focus();
+  }
+}
+
+// Cancel a resolving tile immediately: mark it stale, abort the in-flight
+// request, and remove the placeholder by re-rendering the grid.
+function cancelQuickAdd(key) {
+  const controller = state.addControllers.get(key);
+  state.addControllers.delete(key);
+  if (controller) controller.abort();
+  state.pendingAdds.delete(key);
+  mvAddBusy(state.addControllers.size > 0);
+  renderStrip();
+}
+
+// Turn a "RESOLVING…" placeholder into the queued/offline variant in place,
+// wiring the same Check/Remove handlers as a freshly rendered queued tile.
+function settlePlaceholderTile(keys, username) {
+  const tile = [...new Set(keys.filter(Boolean))]
+    .map((k) => $(`.tile.video.is-pending[data-user="${CSS.escape(k)}"]`))
+    .find(Boolean);
+  if (!tile) return;
+  tile.classList.remove("is-pending");
+  tile.classList.add("is-queued");
+  if (username) tile.dataset.user = username;
+  tile.querySelector(".tile-spinner")?.remove();
+  const badge = tile.querySelector(".tile-badge");
+  if (badge) {
+    badge.classList.remove("pending");
+    badge.classList.add("offline");
+    badge.innerHTML = "<i></i>OFFLINE";
+  }
+  const meta = tile.querySelector(".tile-meta");
+  if (meta) meta.textContent = "Added — not live yet";
+  const actions = tile.querySelector(".tile-actions");
+  if (actions) {
+    const key = userKey(username) || keys[0];
+    actions.innerHTML =
+      '<button data-check title="Check live status again">Check</button>' +
+      '<button data-remove title="Remove this account">Remove</button>';
+    actions.querySelector("[data-check]").addEventListener("click", (e) => {
+      e.stopPropagation();
+      checkQueuedAccount(key);
+    });
+    actions.querySelector("[data-remove]").addEventListener("click", (e) => {
+      e.stopPropagation();
+      removeQueuedAccount(key);
+    });
+  }
+}
+
+$("#mvAddBtn").addEventListener("click", quickAdd);
+$("#mvAddInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); quickAdd(); }
+});
+
+async function checkQueuedAccount(key) {
+  const acc = findAccount(key);
+  if (!acc) return;
+  // Update this tile in place: a retry must not tear down the other live
+  // players in the grid.
+  const tile = $(`.tile.video.is-queued[data-user="${CSS.escape(acc.username)}"]`);
+  if (!tile || tile.classList.contains("is-pending")) return;
+  const badge = tile.querySelector(".tile-badge");
+  const meta = tile.querySelector(".tile-meta");
+  tile.classList.add("is-pending");
+  tile.insertAdjacentHTML("beforeend", '<div class="tile-spinner" aria-hidden="true"></div>');
+  if (badge) badge.innerHTML = "<i></i>CHECKING…";
+  if (meta) meta.textContent = "Checking TikTok…";
+  tile.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+  toast(`Checking @${acc.username}…`);
+  try {
+    const res = await api(`/api/accounts/${encodeURIComponent(acc.username)}/check`, { method: "POST" });
+    const fresh = res?.account || null;
+    if (fresh) upsertAccount(fresh);
+    const live = fresh ? !!fresh.live : !!res?.live;
+    if (live) {
+      state.queuedAdds.delete(key);
+      toast(`@${acc.username} is live — added to Multiview`, "success");
+    } else {
+      toast(`@${acc.username} is still offline`, "warn");
+    }
+    renderAccounts();
+    renderWatchlist();
+    renderEngine();
+  } catch (e) {
+    toast(e.message, "error");
+  } finally {
+    if (tile.isConnected) {
+      tile.classList.remove("is-pending");
+      tile.querySelector(".tile-spinner")?.remove();
+      if (badge) badge.innerHTML = "<i></i>OFFLINE";
+      if (meta) meta.textContent = "Added — not live yet";
+      tile.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+    }
+    renderStrip();  // only rebuilds when membership actually changed
+  }
+}
+
+async function removeQueuedAccount(key) {
+  state.pendingAdds.delete(key);
+  state.queuedAdds.delete(key);
+  renderStrip();  // optimistic: the tile disappears immediately
+  const acc = findAccount(key);
+  if (!acc) return;
+  try {
+    await api(`/api/accounts/${encodeURIComponent(acc.username)}`, { method: "DELETE" });
+  } catch (e) {
+    state.queuedAdds.add(key);
+    renderStrip();
+    toast(e.message, "error");
+    return;
+  }
+  state.accounts = state.accounts.filter((a) => userKey(a.username) !== key);
+  if (state.hero && userKey(state.hero.username) === key) {
+    destroyPlayer();
+    state.hero = null;
+    renderHero();
+  }
+  renderAccounts();
+  renderWatchlist();
+  renderEngine();
+  renderStrip();
+  toast(`Removed @${acc.username}`);
+}
+
 $("#cookieAdd").addEventListener("click", async () => {
   const name = ($("#cookieName").value || "").trim();
   const raw = ($("#cookieJson").value || "").trim();
@@ -2016,7 +2310,6 @@ $("#cookieAdd").addEventListener("click", async () => {
     toast(`Profile "${name}" added`, "success");
   } catch (e) { toast(e.message, "error"); }
 });
-$("#quickAdd").addEventListener("keydown", (e) => { if (e.key === "Enter") addAccount(); });
 
 $("#heroRecord").addEventListener("click", () => {
   const acc = currentHero();
@@ -2281,7 +2574,9 @@ document.addEventListener("keydown", (e) => {
   if ($("#playerModal").classList.contains("open")) return;
   if (e.key === "/" && document.activeElement?.tagName !== "INPUT") {
     e.preventDefault();
-    $("#quickAdd").focus();
+    // In Multiview the top bar is hidden, so focus the inline add box.
+    const target = state.view === "grid" ? $("#mvAddInput") : $("#quickAdd");
+    if (target) target.focus();
   }
   if (e.key === "Escape") {
     document.activeElement?.blur();

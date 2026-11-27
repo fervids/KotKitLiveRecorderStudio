@@ -148,6 +148,12 @@
               <h2>Live now</h2>
               <div class="strip-actions">
                 <span class="muted" id="stripCount">0 accounts</span>
+                <div class="mv-add" id="mvAdd" role="group" aria-label="Add an account to Multiview">
+                  <label class="sr-only" for="mvAddInput">TikTok username to add in Multiview</label>
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.4"/><path d="M9 6.4v5.2M6.4 9h5.2"/><path d="m13 13 4 4"/></svg>
+                  <input id="mvAddInput" type="text" placeholder="Add @username…" title="Add an account and check it here" aria-label="TikTok username to add in Multiview" spellcheck="false" autocomplete="off" />
+                  <button type="button" id="mvAddBtn" title="Add account and check live status" aria-label="Add account and check live status">Add</button>
+                </div>
                 <div class="seg" id="viewSeg">
                   <button class="seg-btn active" data-view="hero">Hero</button>
                   <button class="seg-btn" data-view="grid">Multiview</button>
