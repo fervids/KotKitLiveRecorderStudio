@@ -95,6 +95,125 @@ def _safe_user_component(user) -> str:
 # value a 24-bit FLV data-size field can hold, or malformed tags slip through.
 _MAX_TAG_DATA_SIZE = 8 * 1024 * 1024
 
+# Consecutive transport failures tolerated on one CDN before rotating to the
+# next candidate. A successful chunk resets the counter.
+_MAX_NETWORK_RETRIES = 5
+
+# Text carried by wrapped TLS failures whose original exception type is often
+# lost by the time it reaches the recorder (e.g. urllib3 ProtocolError).
+_TLS_TEXT_MARKERS = (
+    "ssl", "tls", "decryption failed", "bad record mac", "handshake",
+    "certificate verify", "unknown protocol", "wrong version number",
+    "record layer", "unexpected eof", "eof occurred in violation",
+)
+_CONNECTION_TEXT_MARKERS = (
+    "connection reset", "connection aborted", "connection refused",
+    "broken pipe", "network is unreachable", "host is unreachable",
+)
+_NETWORK_NAME_MARKERS = (
+    "SSLError", "ProtocolError", "ReadTimeout", "MaxRetryError",
+    "ChunkedEncoding", "ConnectionError", "IncompleteRead",
+    "RemoteDisconnected", "BadStatusLine", "TimeoutError",
+)
+
+
+def _network_error_types() -> tuple[type[BaseException], ...]:
+    """Collect known transport exception types without import-time coupling.
+
+    requests / urllib3 are optional at import time: a partial installation must
+    not stop the recorder module from loading. Failures here are best-effort;
+    the name and message checks in ``_is_retryable_network_error`` still work.
+    """
+    collected: list[type[BaseException]] = []
+
+    def add_module(module_name: str, names: tuple[str, ...]):
+        try:
+            module = __import__(module_name, fromlist=list(names))
+        except Exception:
+            return
+        for name in names:
+            cls = getattr(module, name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                collected.append(cls)
+
+    try:
+        import http.client as _http_client
+        collected.append(_http_client.HTTPException)
+    except Exception:
+        pass
+    try:
+        import ssl as _ssl
+        collected.append(_ssl.SSLError)
+    except Exception:
+        pass
+    collected.extend((ConnectionError, TimeoutError))
+    add_module(
+        "requests.exceptions",
+        ("RequestException", "ConnectionError", "Timeout", "SSLError",
+         "ProxyError", "ChunkedEncodingError", "ContentDecodingError"),
+    )
+    add_module(
+        "urllib3.exceptions",
+        ("HTTPError", "ProtocolError", "ReadTimeoutError",
+         "ConnectTimeoutError", "MaxRetryError", "NewConnectionError",
+         "TimeoutError"),
+    )
+    unique: list[type[BaseException]] = []
+    for cls in collected:
+        if cls not in unique:
+            unique.append(cls)
+    return tuple(unique)
+
+
+def _exception_chain(ex):
+    """Yield an exception and its bounded __cause__/__context__ ancestors."""
+    seen = set()
+    current = ex
+    for _ in range(12):
+        if current is None or id(current) in seen:
+            return
+        seen.add(id(current))
+        yield current
+        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+
+
+def _is_ssl_error(ex) -> bool:
+    """True when the exception (or its chain) is a TLS/SSL failure."""
+    try:
+        import ssl as _ssl
+    except Exception:
+        _ssl = None
+    for item in _exception_chain(ex):
+        if _ssl is not None and isinstance(item, _ssl.SSLError):
+            return True
+        name = type(item).__name__.lower()
+        if "ssl" in name or "tls" in name:
+            return True
+    return False
+
+
+def _is_retryable_network_error(ex) -> bool:
+    """True for transient transport/TLS failures that warrant a reconnect.
+
+    Deliberately broad on the *chain* (urllib3 wraps raw ssl errors) but narrow
+    on plain text: only OSError-like failures with connection/TLS text qualify,
+    so a genuine application error with the word "ssl" stays fatal.
+    """
+    if ex is None:
+        return False
+    types = _network_error_types()
+    for item in _exception_chain(ex):
+        if any(isinstance(item, cls) for cls in types):
+            return True
+        name = type(item).__name__
+        if any(marker in name for marker in _NETWORK_NAME_MARKERS):
+            return True
+        if isinstance(item, OSError):
+            text = str(item).lower()
+            if any(marker in text for marker in _TLS_TEXT_MARKERS + _CONNECTION_TEXT_MARKERS):
+                return True
+    return False
+
 
 class FlvTimestampNormalizer:
     """Splice FLV reconnects onto one continuous timeline.
@@ -773,6 +892,11 @@ class RecordingJob:
             bytes_written = 0
             # Per-CDN timer, used only for stall detection.
             last_chunk_ts = time.time()
+            # Bounded transport retry budget for this CDN. A CDN that yields a
+            # chunk and then fails on every reconnect must still rotate, so the
+            # budget is per-CDN rather than reset by individual chunks.
+            network_retries = 0
+            retry_cap_hit = False
             stop_this = False
             stream_ended = False
 
@@ -806,6 +930,51 @@ class RecordingJob:
                             self.stats.message = "Stopped: low disk space"
                             self.stop_event.set()
                             return True
+
+                        def _handle_network_error(ex) -> None:
+                            """Retry a transient transport/TLS failure in place.
+
+                            ``stop_this`` ends this CDN (never aborts the job),
+                            and the cap guarantees a bounded number of retries.
+                            Details stay out of user-facing logs: raw TLS error
+                            strings can contain certificate/record hex.
+                            """
+                            nonlocal network_retries, retry_cap_hit, stop_this
+                            network_retries += 1
+                            label = ("TLS connection interrupted" if _is_ssl_error(ex)
+                                     else "Network hiccup")
+                            self._emit(
+                                "debug",
+                                message=f"{type(ex).__name__}: {str(ex)[:160]}",
+                            )
+                            if network_retries >= _MAX_NETWORK_RETRIES:
+                                self._emit(
+                                    "log",
+                                    message=(
+                                        f"{label} {network_retries} times — "
+                                        "trying next stream…"
+                                    ),
+                                )
+                                # Accumulated retries can exceed min_stream_bytes
+                                # even though the CDN never delivered a healthy
+                                # stream. Mark the cap so the outer loop rotates
+                                # instead of finalizing this partial capture.
+                                retry_cap_hit = True
+                                stop_this = True
+                                return
+                            self._emit(
+                                "log",
+                                message=(
+                                    f"{label} — reconnecting… "
+                                    f"({network_retries}/{_MAX_NETWORK_RETRIES})"
+                                ),
+                            )
+                            if time.time() - last_chunk_ts >= self.stall_timeout:
+                                self._emit("log", message="Stream stalled — trying next stream…")
+                                stop_this = True
+                                return
+                            if self._wait_jittered(2.0, spread=0.5, low=0.75):
+                                stop_this = True
 
                         while not self.stop_event.is_set() and not stop_this:
                             try:
@@ -861,30 +1030,18 @@ class RecordingJob:
                                     stop_this = True
                                 if stream_ended or stop_this:
                                     break
-                            except ConnectionError:
-                                self._emit("log", message="Connection hiccup — retrying shortly…")
-                                if time.time() - last_chunk_ts >= self.stall_timeout:
-                                    self._emit("log", message="Stream stalled — trying next stream…")
-                                    stop_this = True
-                                    break
-                                if self._wait_jittered(2.0, spread=0.5, low=0.75):
-                                    stop_this = True
-                                    break
-                            except Exception as ex:
-                                # requests / http errors are retried; anything
-                                # else is fatal and reported truthfully below.
-                                name = type(ex).__name__
-                                if "Request" in name or "HTTP" in name or "Chunk" in name or "Connect" in name:
-                                    self._emit("log", message=f"Network hiccup ({ex}) — retrying shortly…")
-                                    if time.time() - last_chunk_ts >= self.stall_timeout:
-                                        self._emit("log", message="Stream stalled — trying next stream…")
-                                        stop_this = True
-                                        break
-                                    if self._wait_jittered(2.0, spread=0.5, low=0.75):
-                                        stop_this = True
-                                        break
-                                else:
+                            except ConnectionError as ex:
+                                if not _is_retryable_network_error(ex):
                                     raise
+                                _handle_network_error(ex)
+                            except Exception as ex:
+                                # TLS/SSL, urllib3 and http.client failures are
+                                # transient transport errors, not recording
+                                # bugs. Only genuinely non-network errors stay
+                                # fatal and are reported truthfully below.
+                                if not _is_retryable_network_error(ex):
+                                    raise
+                                _handle_network_error(ex)
                     finally:
                         # Always persist buffered bytes, including when the loop
                         # exits via an exception. Skipping this used to lose up
@@ -971,6 +1128,11 @@ class RecordingJob:
                 self._emit("log", message=f"Recording stopped: {Path(output).name}")
                 break
 
+            if retry_cap_hit:
+                # A CDN that exhausted its transport retry budget is not a
+                # successful capture, regardless of how many bytes its failed
+                # reconnects accumulated. Never convert/finalize it here.
+                continue
             if bytes_written >= min_stream_bytes:
                 break
             self._emit("log", message=f"Stream {index} returned only {bytes_written} bytes — trying next…")

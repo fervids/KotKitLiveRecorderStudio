@@ -65,5 +65,6 @@ tests/test_state.py
 tests/test_stats_and_limits.py
 tests/test_storage.py
 tests/test_tiktok_api.py
+tests/test_tls_recovery_regressions.py
 tests/test_video_editor.py
 tests/test_video_editor_api.py

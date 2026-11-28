@@ -1,12 +1,18 @@
 """Tests for the consolidated live-resolution path in core.tiktok_api."""
+import http.client
 import json
+import ssl
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import requests
+import urllib3.exceptions as urllib3_exceptions
+
 from tests._path import *  # noqa: F401,F403  (adds src/ to sys.path)
 from core import tiktok_api as api_mod
 from core.tiktok_api import TikTokAPI
+from http_utils.http_client import is_transient_transport_error
 from utils import request_metrics
 
 
@@ -228,6 +234,182 @@ class ConfigurableTimeoutTests(unittest.TestCase):
         api, client = self._api((0, -5))
         self.assertEqual(client.kwargs["default_timeout"], (10.0, 30.0))
         self.assertEqual(api.stream_timeout, (10.0, 30.0))
+
+
+def _ssl_error():
+    return ssl.SSLError(
+        "[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC] "
+        "decryption failed or bad record mac (_ssl.c:2580)"
+    )
+
+
+def _wrapped_protocol_error():
+    """urllib3 protocol error chained from an SSL record failure."""
+    try:
+        raise _ssl_error()
+    except ssl.SSLError as cause:
+        error = urllib3_exceptions.ProtocolError("connection broken mid-stream")
+        error.__cause__ = cause
+        return error
+
+
+class TransportClassifierTests(unittest.TestCase):
+    def test_classifies_tls_transport_errors_and_chained_causes(self):
+        cases = (
+            _ssl_error(),
+            urllib3_exceptions.ProtocolError("bad"),
+            urllib3_exceptions.ReadTimeoutError(None, "/flv", "timeout"),
+            urllib3_exceptions.MaxRetryError(None, "/flv", "too many"),
+            http.client.RemoteDisconnected(),
+            requests.exceptions.ConnectionError("reset"),
+        )
+        for error in cases:
+            with self.subTest(error=type(error).__name__):
+                self.assertTrue(is_transient_transport_error(error))
+        self.assertTrue(is_transient_transport_error(_wrapped_protocol_error()))
+
+    def test_does_not_classify_disk_or_configuration_errors(self):
+        cases = (OSError("disk full"), ValueError("bad"), requests.exceptions.InvalidURL("nope"), None)
+        for error in cases:
+            with self.subTest(error=error):
+                self.assertFalse(is_transient_transport_error(error))
+
+
+class _TlsTestStream:
+    def __init__(self, chunks=(), failure=None, fail_after=0):
+        self.chunks = list(chunks)
+        self.failure = failure
+        self.fail_after = fail_after
+        self.closed = False
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, chunk_size):
+        for index, chunk in enumerate(self.chunks):
+            if self.failure is not None and index == self.fail_after:
+                raise self.failure
+            yield chunk
+        if self.failure is not None and self.fail_after >= len(self.chunks):
+            raise self.failure
+
+    def close(self):
+        self.closed = True
+
+
+class _TlsTestClient:
+    def __init__(self, failures, stream):
+        self.failures = list(failures)
+        self.stream = stream
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append(kwargs)
+        if self.failures:
+            raise self.failures.pop(0)
+        return self.stream
+
+
+class _SharedClientStub:
+    def __init__(self, stream_client):
+        self.req = SimpleNamespace()
+        self.req_stream = stream_client
+        self.req_third_party = SimpleNamespace()
+        self.headers = {}
+        self.invalidate_calls = 0
+
+    def invalidate_sessions(self):
+        self.invalidate_calls += 1
+
+
+class DownloadTlsRecoveryTests(unittest.TestCase):
+    def _api(self, failures, stream=None):
+        api = TikTokAPI(proxy=None, cookies=None, use_tikrec=False)
+        real_client = api._shared_client
+        self.addCleanup(real_client.close)
+        stream = stream if stream is not None else _TlsTestStream([b"a", b"b"])
+        client = _TlsTestClient(failures, stream)
+        shared = _SharedClientStub(client)
+        api._shared_client = shared
+        api._http_client_stream = client
+        sleeps = []
+        api._sleep = sleeps.append
+        return api, client, shared, sleeps, stream
+
+    def test_tls_failure_before_first_byte_is_retried_without_duplication(self):
+        api, client, shared, sleeps, stream = self._api(
+            [_ssl_error(), _wrapped_protocol_error()]
+        )
+        self.assertEqual(
+            list(api.download_live_stream("https://cdn.example/flv")),
+            [b"a", b"b"],
+        )
+        self.assertEqual(len(client.calls), 3)
+        self.assertEqual(shared.invalidate_calls, 2)
+        self.assertEqual(len(sleeps), 2)
+        self.assertTrue(all(0.25 <= delay <= 1.25 for delay in sleeps), sleeps)
+        self.assertTrue(stream.closed)
+
+    def test_clean_reraise_after_cap_without_extra_requests(self):
+        api, client, shared, sleeps, _stream = self._api([_ssl_error()] * 5)
+        with self.assertRaises(ssl.SSLError):
+            list(api.download_live_stream("https://cdn.example/flv"))
+        self.assertEqual(len(client.calls), 3)  # cap = 2 retries
+        self.assertEqual(shared.invalidate_calls, 2)
+        self.assertEqual(len(sleeps), 2)
+
+    def test_mid_stream_failure_is_not_retried(self):
+        stream = _TlsTestStream([b"a"], failure=_ssl_error(), fail_after=1)
+        api, client, shared, sleeps, _ = self._api([], stream)
+        generator = api.download_live_stream("https://cdn.example/flv")
+        self.assertEqual(next(generator), b"a")
+        with self.assertRaises(ssl.SSLError):
+            next(generator)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_consumer_disk_error_is_not_swallowed(self):
+        api, client, shared, sleeps, _ = self._api([])
+        generator = api.download_live_stream("https://cdn.example/flv")
+        self.assertEqual(next(generator), b"a")
+        with self.assertRaisesRegex(OSError, "disk"):
+            generator.throw(OSError("disk full"))
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_first_party_tls_error_refreshes_session_without_extra_request(self):
+        api, _client, shared, _sleeps, _ = self._api([])
+        api._wait_for_gap = lambda context="api": None
+        request_urls = []
+
+        class FailingClient:
+            def get(self, url, **kwargs):
+                request_urls.append(url)
+                raise _wrapped_protocol_error()
+
+        api.http_client = FailingClient()
+        with self.assertRaises(urllib3_exceptions.ProtocolError):
+            api._get_browser("https://www.tiktok.com/api/test")
+        self.assertEqual(len(request_urls), 1)  # no retry on the API path
+        self.assertEqual(shared.invalidate_calls, 1)
+
+        # Retry-After behaviour is unchanged by TLS recovery wiring.
+        responses = iter(
+            [
+                SimpleNamespace(status_code=429, headers={"Retry-After": "5"}, text=""),
+                SimpleNamespace(status_code=200, headers={}, text="ok"),
+            ]
+        )
+        api.http_client = SimpleNamespace(get=lambda url, **kw: next(responses))
+        api.pacer = SimpleNamespace(
+            retry_delay=lambda status, headers, attempt: 5.0,
+            record_outcome=lambda *args, **kwargs: None,
+        )
+        delays = []
+        api._sleep = delays.append
+        result = api._get_browser("https://www.tiktok.com/api/rate-limited")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(delays, [5.0])
 
 
 if __name__ == "__main__":

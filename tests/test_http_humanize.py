@@ -701,5 +701,35 @@ class LazyP95Tests(ContractTestCase):
         self.assertGreaterEqual(pacer.adaptive_factor(), 1.0)
 
 
+class SessionRecoveryTests(ContractTestCase):
+    def test_invalidate_sessions_rebuilds_without_reprobing_or_losing_identity(self):
+        client = _fake_client(self)
+        old_req = client.req
+        old_stream = client.req_stream
+        pacer, profile = client.pacer, client.profile
+        with patch.object(
+            hc.HttpClient, "_probe_proxy", side_effect=AssertionError("proxy probed on recovery")
+        ):
+            client.invalidate_sessions()
+        self.assertIsNot(client.req, old_req)
+        self.assertIsNot(client.req_stream, old_stream)
+        self.assertIs(client.pacer, pacer)
+        self.assertIs(client.profile, profile)
+        self.assertIs(client.cookies, FAKE_COOKIES)
+        self.assertEqual(client.default_timeout, (10, 30))
+
+    def test_invalidate_sessions_reuses_cached_proxy_decision(self):
+        client = _fake_client(self)
+        proxy = "http://user:secret@proxy.example:8080"
+        client.proxy = proxy
+        with patch.dict(hc._PROXY_RESULTS, {proxy: (True, 0.0)}, clear=True), patch.object(
+            hc.HttpClient, "_probe_proxy", side_effect=AssertionError("proxy probed on recovery")
+        ):
+            client.invalidate_sessions()
+        self.assertEqual(client.req.proxies.get("http"), proxy)
+        self.assertEqual(client.req_stream.proxies.get("https"), proxy)
+        self.assertEqual(client.req_third_party.proxies.get("https"), proxy)
+
+
 if __name__ == "__main__":
     unittest.main()

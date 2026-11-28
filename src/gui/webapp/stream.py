@@ -15,6 +15,7 @@ import importlib
 import ipaddress
 import re
 import socket
+import ssl
 import threading
 import time
 from collections import OrderedDict
@@ -86,6 +87,94 @@ _FLV_TIMEOUT = (10, 30)
 _PLAYLIST_TIMEOUT = 15
 _COOKIE_DOMAIN = ".tiktok.com"
 _MAX_REDIRECTS = 3
+# Bounded retry policy for transport-level TLS failures. These are blips, not
+# a dead stream: retry a few times with exponential backoff, then give up so a
+# broken CDN cannot hold a preview handler in a tight loop forever.
+_TLS_MAX_FAILURES = 3
+_TLS_RETRY_DELAY = 0.8
+_TLS_MAX_DELAY = 3.0
+_TLS_MARKERS = (
+    "ssl:",
+    "tls",
+    "decryption failed or bad record mac",
+    "bad record mac",
+    "certificate verify failed",
+    "handshake failure",
+    "unknown protocol",
+    "sslv3 alert",
+    "tlsv1 alert",
+    "ssl_connect",
+    "curlerror(35",
+    "curlerror(51",
+    "curlerror(58",
+    "curlerror(60",
+    "curlerror(77",
+)
+
+
+def _is_ssl_error(exc: BaseException | None) -> bool:
+    """True for SSL/TLS transport failures from requests/curl_cffi/urllib3.
+
+    These must be treated as retryable *upstream* errors: never as a client
+    disconnect (the write callback has its own, separate client-gone path).
+    A classifier from ``http_utils.http_client`` is honoured if one is
+    available, with this local implementation as the fallback.
+    """
+    if exc is None:
+        return False
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLError):
+            return True
+        name = type(current).__name__.lower()
+        if "sslerror" in name or "ssl" in name and "error" in name:
+            return True
+        text = str(current).lower()
+        if any(marker in text for marker in _TLS_MARKERS):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _stopped(should_stop) -> bool:
+    """Accept a ``threading.Event``, a callable, or ``None``."""
+    if should_stop is None:
+        return False
+    if isinstance(should_stop, threading.Event):
+        return should_stop.is_set()
+    try:
+        return bool(should_stop())
+    except Exception:
+        return True
+
+
+def _wait_for_retry(should_stop, delay: float) -> bool:
+    """Cancellable backoff. Returns False if the client stopped waiting."""
+    waited = 0.0
+    while waited < delay:
+        if _stopped(should_stop):
+            return False
+        time.sleep(0.1)
+        waited += 0.1
+    return not _stopped(should_stop)
+
+
+def _retry_delay_for(failure: int) -> float:
+    """Exponential backoff capped at :data:`_TLS_MAX_DELAY`."""
+    return min(_TLS_RETRY_DELAY * (2 ** max(0, failure - 1)), _TLS_MAX_DELAY)
+
+
+def _close_response(response) -> None:
+    if response is None:
+        return
+    close = getattr(response, "close", None)
+    if close:
+        try:
+            close()
+        except Exception:
+            pass
 
 
 def _unsafe_address(ip) -> bool:
@@ -349,8 +438,10 @@ def pipe_flv(
     the upstream transparently on the *same* HTTP response, keeping one
     normalizer (hence one continuous timestamp timeline) across all attempts.
     Consecutive empty attempts are capped so an offline account cannot keep a
-    retry loop alive forever. A client write error always propagates so the
-    handler can tear the connection down.
+    retry loop alive forever. SSL/TLS transport errors are classified as
+    retryable *upstream* failures (never as a client hangup) and retried with
+    bounded exponential backoff; ``should_stop`` cancels the backoff. A client
+    write error always propagates so the handler can tear the connection down.
     """
     from gui.recorder_service import FlvTimestampNormalizer
 
@@ -358,9 +449,10 @@ def pipe_flv(
 
     def emit(data: bytes):
         # *Any* failure delivering bytes means the browser is gone (closed
-        # socket, aborted request, torn-down handler).  Treat it as fatal for
-        # this stream: an upstream retry on a dead client would loop forever
-        # and waste CDN requests.
+        # socket, aborted request, torn-down handler). Treat it as fatal for
+        # this stream: an upstream retry on a dead client would loop forever.
+        # This is the ONLY path that sets client_gone: a TLS failure from the
+        # CDN is an upstream error and must never be treated as a hangup.
         nonlocal client_gone
         try:
             write(data)
@@ -369,14 +461,19 @@ def pipe_flv(
             raise
 
     s = _session(cookies, device_id, proxy)
+    # One normalizer for the whole response: retries (including TLS
+    # reconnects) keep timestamps, splices and partial-tag state, so the
+    # browser sees one continuous timeline and no replayed bytes.
     normalizer = FlvTimestampNormalizer(on_splice=on_splice) if normalize else None
     failures = 0
+    tls_failures = 0
     while True:
-        if should_stop and should_stop():
+        if _stopped(should_stop):
             return
         got_bytes = False
         tags_before = normalizer.tag_count if normalizer else 0
         response = None
+        tls_error = False
         try:
             response = _safe_get(
                 s,
@@ -388,13 +485,17 @@ def pipe_flv(
             response.raise_for_status()
             chunks = response.iter_content(chunk_size=64 * 1024)
             while True:
-                if should_stop and should_stop():
+                if _stopped(should_stop):
                     return
                 try:
                     chunk = next(chunks)
                 except StopIteration:
                     break
-                except Exception:  # upstream dropped mid-stream: reconnect
+                except Exception as exc:
+                    # A TLS alert mid-stream is an upstream blip, not a clean
+                    # EOF: retry on the same normalizer below.
+                    if _is_ssl_error(exc):
+                        tls_error = True
                     break
                 if not chunk:
                     continue
@@ -406,52 +507,100 @@ def pipe_flv(
                 tail = normalizer.finish()
                 if tail:
                     emit(tail)
-        except Exception:
+        except Exception as exc:
             if client_gone:
                 raise
-            # upstream/connect failure: handled by the retry logic below
+            # Upstream connect/HTTP/read failure. Raw TLS text is never sent
+            # to the browser; only the bounded retry counters are updated.
+            if _is_ssl_error(exc):
+                tls_error = True
         finally:
-            if response is not None:
-                try:
-                    close = getattr(response, "close", None)
-                    if close:
-                        close()
-                except Exception:
-                    pass
+            _close_response(response)
 
-        if not reconnect or (should_stop and should_stop()):
-            return
         # Bytes without a new tag (e.g. an FLV header from a stream that has
         # already ended) are not progress: don't spin forever on them.
         progressed = (normalizer.tag_count > tags_before) if normalizer else got_bytes
-        if progressed:
+        if tls_error:
+            # Consecutive TLS failures are capped even when a few tags were
+            # emitted before the alert. A clean attempt resets this counter.
+            tls_failures += 1
+            if tls_failures >= max(1, max_failures):
+                return
+            delay = _retry_delay_for(tls_failures)
+        elif progressed:
             failures = 0
+            tls_failures = 0
             delay = retry_delay
         else:
             failures += 1
+            tls_failures = 0
             if failures >= max(1, max_failures):
                 return
             delay = min(retry_delay * (2 ** (failures - 1)), 3.0)
-        # Wait in small slices so a client disconnect stops the retry promptly.
-        waited = 0.0
-        while waited < delay:
-            if should_stop and should_stop():
-                return
-            time.sleep(0.1)
-            waited += 0.1
+
+        # TLS blips are retried even when the caller did not request CDN-EOF
+        # reconnects; ordinary clean EOFs keep the previous behaviour.
+        if not (reconnect or tls_error):
+            return
+        # Cancellable backoff in small slices so a disconnect stops promptly.
+        if not _wait_for_retry(should_stop, delay):
+            return
 
 
 # ---------------------------------------------------------------- HLS proxy
-def fetch_playlist(url: str, name: str, q: int, cookies=None, device_id=None, proxy=None) -> str:
+def fetch_playlist(
+    url: str,
+    name: str,
+    q: int,
+    cookies=None,
+    device_id=None,
+    proxy=None,
+    should_stop=None,
+    max_failures: int = 3,
+    retry_delay: float = 0.8,
+) -> str:
+    """Fetch and rewrite one HLS playlist.
+
+    SSL/TLS transport failures are retried a bounded number of times with
+    cancellable backoff. ``should_stop`` (Event or callable) is checked before
+    each attempt and during the backoff. The final error raised to the HTTP
+    handler is generic — raw TLS details never reach the browser.
+    """
     s = _session(cookies, device_id, proxy)
-    r = _safe_get(
-        s,
-        url,
-        timeout=_PLAYLIST_TIMEOUT,
-        headers=_request_headers(url, device_id),
-    )
-    r.raise_for_status()
-    text = r.text
+    failures = 0
+    r = None
+    while True:
+        if _stopped(should_stop):
+            raise RuntimeError("Playlist fetch cancelled") from None
+        try:
+            r = _safe_get(
+                s,
+                url,
+                timeout=_PLAYLIST_TIMEOUT,
+                headers=_request_headers(url, device_id),
+            )
+            r.raise_for_status()
+            break
+        except Exception as exc:
+            _close_response(r)
+            r = None
+            if not _is_ssl_error(exc):
+                raise
+            failures += 1
+            if failures >= max(1, max_failures):
+                raise RuntimeError(
+                    "Playlist unavailable after repeated TLS failures"
+                ) from None
+            delay = min(
+                retry_delay * (2 ** (failures - 1)), _TLS_MAX_DELAY
+            )
+            if not _wait_for_retry(should_stop, delay):
+                raise RuntimeError("Playlist fetch cancelled") from None
+
+    try:
+        text = r.text
+    finally:
+        _close_response(r)
 
     def proxied(target: str) -> str:
         absolute = urljoin(url, target)
@@ -483,77 +632,72 @@ def pipe_asset(
     device_id=None,
     should_stop=None,
     proxy=None,
+    max_failures: int = 3,
+    retry_delay: float = 0.8,
 ) -> None:
     """Proxy one HLS asset (segment/key/init) to ``write(bytes)``.
 
     ``should_stop`` may be a :class:`threading.Event` or a zero-argument
-    callable.  The HTTP handler is expected to pass an event set by its
-    write-error callback, so an abandoned segment fetch stops promptly.  The
-    event is checked before every chunk and the upstream response is always
-    closed on exit.
+    callable. The HTTP handler is expected to pass an event set by its
+    write-error callback, so an abandoned segment fetch stops promptly. The
+    event is checked before each attempt/chunk and during backoff, and every
+    upstream response is closed on exit.
 
-    Errors are split by origin: an upstream connect/read failure is swallowed
-    (the player can retry the fragment), while *any* exception raised by
-    ``write`` means the browser hung up and is propagated so the handler tears
-    the response down instead of pumping a dead connection.
+    SSL/TLS transport failures during connect are retried a bounded number of
+    times. A TLS failure *after* bytes were written is never retried here: the
+    response is ended cleanly and hls.js re-requests the fragment, which
+    avoids appending a second copy of an already-started segment.
+
+    Errors are split by origin: an upstream failure is swallowed, while *any*
+    exception raised by ``write`` means the browser hung up and is propagated
+    so the handler tears the connection down. No TLS detail is forwarded to
+    the HTTP client.
     """
     if not _allowed(url):
         return
-
-    def stopped() -> bool:
-        if should_stop is None:
-            return False
-        if isinstance(should_stop, threading.Event):
-            return should_stop.is_set()
-        try:
-            return bool(should_stop())
-        except Exception:
-            return True
-
-    if stopped():
+    if _stopped(should_stop):
         return
+
     s = _session(cookies, device_id, proxy)
-    # Only upstream failures are absorbed here.  A write error must escape the
-    # function, so it is deliberately issued outside these try blocks.
-    response = None
-    try:
-        response = _safe_get(
-            s,
-            url,
-            validate=True,
-            stream=True,
-            timeout=_FLV_TIMEOUT,
-            headers=_request_headers(url, device_id),
-        )
-        response.raise_for_status()
-        chunks = response.iter_content(chunk_size=64 * 1024)
-    except Exception:
-        if response is not None:
-            close = getattr(response, "close", None)
-            if close:
-                try:
-                    close()
-                except Exception:
-                    pass
-        return
+    failures = 0
+    while True:
+        response = None
+        try:
+            response = _safe_get(
+                s,
+                url,
+                validate=True,
+                stream=True,
+                timeout=_FLV_TIMEOUT,
+                headers=_request_headers(url, device_id),
+            )
+            response.raise_for_status()
+            chunks = response.iter_content(chunk_size=64 * 1024)
+            break
+        except Exception as exc:
+            _close_response(response)
+            if not _is_ssl_error(exc):
+                return
+            failures += 1
+            if failures >= max(1, max_failures):
+                return
+            if not _wait_for_retry(should_stop, _retry_delay_for(failures)):
+                return
 
     try:
         while True:
-            if stopped():
+            if _stopped(should_stop):
                 return
             try:
                 chunk = next(chunks)
             except StopIteration:
                 break
             except Exception:
-                # Upstream dropped mid-fragment: the caller can retry.
+                # Upstream dropped mid-fragment (including TLS alerts): end
+                # this response. Retrying here would duplicate segment bytes.
                 break
             if chunk:
+                # Outside every upstream try block: write failures propagate.
                 write(chunk)
     finally:
-        close = getattr(response, "close", None)
-        if close:
-            try:
-                close()
-            except Exception:
-                pass
+        _close_response(response)

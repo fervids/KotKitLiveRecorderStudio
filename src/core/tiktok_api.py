@@ -1,13 +1,14 @@
 import html
 import json
 import math
+import random
 import re
 import secrets
 import threading
 import time
 from urllib.parse import quote, urljoin, urlparse
 
-from http_utils.http_client import HttpClient
+from http_utils.http_client import HttpClient, is_transient_transport_error
 from utils import request_metrics as _metrics
 from utils.enums import StatusCode, TikTokError
 from utils.logger_manager import logger
@@ -62,6 +63,13 @@ _DEFAULT_PACER = None
 _RETRY_STATUSES = frozenset({403, 429, 503})
 # All genuine redirects (302 alone misses 301/303/307/308 short links).
 _REDIRECT_STATUSES = frozenset({300, 301, 302, 303, 307, 308})
+
+# Bounded recovery for TLS/transport failures in the streaming download. A
+# retry is only attempted before the first byte is yielded: a live CDN stream
+# restarted mid-file would duplicate bytes already sent to the recorder.
+_DOWNLOAD_TLS_RETRIES = 2
+_DOWNLOAD_RETRY_BASE_S = 0.25
+_DOWNLOAD_RETRY_MAX_S = 1.0
 
 # A redirect is only a country/login gate when it actually points at one of
 # these path/host segments. Bare URL normalisation (``/live`` -> ``/live/`` via
@@ -314,6 +322,31 @@ class TikTokAPI:
         else:
             time.sleep(seconds)
 
+    def _refresh_http_sessions(self) -> bool:
+        """Replace poisoned pooled connections after a TLS/transport failure.
+
+        The owning :class:`HttpClient` keeps proxy, cookie, identity and pacer
+        state, so a rebuild touches none of them and consumes no pacing slot.
+        Returns False when no shared client is available (injected fakes).
+        """
+        client = getattr(self, "_shared_client", None)
+        invalidate = getattr(client, "invalidate_sessions", None)
+        if not callable(invalidate):
+            return False
+        try:
+            invalidate()
+        except Exception:
+            return False
+        self.http_client = getattr(client, "req", self.http_client)
+        self._http_client_stream = (
+            getattr(client, "req_stream", None) or self._http_client_stream
+        )
+        self._http_client_third_party = (
+            getattr(client, "req_third_party", None) or self._http_client_third_party
+        )
+        self.headers = getattr(client, "headers", None) or self.headers
+        return True
+
     def _wait_for_gap(self, context="api"):
         client = getattr(self, "_shared_client", None)
         pause = getattr(client, "pause", None)
@@ -507,8 +540,10 @@ class TikTokAPI:
                 if status is None:
                     # Lightweight test doubles omit status_code (implicit 200).
                     status = StatusCode.OK
-            except Exception:
+            except Exception as exc:
                 self._record_outcome(kind, 0, time.monotonic() - started, None)
+                if is_transient_transport_error(exc):
+                    self._refresh_http_sessions()
                 raise
             self._record_outcome(kind, status, time.monotonic() - started, response)
             if status >= 400:
@@ -544,8 +579,10 @@ class TikTokAPI:
             response = self._http_client_third_party.get(
                 url, headers=headers, **kwargs
             )
-        except Exception:
+        except Exception as exc:
             self._record_outcome(KIND_API, 0, time.monotonic() - started, None)
+            if is_transient_transport_error(exc):
+                self._refresh_http_sessions()
             raise
         status = getattr(response, "status_code", None)
         if status is None:
@@ -1330,18 +1367,50 @@ class TikTokAPI:
         return self.get_live_urls(room_id, user=user)
 
     def download_live_stream(self, live_url: str):
-        """Generator that yields stream chunks, with a bounded read timeout."""
+        """Yield CDN chunks, recovering from a bounded number of TLS failures.
+
+        Only failures that happen *before the first byte is emitted* are
+        retried: a live CDN restarted mid-stream would duplicate bytes the
+        recorder already wrote. Once streaming has started, a transport error
+        propagates to the caller, whose outer loop rotates to the next CDN.
+        Disk/write errors, cancellation and non-transport failures are never
+        swallowed.
+        """
         timeout = getattr(self, "stream_timeout", (10.0, 30.0))
-        stream = self._http_client_stream.get(
-            live_url, stream=True, timeout=timeout
-        )
-        try:
-            stream.raise_for_status()
-            for chunk in stream.iter_content(chunk_size=4096):
-                if chunk:
-                    yield chunk
-        finally:
+        for attempt in range(_DOWNLOAD_TLS_RETRIES + 1):
+            stream = None
+            yielded = False
             try:
-                stream.close()
-            except Exception:
-                pass
+                stream = self._http_client_stream.get(
+                    live_url, stream=True, timeout=timeout
+                )
+                stream.raise_for_status()
+                for chunk in stream.iter_content(chunk_size=4096):
+                    if chunk:
+                        yielded = True
+                        yield chunk
+                return
+            except BaseException as exc:
+                if (
+                    yielded
+                    or attempt >= _DOWNLOAD_TLS_RETRIES
+                    or isinstance(exc, (GeneratorExit, KeyboardInterrupt))
+                    or not is_transient_transport_error(exc)
+                ):
+                    raise
+                # A TLS record failure poisons pooled connections. Replace
+                # them before retrying, then back off (never faster than the
+                # current behaviour, which did not retry at all).
+                self._refresh_http_sessions()
+                delay = min(
+                    _DOWNLOAD_RETRY_BASE_S * (2 ** attempt),
+                    _DOWNLOAD_RETRY_MAX_S,
+                )
+                delay += random.uniform(0.0, _DOWNLOAD_RETRY_BASE_S)
+                self._sleep(delay)
+            finally:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass

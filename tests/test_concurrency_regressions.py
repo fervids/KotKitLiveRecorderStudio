@@ -392,6 +392,17 @@ class SSELimitTests(unittest.TestCase):
         self.hb_patcher = patch.object(server_mod, "SSE_HEARTBEAT_S", 0.2)
         self.hb_patcher.start()
         self.addCleanup(self.hb_patcher.stop)
+        # The subscriber counter is process-global; a previous test module's
+        # handler thread may still be tearing down under a loaded suite.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with server_mod._SSE_LOCK:
+                if server_mod._SSE_CONNECTIONS == 0:
+                    break
+            time.sleep(0.02)
+        else:
+            with server_mod._SSE_LOCK:
+                server_mod._SSE_CONNECTIONS = 0
         self.httpd, self.port = server_mod.serve_background("127.0.0.1", 0)
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
@@ -405,7 +416,7 @@ class SSELimitTests(unittest.TestCase):
             except Exception:
                 pass
         self.connections.clear()
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             with server_mod._SSE_LOCK:
                 if server_mod._SSE_CONNECTIONS == 0:

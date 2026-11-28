@@ -5,7 +5,9 @@ ahead of the bytes already sent. Forwarding those raw bytes to mpegts.js freezes
 the browser player. The preview proxy now runs them through the same
 FlvTimestampNormalizer used for recordings.
 """
+import ssl
 import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -346,6 +348,239 @@ class PipeAssetTests(unittest.TestCase):
                 should_stop=lambda: len(calls) >= 1,
             )
         self.assertEqual(calls, [b"aa"])
+
+
+class SslSequenceSession:
+    """Serve SSL failures and response chunk lists in order."""
+
+    def __init__(self, entries):
+        self.entries = list(entries)
+        self.headers = {}
+        self.gets = 0
+
+    def get(self, *args, **kwargs):
+        self.gets += 1
+        entry = self.entries.pop(0) if self.entries else []
+        if isinstance(entry, BaseException):
+            raise entry
+        if isinstance(entry, FakeResponse):
+            return entry
+        return FakeResponse(entry)
+
+    def close(self):
+        pass
+
+
+class SslDropResponse(FakeResponse):
+    """A response that dies with a TLS alert after its first chunk."""
+
+    def iter_content(self, chunk_size):
+        yield self.chunks[0]
+        raise ssl.SSLError("SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC")
+
+
+class SslDropSession(SslSequenceSession):
+    def get(self, *args, **kwargs):
+        self.gets += 1
+        entry = self.entries.pop(0) if self.entries else []
+        if isinstance(entry, BaseException):
+            raise entry
+        if isinstance(entry, str) and entry == "tls-drop":
+            return SslDropResponse(self._drop_chunks)
+        return FakeResponse(entry)
+
+
+class TlsRetryTests(unittest.TestCase):
+    def test_flv_retries_tls_failure_and_keeps_one_continuous_timeline(self):
+        # First connection fails in TLS before any byte is written.
+        session = SslSequenceSession([
+            ssl.SSLError("[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC]"),
+            [FLV_HEADER + tag(1000) + tag(1040)],
+        ])
+        written, splices = [], []
+        with patch.object(stream_mod, "_session", return_value=session):
+            stream_mod.pipe_flv(
+                "https://pull.tiktokcdn.com/live.flv",
+                write=written.append,
+                on_splice=splices.append,
+                reconnect=False,  # TLS blips retry even without CDN-EOF mode
+                max_failures=3,
+                retry_delay=0.01,
+            )
+        self.assertEqual(session.gets, 2)
+        self.assertEqual(timestamps(b"".join(written)), [1000, 1040])
+
+    def test_flv_midstream_tls_error_resumes_without_duplicate_bytes(self):
+        first = FLV_HEADER + tag(1000)
+        second = FLV_HEADER + tag(2_000_000) + tag(2_000_040)
+        session = SslDropSession(["tls-drop", [second]])
+        session._drop_chunks = [first]
+        written, splices = [], []
+        with patch.object(stream_mod, "_session", return_value=session):
+            stream_mod.pipe_flv(
+                "https://pull.tiktokcdn.com/live.flv",
+                write=written.append,
+                on_splice=splices.append,
+                max_failures=3,
+                retry_delay=0.01,
+            )
+        raw = b"".join(written)
+        self.assertEqual(session.gets, 2)
+        self.assertEqual(raw.count(b"FLV\x01"), 1)
+        self.assertEqual(timestamps(raw), [1000, 1040, 1080])
+        self.assertEqual(splices, [1])
+
+    def test_flv_repeated_tls_errors_hit_the_cap(self):
+        session = SslSequenceSession([ssl.SSLError("TLS handshake failure")] * 6)
+        with patch.object(stream_mod, "_session", return_value=session):
+            stream_mod.pipe_flv(
+                "https://pull.tiktokcdn.com/live.flv",
+                write=lambda _data: None,
+                max_failures=3,
+                retry_delay=0.01,
+            )
+        self.assertEqual(session.gets, 3)
+
+    def test_flv_stop_during_tls_backoff_is_prompt(self):
+        session = SslSequenceSession([ssl.SSLError("TLS failure")] * 10)
+        stop = threading.Event()
+
+        def stop_soon():
+            time.sleep(0.05)
+            stop.set()
+
+        worker = threading.Thread(target=stop_soon, daemon=True)
+        worker.start()
+        started = time.monotonic()
+        with patch.object(stream_mod, "_session", return_value=session):
+            stream_mod.pipe_flv(
+                "https://pull.tiktokcdn.com/live.flv",
+                write=lambda _data: None,
+                should_stop=stop,
+                max_failures=10,
+                retry_delay=1.0,
+            )
+        self.assertLess(time.monotonic() - started, 0.8)
+        worker.join(timeout=1)
+
+    def test_client_write_error_is_never_mistaken_for_upstream_tls(self):
+        def write(_data):
+            raise ssl.SSLError("client socket closed")
+
+        session = SslSequenceSession([[FLV_HEADER + tag(1000)]])
+        with patch.object(stream_mod, "_session", return_value=session):
+            with self.assertRaises(ssl.SSLError):
+                stream_mod.pipe_flv(
+                    "https://pull.tiktokcdn.com/live.flv",
+                    write=write,
+                    max_failures=3,
+                    retry_delay=0.01,
+                )
+        self.assertEqual(session.gets, 1)
+
+
+class PlaylistTlsRetryTests(unittest.TestCase):
+    class PlaylistResponse(FakeResponse):
+        status_code = 200
+        text = "#EXTM3U\n#EXTINF:1,\nsegment.ts\n"
+
+    def setUp(self):
+        self.url = "https://pull.tiktokcdn.com/live/index.m3u8"
+
+    def test_retries_tls_once_then_rewrites_the_playlist(self):
+        session = SslSequenceSession([
+            ssl.SSLError("[SSL: BAD_RECORD_MAC]"),
+            self.PlaylistResponse([]),
+        ])
+        with patch.object(stream_mod, "_session", return_value=session):
+            text = stream_mod.fetch_playlist(
+                self.url, "creator", 0, max_failures=3, retry_delay=0.01
+            )
+        self.assertEqual(session.gets, 2)
+        self.assertIn("/hls/creator/asset?", text)
+
+    def test_repeated_tls_errors_hit_the_cap_without_raw_tls_text(self):
+        session = SslSequenceSession([ssl.SSLError("secret TLS details")] * 5)
+        with patch.object(stream_mod, "_session", return_value=session):
+            with self.assertRaises(RuntimeError) as ctx:
+                stream_mod.fetch_playlist(
+                    self.url, "creator", 0, max_failures=3, retry_delay=0.01
+                )
+        self.assertEqual(session.gets, 3)
+        self.assertNotIn("secret TLS details", str(ctx.exception))
+        # The TLS exception is deliberately detached from the raised error.
+        self.assertIsNone(ctx.exception.__cause__)
+
+    def test_stop_during_playlist_backoff_is_prompt(self):
+        session = SslSequenceSession([ssl.SSLError("TLS failure")] * 10)
+        stop = threading.Event()
+
+        def stop_soon():
+            time.sleep(0.05)
+            stop.set()
+
+        worker = threading.Thread(target=stop_soon, daemon=True)
+        worker.start()
+        started = time.monotonic()
+        with patch.object(stream_mod, "_session", return_value=session):
+            with self.assertRaises(RuntimeError) as ctx:
+                stream_mod.fetch_playlist(
+                    self.url, "creator", 0, should_stop=stop,
+                    max_failures=10, retry_delay=1.0,
+                )
+        self.assertIn("cancelled", str(ctx.exception))
+        self.assertLess(time.monotonic() - started, 0.8)
+        worker.join(timeout=1)
+
+
+class AssetTlsRetryTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(stream_mod, "_allowed", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.url = "https://pull.tiktokcdn.com/segment.ts"
+
+    def test_retries_tls_connect_failure(self):
+        session = SslSequenceSession([
+            ssl.SSLError("TLS handshake failure"), [b"ab"]
+        ])
+        written = []
+        with patch.object(stream_mod, "_session", return_value=session):
+            stream_mod.pipe_asset(
+                self.url, written.append, max_failures=3, retry_delay=0.01
+            )
+        self.assertEqual(session.gets, 2)
+        self.assertEqual(written, [b"ab"])
+
+    def test_repeated_tls_errors_hit_the_cap(self):
+        session = SslSequenceSession([ssl.SSLError("TLS failure")] * 6)
+        with patch.object(stream_mod, "_session", return_value=session):
+            stream_mod.pipe_asset(
+                self.url, lambda _chunk: None,
+                max_failures=3, retry_delay=0.01,
+            )
+        self.assertEqual(session.gets, 3)
+
+    def test_midstream_tls_error_does_not_duplicate_segment_bytes(self):
+        session = SslDropSession(["tls-drop", [b"second copy"]])
+        session._drop_chunks = [b"first chunk"]
+        written = []
+        with patch.object(stream_mod, "_session", return_value=session):
+            stream_mod.pipe_asset(
+                self.url, written.append, max_failures=3, retry_delay=0.01
+            )
+        self.assertEqual(session.gets, 1)
+        self.assertEqual(written, [b"first chunk"])
+
+    def test_write_error_during_emit_still_propagates(self):
+        def write(_chunk):
+            raise ssl.SSLError("client socket closed")
+
+        session = SslSequenceSession([[b"ab"]])
+        with patch.object(stream_mod, "_session", return_value=session):
+            with self.assertRaises(ssl.SSLError):
+                stream_mod.pipe_asset(self.url, write, max_failures=3)
+        self.assertEqual(session.gets, 1)
 
 
 if __name__ == "__main__":

@@ -11,8 +11,10 @@ from __future__ import annotations
 import copy
 import re
 import secrets
+import ssl
 import threading
 import time
+from http.client import HTTPException
 
 import requests
 
@@ -30,6 +32,78 @@ try:  # keep partial integrations importable
     from http_utils.pacing import RequestPacer
 except ImportError:  # pragma: no cover - only when pacing is not yet landed
     RequestPacer = None
+
+# urllib3 and curl_cffi are optional at the type level: classify whatever is
+# installed, and keep working if one of them is missing.
+try:
+    import urllib3.exceptions as _urllib3_exceptions
+except ImportError:  # pragma: no cover - requests normally brings urllib3
+    _urllib3_exceptions = None
+try:
+    from curl_cffi.requests import exceptions as _curl_exceptions
+except ImportError:  # pragma: no cover - Termux fallback has no curl_cffi
+    _curl_exceptions = None
+
+
+_NON_TRANSIENT_REQUEST_ERRORS = tuple(
+    cls
+    for cls in (
+        getattr(requests.exceptions, "InvalidURL", None),
+        getattr(requests.exceptions, "InvalidSchema", None),
+        getattr(requests.exceptions, "MissingSchema", None),
+        getattr(requests.exceptions, "InvalidHeader", None),
+        getattr(requests.exceptions, "URLRequired", None),
+        getattr(requests.exceptions, "TooManyRedirects", None),
+        getattr(_curl_exceptions, "InvalidURL", None),
+        getattr(_curl_exceptions, "InvalidSchema", None),
+        getattr(_curl_exceptions, "MissingSchema", None),
+        getattr(_curl_exceptions, "InvalidHeader", None),
+        getattr(_curl_exceptions, "ImpersonateError", None),
+        getattr(_curl_exceptions, "SessionClosed", None),
+    )
+    if isinstance(cls, type)
+)
+
+
+def is_transient_transport_error(exc: BaseException | None) -> bool:
+    """True for a retryable TLS/transport failure, including wrapped causes.
+
+    Covers ``ssl.SSLError`` (the ``DECRYPTION_FAILED_OR_BAD_RECORD_MAC`` class),
+    urllib3 protocol/read-timeout/max-retry errors, ``http.client`` errors and
+    requests/curl_cffi request exceptions.  Exception chains are walked because
+    one library routinely wraps another's SSL failure.  Plain ``OSError`` and
+    caller-side errors (disk writes, cancelled generators) are deliberately
+    *not* classified as transient.
+    """
+    seen: set[int] = set()
+    current = exc
+    depth = 0
+    while current is not None and id(current) not in seen and depth < 16:
+        seen.add(id(current))
+        depth += 1
+        if isinstance(current, (ssl.SSLError, HTTPException)):
+            return True
+        if isinstance(current, requests.exceptions.RequestException):
+            if not isinstance(current, _NON_TRANSIENT_REQUEST_ERRORS):
+                return True
+        if _urllib3_exceptions is not None and isinstance(
+            current,
+            (
+                _urllib3_exceptions.ProtocolError,
+                _urllib3_exceptions.ReadTimeoutError,
+                _urllib3_exceptions.MaxRetryError,
+            ),
+        ):
+            return True
+        if _curl_exceptions is not None and isinstance(
+            current, _curl_exceptions.RequestException
+        ):
+            if not isinstance(current, _NON_TRANSIENT_REQUEST_ERRORS):
+                return True
+        current = getattr(current, "__cause__", None) or getattr(
+            current, "__context__", None
+        )
+    return False
 
 
 # A proxy probe is a diagnostic network call; never repeat it for every
@@ -152,7 +226,8 @@ class HttpClient:
     # ------------------------------------------------------------------
     # Session setup
     # ------------------------------------------------------------------
-    def configure_session(self) -> None:
+    def configure_session(self, reprobe: bool = True) -> None:
+        """(Re)build sessions. ``reprobe=False`` never performs network I/O."""
         self._closed = False
         self.req_stream = _TimedSession(timeout=self.default_timeout)
 
@@ -179,7 +254,49 @@ class HttpClient:
         for session in (self.req, self.req_stream):
             self._set_scoped_cookies(session, self.cookies)
 
-        self.check_proxy()
+        if reprobe:
+            self.check_proxy()
+        else:
+            self._apply_cached_proxy()
+
+    def _apply_cached_proxy(self) -> None:
+        """Install the last known-good proxy without another probe request."""
+        if not self.proxy:
+            return
+        with _PROXY_LOCK:
+            cached = _PROXY_RESULTS.get(str(self.proxy))
+        if not (cached and cached[0]):
+            return
+        proxies = {"http": str(self.proxy), "https": str(self.proxy)}
+        for session in (self.req, self.req_stream, self.req_third_party):
+            try:
+                session.proxies.update(proxies)
+            except Exception:  # pragma: no cover - defensive fake sessions
+                pass
+
+    def invalidate_sessions(self) -> None:
+        """Drop poisoned pooled connections after a TLS/transport failure.
+
+        Sessions are rebuilt with the same profile, cookie scoping, timeout and
+        cached proxy decision; no proxy probe or pacing slot is consumed, so
+        request frequency is never increased by recovery.
+        """
+        previous = (
+            getattr(self, "req", None),
+            getattr(self, "req_stream", None),
+            getattr(self, "req_third_party", None),
+        )
+        self._closed = False
+        self.configure_session(reprobe=False)
+        seen: set[int] = set()
+        for session in previous:
+            if session is None or id(session) in seen:
+                continue
+            seen.add(id(session))
+            try:
+                session.close()
+            except Exception:  # pragma: no cover - defensive fake sessions
+                pass
 
     def _impersonated_session(self):
         """One native h2/TLS 1.3 curl session; flags can revert each choice."""

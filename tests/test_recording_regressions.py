@@ -3,6 +3,7 @@
 All fixtures are synthetic FLV bytes and fake APIs: no network, no real
 recordings, no cookies and no ffmpeg binary are required.
 """
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -17,7 +18,12 @@ from tests._path import *  # noqa: F401,F403  (adds src/ to sys.path)
 import core.tiktok_recorder as cr
 import gui.recorder_service as rs
 import utils.video_management as vm
-from gui.recorder_service import FlvTimestampNormalizer, RecordingJob
+from gui.recorder_service import (
+    FlvTimestampNormalizer,
+    RecordingJob,
+    _is_retryable_network_error,
+    _is_ssl_error,
+)
 
 
 FLV_HEADER = b"FLV\x01\x05\x00\x00\x00\x09" + b"\x00\x00\x00\x00"
@@ -401,6 +407,169 @@ class ChunkSplitEquivalenceTests(unittest.TestCase):
         self.assertEqual(normalizer.reconnects, 1)
         self.assertEqual(out.count(b"FLV"), 1)
         self.assertEqual(tag_timestamps(out), [0, 40, 80, 120])
+
+
+class TlsErrorClassificationTests(unittest.TestCase):
+    def test_raw_and_wrapped_ssl_errors_are_retryable(self):
+        raw = ssl.SSLError(
+            "[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC] "
+            "decryption failed or bad record mac (_ssl.c:2580)"
+        )
+        self.assertTrue(_is_retryable_network_error(raw))
+        self.assertTrue(_is_ssl_error(raw))
+
+        class ProtocolErrorLike(Exception):
+            pass
+
+        try:
+            raise raw
+        except ssl.SSLError as cause:
+            wrapped = ProtocolErrorLike("connection interrupted")
+            wrapped.__cause__ = cause
+        self.assertTrue(_is_retryable_network_error(wrapped))
+        self.assertTrue(_is_ssl_error(wrapped))
+
+    def test_non_network_errors_are_not_retryable(self):
+        self.assertFalse(_is_retryable_network_error(ValueError("bad frame")))
+        # A plain application error merely mentioning ssl must stay fatal.
+        self.assertFalse(_is_retryable_network_error(ValueError("ssl config missing")))
+        self.assertFalse(_is_ssl_error(RuntimeError("decoder died")))
+
+    def test_http_client_and_os_connection_errors_are_retryable(self):
+        import http.client
+        self.assertTrue(_is_retryable_network_error(http.client.IncompleteRead(b"x", 9)))
+        self.assertTrue(_is_retryable_network_error(
+            OSError("[SSL: WRONG_VERSION_NUMBER] wrong version number")))
+        self.assertTrue(_is_retryable_network_error(ConnectionError("reset by peer")))
+
+
+class TlsRetryIntegrationTests(unittest.TestCase):
+    @staticmethod
+    def _job(**kwargs):
+        params = dict(username="creator", stall_timeout=600)
+        params.update(kwargs)
+        return RecordingJob(**params)
+
+    def test_ssl_error_retries_reconnect_and_preserves_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = str(Path(folder) / "capture_flv.mp4")
+            tried = []
+
+            class Api:
+                def download_live_stream(self, url):
+                    tried.append(url)
+                    yield b"x" * 5000
+                    if len(tried) == 1:
+                        raise ssl.SSLError(
+                            "[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC] "
+                            "decryption failed or bad record mac (_ssl.c:2580)"
+                        )
+
+            job = self._job()
+            logs = []
+
+            def on_event(kind, payload):
+                if kind == "log":
+                    logs.append(payload.get("message", ""))
+
+            job.on_event = on_event
+            with patch.object(job, "_wait_jittered", return_value=False), \
+                 patch.object(job, "_convert", side_effect=lambda p: (p, True)):
+                job._record_stream(Api(), "creator", "123",
+                                   ["https://cdn/a.flv"], out)
+
+            self.assertEqual(len(tried), 2)
+            self.assertTrue(any("TLS connection interrupted" in m for m in logs))
+            self.assertTrue(any("reconnecting" in m for m in logs))
+            # Raw TLS/certificate details must not reach the user-facing log.
+            self.assertFalse(any("DECRYPTION_FAILED" in m for m in logs))
+            self.assertEqual(job.stats.status, "done")
+            self.assertGreaterEqual(job.stats.bytes_written, 10_000)
+
+    def test_wrapped_protocol_error_is_retried(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = str(Path(folder) / "capture_flv.mp4")
+            tried = []
+
+            class ProtocolErrorLike(Exception):
+                pass
+
+            class Api:
+                def download_live_stream(self, url):
+                    tried.append(url)
+                    yield b"x" * 5000
+                    if len(tried) == 1:
+                        try:
+                            raise ssl.SSLError("decryption failed or bad record mac")
+                        except ssl.SSLError as cause:
+                            wrapped = ProtocolErrorLike("connection interrupted")
+                            wrapped.__cause__ = cause
+                            raise wrapped
+
+            job = self._job()
+            logs = []
+            job.on_event = lambda kind, payload: (
+                logs.append(payload.get("message", "")) if kind == "log" else None
+            )
+            with patch.object(job, "_wait_jittered", return_value=False), \
+                 patch.object(job, "_convert", side_effect=lambda p: (p, True)):
+                job._record_stream(Api(), "creator", "123",
+                                   ["https://cdn/a.flv"], out)
+
+            self.assertEqual(len(tried), 2)
+            self.assertTrue(any("TLS connection interrupted" in m for m in logs))
+            self.assertEqual(job.stats.status, "done")
+
+    def test_repeated_ssl_errors_rotate_cdn_after_cap(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = str(Path(folder) / "capture_flv.mp4")
+            tried = []
+
+            class Api:
+                def download_live_stream(self, url):
+                    tried.append(url)
+                    yield b"x" * 100
+                    if url.endswith("c.flv"):
+                        yield b"x" * 5000  # final CDN succeeds
+                        return
+                    raise ssl.SSLError("handshake failure")
+
+            job = self._job()
+            logs = []
+            job.on_event = lambda kind, payload: (
+                logs.append(payload.get("message", "")) if kind == "log" else None
+            )
+            with patch.object(job, "_wait_jittered", return_value=False), \
+                 patch.object(job, "_convert", side_effect=lambda p: (p, True)):
+                job._record_stream(
+                    Api(), "creator", "123",
+                    ["https://cdn/a.flv", "https://cdn/b.flv", "https://cdn/c.flv"],
+                    out,
+                )
+
+            self.assertEqual(tried.count("https://cdn/a.flv"), 5)
+            self.assertEqual(tried.count("https://cdn/b.flv"), 5)
+            self.assertEqual(tried[-1], "https://cdn/c.flv")
+            self.assertTrue(any("trying next stream" in m for m in logs))
+            self.assertEqual(job.stats.status, "done")
+
+    def test_non_network_error_remains_fatal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = str(Path(folder) / "capture_flv.mp4")
+
+            class Api:
+                def download_live_stream(self, url):
+                    yield b"x" * 5000
+                    raise ValueError("corrupt internal state")
+
+            job = self._job()
+            with patch.object(job, "_wait_jittered", return_value=False), \
+                 patch.object(job, "_convert", side_effect=lambda p: (p, True)):
+                job._record_stream(Api(), "creator", "123",
+                                   ["https://cdn/a.flv"], out)
+
+            self.assertEqual(job.stats.status, "error")
+            self.assertIn("corrupt internal state", job.stats.message)
 
 
 if __name__ == "__main__":
