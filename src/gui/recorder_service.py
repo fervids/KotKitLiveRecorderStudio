@@ -382,6 +382,7 @@ class RecordingJob:
         encoder: str = "auto",
         profile=None,    # shared BrowserProfile (identity only)
         pacing=None,     # shared RequestPacer (never sleeps for us)
+        default_timeout=None,  # request_timeout_s setting (API calls only)
         on_event=None,   # fn(kind: str, payload: dict)
         on_stats=None,   # fn(stats: RecordingStats)
     ):
@@ -404,6 +405,7 @@ class RecordingJob:
         self.encoder = encoder or "auto"
         self.profile = profile
         self.pacing = pacing
+        self.default_timeout = default_timeout
         self.on_event = on_event
         self.on_stats = on_stats
 
@@ -459,6 +461,8 @@ class RecordingJob:
             extras["profile"] = self.profile
         if self.pacing is not None:
             extras["pacing"] = self.pacing
+        if self.default_timeout is not None:
+            extras["default_timeout"] = self.default_timeout
 
         # Decide from the signature rather than catching TypeError from the
         # whole constructor: the latter also hides genuine constructor bugs and
@@ -478,6 +482,8 @@ class RecordingJob:
             extras.pop("profile", None)
         if not supported("pacing"):
             extras.pop("pacing", None)
+        if not supported("default_timeout"):
+            extras.pop("default_timeout", None)
         return TikTokAPI(**kwargs, **extras)
 
     def _shutdown_api(self):

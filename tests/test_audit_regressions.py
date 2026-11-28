@@ -127,6 +127,27 @@ class TimeoutPlumbingTests(unittest.TestCase):
         self.assertIn("profile", seen)
         self.assertIn("pacing", seen)
 
+    def test_recording_job_accepts_api_extras(self):
+        # Regression: AppState passes _api_extras() to RecordingJob as well as
+        # to the live-info fetcher; a kwarg accepted by one must be accepted by
+        # the other or starting a recording raises TypeError (audit bug).
+        self.app.settings["request_timeout_s"] = 7.5
+        extras = self.app._api_extras()
+        job = RecordingJob(username="tester", output_dir=self.tmp.name, **extras)
+        self.assertEqual(job.default_timeout, 7.5)
+
+        seen = {}
+
+        class FakeTikTokAPI:
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+
+        with patch("core.tiktok_api.TikTokAPI", FakeTikTokAPI):
+            job._api()
+        self.assertEqual(seen["default_timeout"], 7.5)
+        self.assertIn("profile", seen)
+        self.assertIn("pacing", seen)
+
     def test_invalid_or_zero_timeout_is_not_forwarded(self):
         self.app.settings["request_timeout_s"] = "not-a-number"
         self.assertNotIn("default_timeout", self.app._api_extras())
