@@ -43,6 +43,11 @@ const state = {
   scrubToken: 0,
   scrubSeeking: false,
   seekQueue: Promise.resolve(),
+  heroController: null,
+  tileControllers: {},
+  toastHistory: [],
+  cookieToken: 0,
+  requestStatsToken: 0,
   lastHoverTime: -1,
   // Video editor (separate from the player so the two scrub videos never share
   // a seek lock). editToken invalidates metadata loads, filmstrips and polls.
@@ -96,14 +101,6 @@ const fmtHours = (s) => {
   if (s < 3600) return `${(s / 60).toFixed(1)}m`;
   return `${(s / 3600).toFixed(1)}h`;
 };
-const ago = (ts) => {
-  if (!ts) return "never";
-  const d = Date.now() / 1000 - ts;
-  if (d < 60) return "just now";
-  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
-  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
-  return `${Math.floor(d / 86400)}d ago`;
-};
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const initial = (name) => (name || "?").replace(/^@/, "").slice(0, 1).toUpperCase();
 // The server keys accounts by lowercase username; keep grid bookkeeping in
@@ -123,9 +120,13 @@ function upsertAccount(acc) {
 }
 
 async function api(path, opts = {}) {
+  const { headers: extraHeaders, ...fetchOpts } = opts;
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...opts,
+    ...fetchOpts,
+    headers: {
+      ...(opts.body ? { "Content-Type": "application/json" } : {}),
+      ...(extraHeaders || {}),
+    },
   });
   let data = {};
   try { data = await res.json(); } catch (_) {}
@@ -134,11 +135,19 @@ async function api(path, opts = {}) {
 }
 
 function toast(msg, kind = "info") {
+  // Keep a short, de-duplicated history so a burst of log/error events cannot
+  // cover the UI with dozens of identical toasts.
+  const now = Date.now();
+  state.toastHistory = state.toastHistory.filter((t) => now - t.ts < 1000);
+  if (state.toastHistory.some((t) => t.msg === msg && t.kind === kind)) return;
+  state.toastHistory.push({ msg, kind, ts: now });
+  const host = $("#toasts");
+  while (host.children.length >= 5) host.firstElementChild.remove();
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
   el.setAttribute("role", kind === "error" ? "alert" : "status");
   el.textContent = msg;
-  $("#toasts").appendChild(el);
+  host.appendChild(el);
   setTimeout(() => {
     el.style.opacity = "0";
     el.style.transform = "translateY(4px)";
@@ -166,6 +175,13 @@ function playBeep(kind = "info") {
     osc.connect(gain); gain.connect(audioCtx.destination);
     osc.start(now); osc.stop(now + 0.3);
   } catch (_) {}
+}
+
+// Keep assistive tech and Tab order inside an open dialog without hiding the
+// dialog itself. Toast host sits outside .app so feedback stays announced.
+function setModalInert(on) {
+  const app = $(".app");
+  if (app) app.inert = !!on;
 }
 
 /* ------------------------------------------------------------ record state */
@@ -226,8 +242,9 @@ function go(page) {
   const [title, sub] = PAGE_META[page] || ["", ""];
   $("#pageTitle").textContent = title;
   $("#pageSub").textContent = sub;
+  if (page === "accounts") renderAccounts();
   if (page === "recordings") loadRecordings();
-  if (page === "cookies") loadCookieProfiles();
+  if (page === "cookies") { resetCookieForm(); loadCookieProfiles(); }
   if (page === "stats") { renderStats(); loadRequestStats(); }
   if (page === "activity") renderLogs();
   if (page !== "studio") {
@@ -242,6 +259,11 @@ function go(page) {
     const strip = $("#strip");
     if (strip) { strip.innerHTML = ""; strip.classList.remove("grid-mode"); }
   } else if (state.view === "hero") {
+    // The strip is torn down when leaving Studio; rebuild it even when no hero
+    // was ever selected (e.g. all accounts were offline on bootstrap and one
+    // went live while another page was visible).
+    renderHero();
+    renderStrip();
     // Only the hero view may resume the hero; grid mode keeps it paused.
     if (state.heroNeedsResume || (state.hero && !heroStreamActive() && currentHero()?.live)) {
       resumeHero();
@@ -275,14 +297,22 @@ document.addEventListener("visibilitychange", () => {
   if (state.view === "grid") {
     gridSignature = "";
     renderStrip();
-  } else if (state.hero) {
-    if (state.heroNeedsResume || (!heroStreamActive() && currentHero()?.live)) resumeHero();
+  } else {
+    renderHero();
+    renderStrip();
+    if (state.hero && (state.heroNeedsResume || (!heroStreamActive() && currentHero()?.live))) {
+      resumeHero();
+    }
   }
 });
 
 /* ------------------------------------------------------------------ player */
 function destroyPlayer() {
   state.heroToken++;  // invalidate any preview request still in flight
+  if (state.heroController) {
+    try { state.heroController.abort(); } catch (_) {}
+    state.heroController = null;
+  }
   try { if (state.player) { state.player.pause(); state.player.unload(); state.player.detachMediaElement(); state.player.destroy(); } } catch (_) {}
   try { if (state.hls) { state.hls.destroy(); } } catch (_) {}
   state.player = null;
@@ -293,21 +323,42 @@ function destroyPlayer() {
   $("#heroSpinner").classList.remove("on");
 }
 
+// One preview config per transport, shared by the hero and every Multiview
+// tile. Keeping latency chasing on the FLV loader and the low-latency HLS
+// tuning in one place avoids drifting behaviour between the two views.
+const PREVIEW_RETRY_MAX = 6;
+const previewRetryDelay = (retries) => Math.min(8000, 1500 * Math.pow(1.5, retries));
+
+function flvPreviewConfig() {
+  return {
+    enableStashBuffer: false,
+    stashInitialSize: 128,
+    liveBufferLatencyChasing: true,
+    liveBufferLatencyMaxLatency: 3.0,
+    liveBufferLatencyMinRemain: 0.4,
+    lazyLoad: false,
+    autoCleanupSourceBuffer: true,
+  };
+}
+
+function hlsPreviewConfig() {
+  return {
+    lowLatencyMode: true,
+    backBufferLength: 20,
+    liveBackBufferLength: 10,
+    liveSyncDurationCount: 1,
+    maxLiveSyncPlaybackRate: 2,
+    maxBufferLength: 6,
+  };
+}
+
 function startFlv(url, retries = 0) {
   const v = $("#hero");
   v.muted = !state.audioEnabled;
   v.volume = state.audioVolume;
   const player = mpegts.createPlayer(
     { type: "flv", isLive: true, url },
-    {
-      enableStashBuffer: false,
-      stashInitialSize: 128,
-      liveBufferLatencyChasing: true,
-      liveBufferLatencyMaxLatency: 3.0,
-      liveBufferLatencyMinRemain: 0.4,
-      lazyLoad: false,
-      autoCleanupSourceBuffer: true,
-    }
+    flvPreviewConfig()
   );
   state.player = player;
   player.attachMediaElement(v);
@@ -321,7 +372,7 @@ function startFlv(url, retries = 0) {
       if (state.player !== player || !studioVisible() || state.view !== "hero") return;
       destroyPlayer();  // detach the old loader before creating a new one
       const acc = currentHero();
-      if (!acc || !acc.live || retries >= 6) {
+      if (!acc || !acc.live || retries >= PREVIEW_RETRY_MAX) {
         $("#heroSpinner").classList.remove("on");
         $("#heroStage").classList.remove("connecting");
         state.heroStreamFailed = true;
@@ -332,16 +383,16 @@ function startFlv(url, retries = 0) {
       // Re-fetch /api/preview instead of replaying the same CDN URL: a stream
       // that ended needs fresh URLs, and the old loader is already gone.
       playHero(acc, state.quality, true, retries + 1);
-    }, 1500);
+    }, previewRetryDelay(retries));
   });
 }
 
-function startHls(url) {
+function startHls(url, retries = 0) {
   const v = $("#hero");
   v.muted = !state.audioEnabled;
   v.volume = state.audioVolume;
   if (window.Hls && Hls.isSupported()) {
-    const hls = new Hls({ lowLatencyMode: true, backBufferLength: 30, maxBufferLength: 12 });
+    const hls = new Hls(hlsPreviewConfig());
     state.hls = hls;
     hls.loadSource(url);
     hls.attachMedia(v);
@@ -350,10 +401,22 @@ function startHls(url) {
       if (p && p.catch) p.catch(() => {});
     });
     hls.on(Hls.Events.ERROR, (_e, data) => {
-      if (data.fatal) {
-        $("#heroHint").textContent = "HLS error · retrying…";
-        setTimeout(() => { if (state.hls === hls) { destroyPlayer(); playHero(state.hero, state.quality, true); } }, 2500);
-      }
+      if (!data.fatal || state.hls !== hls) return;
+      $("#heroHint").textContent = "HLS error · retrying…";
+      setTimeout(() => {
+        if (state.hls !== hls || !studioVisible() || state.view !== "hero") return;
+        destroyPlayer();  // detach the old loader before creating a new one
+        const acc = currentHero();
+        if (!acc || !acc.live || retries >= PREVIEW_RETRY_MAX) {
+          $("#heroSpinner").classList.remove("on");
+          $("#heroStage").classList.remove("connecting");
+          state.heroStreamFailed = true;
+          $("#heroHint").textContent = "No playable stream — check again";
+          renderHero();
+          return;
+        }
+        playHero(acc, state.quality, true, retries + 1);
+      }, previewRetryDelay(retries));
     });
   } else {
     v.src = url;
@@ -376,6 +439,10 @@ async function playHero(acc, quality = 0, force = false, retries = 0) {
   state.quality = quality;
   destroyPlayer();  // bumps heroToken, invalidating earlier requests
   const gen = state.heroToken;
+  // An explicit abort also kills the in-flight fetch; the token alone cannot
+  // cancel the network request, only discard a late response.
+  const controller = new AbortController();
+  state.heroController = controller;
   renderHero();
   renderStrip();
   $("#heroStage").classList.add("connecting");
@@ -383,22 +450,25 @@ async function playHero(acc, quality = 0, force = false, retries = 0) {
   $("#heroHint").textContent = `Connecting to @${acc.username}…`;
   state.heroStreamFailed = false;
   try {
-    const res = await api(`/api/preview/${encodeURIComponent(acc.username)}?q=${quality}`);
+    const res = await api(`/api/preview/${encodeURIComponent(acc.username)}?q=${quality}`,
+      { signal: controller.signal });
     // A newer tile/quality click (or a stop) superseded this request.
-    if (gen !== state.heroToken) return;
+    if (gen !== state.heroToken || state.heroController !== controller) return;
     if (res.error) throw new Error(res.error);
     if (res.mode === "flv") startFlv(res.url, retries);
-    else startHls(res.url);
+    else startHls(res.url, retries);
     $("#heroHint").textContent = `${res.quality || "Auto"} · ${res.mode.toUpperCase()} · ${state.audioEnabled ? "audio on" : "muted"}`;
     if (res.qualities) renderQualities(res.qualities, quality);
   } catch (e) {
-    if (gen !== state.heroToken) return;
+    if (e?.name === "AbortError" || gen !== state.heroToken || state.heroController !== controller) return;
     $("#heroSpinner").classList.remove("on");
     $("#heroStage").classList.remove("connecting");
     state.heroStreamFailed = true;
     $("#heroHint").textContent = "No playable stream — check again";
     renderHero();
     toast(`Preview: ${e.message}`, "warn");
+  } finally {
+    if (state.heroController === controller) state.heroController = null;
   }
 }
 
@@ -455,7 +525,7 @@ function pruneHeroStream() {
   if (acc && acc.live) return false;
   destroyPlayer();
   state.heroNeedsResume = true;
-  renderHero();
+  if (state.page === "studio") renderHero();
   return true;
 }
 
@@ -502,6 +572,7 @@ function renderHero() {
   audio.textContent = state.audioEnabled ? "🔊" : "🔇";
   audio.title = state.audioEnabled ? "Mute live audio" : "Enable live audio";
   audio.setAttribute("aria-label", audio.title);
+  audio.setAttribute("aria-pressed", String(state.audioEnabled));
   audio.classList.toggle("active", state.audioEnabled);
   const recording = isRecording(acc);
   const busy = isBusy(acc);
@@ -555,6 +626,11 @@ function destroyGridPlayers() {
     try { p.pause(); p.unload(); p.detachMediaElement(); p.destroy(); } catch (_) {}
   });
   state.gridPlayers = {};
+  // Cancel preview fetches that were still in flight for tiles being torn down.
+  Object.values(state.tileControllers || {}).forEach((c) => {
+    try { c.abort(); } catch (_) {}
+  });
+  state.tileControllers = {};
 }
 
 /* Size the multiview grid so every tile fits on screen at once. Tiles are
@@ -832,29 +908,33 @@ function updateGridMeta(live) {
 async function startTilePlayer(acc, video, tile, retries = 0) {
   if (!studioVisible()) return;
   const gen = gridSignature;
+  const controller = new AbortController();
+  state.tileControllers[acc.username] = controller;
+  const current = () => state.tileControllers[acc.username] === controller;
   try {
-    const res = await api(`/api/preview/${encodeURIComponent(acc.username)}?q=0`);
+    const res = await api(`/api/preview/${encodeURIComponent(acc.username)}?q=0`,
+      { signal: controller.signal });
     // The strip may have been rebuilt while the preview request was in flight.
-    if (gen !== gridSignature || !tile.isConnected) return;
+    if (gen !== gridSignature || !tile.isConnected || !current()) return;
     if (res.error) throw new Error(res.error);
     if (res.mode === "hls") {
       if (window.Hls && Hls.isSupported()) {
-        const hls = new Hls({ lowLatencyMode: true, maxBufferLength: 8 });
+        const hls = new Hls(hlsPreviewConfig());
         hls.loadSource(res.url);
         hls.attachMedia(video);
         hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
         const entry = { destroy: () => hls.destroy(), pause: () => video.pause(), unload: () => {}, detachMediaElement: () => {} };
         state.gridPlayers[acc.username] = entry;
         hls.on(Hls.Events.ERROR, (_e, data) => {
-          if (!data.fatal || state.gridPlayers[acc.username] !== entry || !tile.isConnected) return;
+          if (!data.fatal || state.gridPlayers[acc.username] !== entry || !tile.isConnected || !current()) return;
           tileStatus(tile, "reconnecting…");
           setTimeout(() => {
-            if (state.gridPlayers[acc.username] !== entry || !tile.isConnected) return;
+            if (state.gridPlayers[acc.username] !== entry || !tile.isConnected || !current()) return;
             try { hls.destroy(); } catch (_) {}
             delete state.gridPlayers[acc.username];
             if (retries >= 5) { tileStatus(tile, "no signal", true); return; }
             startTilePlayer(acc, video, tile, retries + 1);
-          }, 1500);
+          }, previewRetryDelay(retries));
         });
       } else {
         video.src = res.url;
@@ -864,13 +944,7 @@ async function startTilePlayer(acc, video, tile, retries = 0) {
     } else {
       const player = mpegts.createPlayer(
         { type: "flv", isLive: true, url: res.url },
-        {
-          enableStashBuffer: false,
-          stashInitialSize: 128,
-          liveBufferLatencyChasing: true,
-          lazyLoad: false,
-          autoCleanupSourceBuffer: true,
-        }
+        flvPreviewConfig()
       );
       player.attachMediaElement(video);
       player.load();
@@ -880,10 +954,10 @@ async function startTilePlayer(acc, video, tile, retries = 0) {
       // that gave up still needs a fresh preview URL rather than a frozen tile.
       player.on(mpegts.Events.ERROR, (type) => {
         if (type !== mpegts.ErrorTypes.NETWORK_ERROR) return;
-        if (state.gridPlayers[acc.username] !== player || !tile.isConnected) return;
+        if (state.gridPlayers[acc.username] !== player || !tile.isConnected || !current()) return;
         tileStatus(tile, "reconnecting…");
         setTimeout(() => {
-          if (state.gridPlayers[acc.username] !== player || !tile.isConnected) return;
+          if (state.gridPlayers[acc.username] !== player || !tile.isConnected || !current()) return;
           try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch (_) {}
           delete state.gridPlayers[acc.username];
           if (retries >= 5) {
@@ -891,7 +965,7 @@ async function startTilePlayer(acc, video, tile, retries = 0) {
             return;
           }
           startTilePlayer(acc, video, tile, retries + 1);
-        }, 1500);
+        }, previewRetryDelay(retries));
       });
     }
     video.addEventListener("loadedmetadata", () => {
@@ -907,8 +981,11 @@ async function startTilePlayer(acc, video, tile, retries = 0) {
       if (badge) { badge.classList.remove("rec"); badge.innerHTML = "<i></i>LIVE"; }
     });
   } catch (e) {
-    if (gen !== gridSignature || !tile.isConnected) return;
+    if (e?.name === "AbortError" || gen !== gridSignature || !tile.isConnected || !current()) return;
     tileStatus(tile, "no signal", true);
+    // Keep the controller alive on success: the error handlers below use it to
+    // ignore events from a player that has since been superseded.
+    if (current()) delete state.tileControllers[acc.username];
   }
 }
 
@@ -917,7 +994,7 @@ function renderAccounts() {
   const list = $("#accountsList");
   list.innerHTML = "";
   $("#accountsEmpty").classList.toggle("on", !state.accounts.length);
-  $("#navAccounts").textContent = String(state.accounts.length);
+  updateNavBadges();
 
   const anyAuto = state.accounts.some((a) => a.auto_record);
   const master = !!state.settings.auto_record;
@@ -1182,10 +1259,12 @@ function renderWatchlist() {
 
 /* ---------------------------------------------------------------- cookies */
 async function loadCookieProfiles() {
+  const token = ++state.cookieToken;
   try {
     const data = await api("/api/cookie-profiles");
+    if (token !== state.cookieToken) return;  // a newer navigation superseded this load
     renderCookieProfiles(data.profiles || []);
-  } catch (e) { toast(e.message, "error"); }
+  } catch (e) { if (token === state.cookieToken) toast(e.message, "error"); }
 }
 
 function renderCookieProfiles(profiles) {
@@ -1211,19 +1290,38 @@ function renderCookieProfiles(profiles) {
         <button class="mini-btn danger" data-del>Delete</button>
       </div>`;
     row.querySelector("[data-edit]").addEventListener("click", async () => {
+      resetCookieForm();
+      // The list endpoint never ships secrets. Ask for them explicitly through
+      // the guarded reveal route; a missing endpoint means read-only mode.
       let detail;
-      try { detail = await api(`/api/cookie-profiles/${p.index}`); }
-      catch (e) { toast(e.message, "error"); return; }
-      const profile = detail.profile;
+      try {
+        detail = await api(`/api/cookie-profiles/${p.index}/reveal`, { method: "POST" });
+      } catch (e) {
+        $("#cookieFormTitle").textContent = `${p.name} — values hidden (read-only)`;
+        $("#cookieCancel").hidden = false;
+        $("#cookieAdd").disabled = true;
+        toast(`Cookies for "${p.name}" cannot be displayed here — read-only.`, "warn");
+        return;
+      }
+      // Accept both the flat and profile-wrapped reveal response shapes.
+      const revealed = detail?.profile || detail || {};
+      const cookies = revealed.cookies;
+      if (!cookies || typeof cookies !== "object" || Array.isArray(cookies)) {
+        $("#cookieFormTitle").textContent = `${p.name} — values unavailable (read-only)`;
+        $("#cookieCancel").hidden = false;
+        $("#cookieAdd").disabled = true;
+        toast(`Cookies for "${p.name}" are unavailable — read-only.`, "warn");
+        return;
+      }
       // Reuse the form below the list instead of a plain prompt full of tokens.
-      $("#cookieName").value = profile.name || "";
-      $("#cookieJson").value = JSON.stringify(profile.cookies, null, 2);
-      $("#cookieFormTitle").textContent = `Edit profile — ${profile.name}`;
+      $("#cookieName").value = p.name || "";
+      $("#cookieJson").value = JSON.stringify(cookies, null, 2);
+      $("#cookieFormTitle").textContent = `Edit profile — ${p.name}`;
       $("#cookieAdd").textContent = "Save profile";
+      $("#cookieAdd").disabled = false;
       $("#cookieAdd").dataset.editIndex = String(p.index);
       $("#cookieCancel").hidden = false;
       $("#cookieJson").focus();
-      go("cookies");
     });
     row.querySelector("[data-del]").addEventListener("click", async () => {
       if (!confirm(`Delete cookie profile "${p.name}"? Accounts using it will move to profile 0.`)) return;
@@ -1295,6 +1393,7 @@ function renderRecordings() {
   list.forEach((rec) => {
     const row = document.createElement("div");
     row.className = "rec-row";
+    row.dataset.path = rec.path;  // lets a finished thumbnail update only this row
     const when = new Date((rec.mtime || 0) * 1000).toLocaleString();
     const selected = state.selectedRecordings.has(rec.path);
     const thumbnail = rec.thumbnail || state.thumbnailCache.get(rec.path);
@@ -1398,9 +1497,13 @@ function createRecordingThumbnail(rec) {
       width,
       height
     );
-    state.thumbnailCache.set(rec.path, canvas.toDataURL("image/jpeg", 0.72));
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+    state.thumbnailCache.set(rec.path, dataUrl);
     state.thumbnailPending.delete(rec.path);
-    if (state.page === "recordings") renderRecordings();
+    // Rebuilding the whole table for every generated thumbnail is O(n²).
+    // Update just this row's cell; the row is absent if the page/filter changed.
+    const cell = $(`.rec-row[data-path="${CSS.escape(rec.path)}"] .rec-thumb`);
+    if (cell) cell.innerHTML = `<img src="${dataUrl}" alt="" />`;
     video.remove();
   }, { once: true });
   video.addEventListener("error", () => {
@@ -1444,6 +1547,7 @@ function seekTo(t, precise = false) {
     else v.currentTime = target;
   } catch (_) { v.currentTime = target; }
   updateScrubber();
+  ensureScrubLoop();
 }
 
 function stepFrames(delta) {
@@ -1480,6 +1584,9 @@ function updateScrubber() {
   const pct = dur ? Math.max(0, Math.min(100, (t / dur) * 100)) : 0;
   $("#scrubProgress").style.width = `${pct}%`;
   $("#scrubHead").style.left = `${pct}%`;
+  const track = $("#scrubTrack");
+  track.setAttribute("aria-valuenow", String(Math.round(pct)));
+  track.setAttribute("aria-valuetext", `${fmtClock(t, true)} of ${fmtClock(dur)}`);
   $("#playerCurrent").textContent = fmtClock(t, true);
   $("#playerDuration").textContent = fmtClock(dur);
   const fps = state.playerMeta?.fps || 30;
@@ -1656,9 +1763,22 @@ function initPlayerZoom() {
 }
 
 function scrubLoop() {
-  if (!$("#playerModal").classList.contains("open")) return;
+  if (!$("#playerModal").classList.contains("open")) { state.scrubRAF = 0; return; }
   updateScrubber();
-  state.scrubRAF = requestAnimationFrame(scrubLoop);
+  const v = $("#recordingPlayer");
+  // No 60 fps DOM writes while the recording is paused and nobody is dragging.
+  if (!v.paused || state.scrubbing) state.scrubRAF = requestAnimationFrame(scrubLoop);
+  else state.scrubRAF = 0;
+}
+
+function ensureScrubLoop() {
+  if (!$("#playerModal").classList.contains("open")) return;
+  const v = $("#recordingPlayer");
+  if (!v.paused || state.scrubbing) {
+    if (!state.scrubRAF) state.scrubRAF = requestAnimationFrame(scrubLoop);
+  } else {
+    updateScrubber();
+  }
 }
 
 // All seeks of #scrubVideo go through one queue. The filmstrip builder and
@@ -1761,11 +1881,13 @@ async function openRecordingPlayer(rec) {
   state.modalReturnFocus = document.activeElement;
   modal.classList.add("open");
   modal.setAttribute("aria-hidden", "false");
+  setModalInert(true);
   $("#playToggle").focus();
   resetZoom(true);
   updatePlayToggle();
   cancelAnimationFrame(state.scrubRAF);
-  state.scrubRAF = requestAnimationFrame(scrubLoop);
+  state.scrubRAF = 0;
+  ensureScrubLoop();
   player.play().catch(() => {});
 
   try {
@@ -1779,6 +1901,8 @@ function closeRecordingPlayer() {
   state.scrubToken++;
   state.seekQueue = Promise.resolve();  // abandon any in-flight/queued seek
   cancelAnimationFrame(state.scrubRAF);
+  state.scrubRAF = 0;
+  state.scrubSeeking = false;
   const player = $("#recordingPlayer");
   player.pause();
   player.removeAttribute("src");
@@ -1791,6 +1915,7 @@ function closeRecordingPlayer() {
   resetZoom(true);
   $("#playerModal").classList.remove("open");
   $("#playerModal").setAttribute("aria-hidden", "true");
+  setModalInert(false);
   if (state.modalReturnFocus?.isConnected) state.modalReturnFocus.focus();
   state.modalReturnFocus = null;
   state.playerMeta = null;
@@ -1863,6 +1988,7 @@ function editSeek(t, precise = false) {
     else v.currentTime = target;
   } catch (_) { v.currentTime = target; }
   updateEditReadout();
+  ensureEditLoop();
 }
 
 function editBounds(writeInputs = false) {
@@ -1913,6 +2039,8 @@ function updateEditSelection(writeInputs = false) {
   $("#editHandleEnd").setAttribute("aria-valuemax", String(Math.round(dur * 100) / 100));
   $("#editHandleStart").setAttribute("aria-valuenow", s.toFixed(2));
   $("#editHandleEnd").setAttribute("aria-valuenow", e.toFixed(2));
+  $("#editHandleStart").setAttribute("aria-valuetext", fmtClock(s, true));
+  $("#editHandleEnd").setAttribute("aria-valuetext", fmtClock(e, true));
   $("#editLength").textContent = dur ? fmtClock(e - s, true) : "—";
   $("#editStartClock").textContent = dur ? fmtClock(s, true) : "—";
   $("#editEndClock").textContent = dur ? fmtClock(e, true) : "—";
@@ -1992,7 +2120,7 @@ function editReset() {
 }
 
 function editLoopTick() {
-  if (!$("#editorModal").classList.contains("open")) return;
+  if (!$("#editorModal").classList.contains("open")) { state.editRAF = 0; return; }
   const v = $("#editVideo");
   updateEditReadout();
   if (!v.paused && state.editPreviewing && !state.editDrag) {
@@ -2002,7 +2130,21 @@ function editLoopTick() {
       else { state.editPreviewing = false; editPause(); }
     }
   }
-  state.editRAF = requestAnimationFrame(editLoopTick);
+  if (!v.paused || state.editDrag || state.editScrubbing) {
+    state.editRAF = requestAnimationFrame(editLoopTick);
+  } else {
+    state.editRAF = 0;
+  }
+}
+
+function ensureEditLoop() {
+  if (!$("#editorModal").classList.contains("open")) return;
+  const v = $("#editVideo");
+  if (!v.paused || state.editDrag || state.editScrubbing) {
+    if (!state.editRAF) state.editRAF = requestAnimationFrame(editLoopTick);
+  } else {
+    updateEditReadout();
+  }
 }
 
 async function buildEditFilmstrip(token) {
@@ -2061,6 +2203,7 @@ async function openRecordingEditor(rec) {
   state.editPreviewing = false;
   state.editLastHoverTime = -1;
   cancelAnimationFrame(state.editRAF);
+  state.editRAF = 0;
 
   const v = $("#editVideo"), sv = $("#editScrubVideo");
   const url = recordingUrl(rec);
@@ -2082,6 +2225,7 @@ async function openRecordingEditor(rec) {
   state.modalReturnFocus = document.activeElement;
   modal.classList.add("open");
   modal.setAttribute("aria-hidden", "false");
+  setModalInert(true);
   $("#editPlayToggle").focus();
   updateEditPlayToggle();
   updateEditSelection();
@@ -2103,7 +2247,9 @@ async function openRecordingEditor(rec) {
   }
   $("#editEnd").value = dur.toFixed(2);
   updateEditSelection(true);
-  state.editRAF = requestAnimationFrame(editLoopTick);
+  cancelAnimationFrame(state.editRAF);
+  state.editRAF = 0;
+  ensureEditLoop();
   buildEditFilmstrip(token);
 }
 
@@ -2144,6 +2290,7 @@ function closeRecordingEditor() {
   if (!$("#editorModal").classList.contains("open")) return;
   cancelEditSave();
   cancelAnimationFrame(state.editRAF);
+  state.editRAF = 0;
   const v = $("#editVideo"), sv = $("#editScrubVideo");
   v.pause(); v.removeAttribute("src"); v.load();
   sv.pause(); sv.removeAttribute("src"); sv.load();
@@ -2152,6 +2299,7 @@ function closeRecordingEditor() {
   $("#editOpenResult").hidden = true;
   $("#editorModal").classList.remove("open");
   $("#editorModal").setAttribute("aria-hidden", "true");
+  setModalInert(false);
   if (state.modalReturnFocus?.isConnected) state.modalReturnFocus.focus();
   state.modalReturnFocus = null;
   state.editMeta = null;
@@ -2214,6 +2362,30 @@ function pollEditJob(jobId, token) {
   });
 }
 
+// A trim submitted while the bounded job pool is saturated returns 202 with a
+// pollable heavy-job token instead of an immediate trim job id.  Wait for the
+// job to be published so the normal progress poller can take over.
+function waitForHeavyJob(heavyToken, editToken) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + 20 * 1000;
+    const tick = async () => {
+      if (editToken !== state.editToken) { reject(new Error("cancelled")); return; }
+      if (Date.now() > deadline) { reject(new Error("Trim is still queued — check Activity")); return; }
+      try {
+        const data = await api(`/api/heavy-job?id=${encodeURIComponent(heavyToken)}`);
+        const job = data?.job || {};
+        if (job.id) { resolve(job.id); return; }
+        if (job.status === "error") { reject(new Error(job.error || "Trim failed")); return; }
+        showEditProgress(0, "Queued — waiting for a trim slot…");
+      } catch (e) {
+        // Transient poll failure: keep waiting until the deadline.
+      }
+      setTimeout(tick, 350);
+    };
+    tick();
+  });
+}
+
 async function saveEdit() {
   if (state.editBusy || !state.editRec) return;
   const dur = editDuration();
@@ -2235,7 +2407,12 @@ async function saveEdit() {
       body: JSON.stringify({ path: rec.path, start: s, end: e, name, mode }),
     });
     if (token !== state.editToken) return;
-    const jobId = res?.job?.id;
+    let jobId = res?.job?.id;
+    if (!jobId && res?.status === "queued" && res?.token) {
+      showEditProgress(0, "Queued — waiting for a trim slot…");
+      jobId = await waitForHeavyJob(res.token, token);
+      if (token !== state.editToken) return;
+    }
     if (!jobId) throw new Error("Trim job was not created");
     const done = await pollEditJob(jobId, token);
     if (token !== state.editToken) return;
@@ -2328,6 +2505,7 @@ function initVideoEditor() {
       if (!modal.classList.contains("open")) return;
       updateEditReadout();
       updateEditPlayToggle();
+      ensureEditLoop();
     })
   );
 
@@ -2370,8 +2548,19 @@ function initVideoEditor() {
 
   document.addEventListener("keydown", (ev) => {
     if (!modal.classList.contains("open")) return;
-    if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closeRecordingEditor(); return; }
-    if (/^(INPUT|TEXTAREA|SELECT)$/.test(ev.target?.tagName || "") || ev.target?.isContentEditable) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault(); ev.stopPropagation();
+      if (state.editBusy) { cancelEditSave(); toast("Stopped waiting — trim may still finish in background", "info"); }
+      else closeRecordingEditor();
+      return;
+    }
+    // Let a focused button keep its native Space/Enter activation. Transport
+    // and trim-handle controls are the explicit exceptions.
+    const target = ev.target;
+    if (/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(target?.tagName || "") || target?.isContentEditable) {
+      if (target?.id !== "editPlayToggle") return;
+    }
+    if (target?.getAttribute?.("role") === "button" && target?.id !== "editPlayToggle") return;
     if (ev.ctrlKey || ev.metaKey || ev.altKey || state.editBusy) return;
     const key = ev.key.toLowerCase();
     if (ev.key === " ") { ev.preventDefault(); ev.stopPropagation(); editTogglePlay(); }
@@ -2499,8 +2688,10 @@ function renderSessionTimeline() {
 }
 
 async function loadRequestStats() {
+  const token = ++state.requestStatsToken;
   try {
     const data = await api("/api/request-stats");
+    if (token !== state.requestStatsToken) return;
     const counts = data.counts || {};
     const grid = $("#requestGrid");
     if (!grid) return;
@@ -2523,7 +2714,7 @@ async function loadRequestStats() {
     $("#requestInfo").textContent = data.estimated_saved
       ? "Saved = checks skipped by the gate, not work performed"
       : "Counters are zero — run a few checks";
-  } catch (e) { toast(e.message, "error"); }
+  } catch (e) { if (token === state.requestStatsToken) toast(e.message, "error"); }
 }
 
 function renderStats() {
@@ -2741,19 +2932,27 @@ function renderEngine() {
 }
 
 /* ------------------------------------------------------------------ render */
+function updateNavBadges() {
+  $("#navAccounts").textContent = String(state.accounts.length);
+}
+
 function renderAll() {
   renderHero();
   renderStrip();
-  renderAccounts();
+  updateNavBadges();
+  if (state.page === "accounts") renderAccounts();
   renderSessions();
   renderWatchlist();
   renderEngine();
-  renderStats();
+  if (state.page === "stats") renderStats();
 }
 
 /* -------------------------------------------------------------------- SSE */
 let es = null;
+let sseReconnectTimer = 0;
 function connectSSE() {
+  clearTimeout(sseReconnectTimer);
+  sseReconnectTimer = 0;
   if (es) try { es.close(); } catch (_) {}
   es = new EventSource("/api/events");
   es.onopen = () => {
@@ -2768,13 +2967,25 @@ function connectSSE() {
     conn.title = "Reconnecting…";
     conn.setAttribute("aria-label", "Reconnecting…");
     try { es.close(); } catch (_) {}
-    setTimeout(connectSSE, 2500);
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = setTimeout(connectSSE, 2500);
   };
   es.onmessage = (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch (_) { return; }
     handleEvent(msg);
   };
+}
+
+// SSE can fire while any page is visible. Only touch the DOM of the page the
+// user is actually looking at; hidden pages are rendered when navigated to.
+function renderStudioLive() {
+  if (state.page !== "studio") return;
+  renderStrip();
+  renderWatchlist();
+  renderSessions();
+  renderEngine();
+  renderHero();
 }
 
 function handleEvent(msg) {
@@ -2793,12 +3004,9 @@ function handleEvent(msg) {
     case "accounts":
       state.accounts = msg.accounts || state.accounts;
       pruneHeroStream();  // hero went offline or disappeared from the account list
-      renderAccounts();
-      renderStrip();
-      renderWatchlist();
-      renderSessions();
-      renderEngine();
-      renderHero();
+      if (state.page === "accounts") renderAccounts();
+      updateNavBadges();
+      renderStudioLive();
       break;
     case "account": {
       const acc = msg.account;
@@ -2806,12 +3014,9 @@ function handleEvent(msg) {
       const i = state.accounts.findIndex((a) => a.username === acc.username);
       if (i >= 0) state.accounts[i] = acc; else state.accounts.push(acc);
       pruneHeroStream();  // don't keep playing a stream for an offline hero
-      renderAccounts();
-      renderStrip();
-      renderWatchlist();
-      renderSessions();
-      renderEngine();
-      renderHero();
+      if (state.page === "accounts") renderAccounts();
+      updateNavBadges();
+      renderStudioLive();
       if (state.hero?.username === acc.username && acc.live && !heroStreamActive()
           && state.view === "hero" && state.page === "studio") playHero(acc, 0);
       break;
@@ -2828,10 +3033,7 @@ function handleEvent(msg) {
         if (msg.job.status === "done") playBeep("info");
         else if (msg.job.status === "error") playBeep("error");
       }
-      renderSessions();
-      renderStrip();
-      renderEngine();
-      renderHero();
+      renderStudioLive();
       break;
     }
     case "recordings":
@@ -3117,6 +3319,7 @@ function resetCookieForm() {
   $("#cookieJson").value = "";
   $("#cookieFormTitle").textContent = "Add a profile";
   $("#cookieAdd").textContent = "Add profile";
+  $("#cookieAdd").disabled = false;
   delete $("#cookieAdd").dataset.editIndex;
   $("#cookieCancel").hidden = true;
 }
@@ -3152,12 +3355,20 @@ $("#heroRecord").addEventListener("click", () => {
 });
 $("#heroCheck").addEventListener("click", async () => {
   const acc = currentHero();
-  if (!acc) return;
+  const btn = $("#heroCheck");
+  if (!acc || btn.disabled) return;
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.textContent = "Checking…";
   toast(`Checking @${acc.username}…`);
   try {
     const res = await api(`/api/accounts/${encodeURIComponent(acc.username)}/check`, { method: "POST" });
     if (res.account?.live) playHero(res.account, 0, true);
   } catch (e) { toast(e.message, "error"); }
+  finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
 });
 $("#heroTiktok").addEventListener("click", () => {
   const acc = currentHero();
@@ -3201,7 +3412,11 @@ $("#fullscreenBtn").addEventListener("click", () => {
   const hero = $(".hero");
   if (document.fullscreenElement) document.exitFullscreen();
   else hero.requestFullscreen?.().catch?.(() => {});
-  $("#fullscreenBtn").setAttribute("aria-pressed", String(!document.fullscreenElement));
+});
+// Fullscreen state settles asynchronously; drive aria-pressed from the event
+// rather than from a snapshot taken before the request resolves.
+document.addEventListener("fullscreenchange", () => {
+  $("#fullscreenBtn").setAttribute("aria-pressed", String(!!document.fullscreenElement));
 });
 async function checkAllAccounts(button) {
   const buttons = [$("#checkAllBtn"), $("#checkAllBtn2")].filter(Boolean);
@@ -3290,7 +3505,7 @@ $("#playToggle").addEventListener("click", togglePlay);
 initPlayerZoom();
 initVideoEditor();
 ["play", "pause", "seeked", "timeupdate", "loadedmetadata"].forEach((evt) =>
-  $("#recordingPlayer").addEventListener(evt, updateScrubber)
+  $("#recordingPlayer").addEventListener(evt, () => { updateScrubber(); ensureScrubLoop(); })
 );
 $("#recordingPlayer").addEventListener("play", updatePlayToggle);
 $("#recordingPlayer").addEventListener("pause", updatePlayToggle);
@@ -3301,21 +3516,37 @@ scrubTrack.addEventListener("mouseleave", () => {
   $("#scrubTooltip").style.display = "none";
   state.lastHoverTime = -1;
 });
-scrubTrack.addEventListener("mousedown", (ev) => {
+scrubTrack.addEventListener("pointerdown", (ev) => {
+  if (ev.pointerType === "mouse" && ev.button !== 0) return;
   state.scrubbing = true;
+  try { scrubTrack.setPointerCapture(ev.pointerId); } catch (_) {}
   $("#recordingPlayer").pause();
   updatePlayToggle();
   seekTo(scrubFraction(ev) * playerDuration());
+  ensureScrubLoop();
+  ev.preventDefault();
 });
-window.addEventListener("mousemove", (ev) => {
+scrubTrack.addEventListener("pointermove", (ev) => {
   if (state.scrubbing) seekTo(scrubFraction(ev) * playerDuration());
 });
-window.addEventListener("mouseup", () => { state.scrubbing = false; });
+const endScrub = () => {
+  if (!state.scrubbing) return;
+  state.scrubbing = false;
+  ensureScrubLoop();
+};
+scrubTrack.addEventListener("pointerup", endScrub);
+scrubTrack.addEventListener("pointercancel", endScrub);
 
 document.addEventListener("keydown", (e) => {
   if (!$("#playerModal").classList.contains("open")) return;
   if (e.ctrlKey || e.metaKey || e.altKey) return;
-  if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || "") || e.target?.isContentEditable) return;
+  // A focused button must keep its native Space/Enter behaviour. #playToggle is
+  // the intentional transport exception; the trim handles are not buttons.
+  const target = e.target;
+  if (/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(target?.tagName || "") || target?.isContentEditable) {
+    if (target?.id !== "playToggle") return;
+  }
+  if (target?.getAttribute?.("role") === "button" && target?.id !== "playToggle") return;
   const v = $("#recordingPlayer");
   const key = e.key.toLowerCase();
   if (e.key === " ") { e.preventDefault(); togglePlay(); }
@@ -3351,7 +3582,11 @@ $("#resetRequests").addEventListener("click", async () => {
   } catch (e) { toast(e.message, "error"); }
 });
 $("#refreshRecs").addEventListener("click", loadRecordings);
-$("#recSearch").addEventListener("input", renderRecordings);
+let recSearchTimer = 0;
+$("#recSearch").addEventListener("input", () => {
+  clearTimeout(recSearchTimer);
+  recSearchTimer = setTimeout(renderRecordings, 120);
+});
 $("#saveSettings").addEventListener("click", saveSettings);
 const markSettingsDirty = (e) => {
   if (e.target.matches("input, select, textarea")) $("#settingsDirty").textContent = "Unsaved changes";
@@ -3426,8 +3661,10 @@ document.addEventListener("keydown", (e) => {
     || document.activeElement?.isContentEditable;
   if (e.key === "/" && !typing) {
     e.preventDefault();
-    // In Multiview the top bar is hidden, so focus the inline add box.
-    const target = state.view === "grid" ? $("#mvAddInput") : $("#quickAdd");
+    // In Multiview the top bar is hidden, so focus the inline add box — but
+    // only while Studio is actually visible; state.view persists on other pages.
+    const target = (state.page === "studio" && state.view === "grid")
+      ? $("#mvAddInput") : $("#quickAdd");
     if (target) target.focus();
   }
   if (e.key === "Escape") {

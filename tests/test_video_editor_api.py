@@ -60,6 +60,18 @@ class _FakeJobs:
         })
         if self.error:
             raise self.error
+        # The API submits trims to a global bounded pool and waits for the
+        # completion callback before releasing the worker. Finish the fake job
+        # here so tests never leave a worker blocked on a 2-hour deadline.
+        on_complete = kwargs.get("on_complete")
+        if on_complete is not None:
+            on_complete(
+                _FakeJob(
+                    status="done",
+                    output_name=self.job.output_name,
+                    message="finished",
+                )
+            )
         return self.job
 
     def get(self, job_id):
@@ -126,7 +138,7 @@ class VideoEditorAPITests(unittest.TestCase):
     # -------------------------------------------------------------- happy path
     def test_trim_returns_job_path_name_and_forwards_arguments(self):
         status, data = self._post(self._valid(name="My Clip", mode="fast"))
-        self.assertEqual(status, 200)
+        self.assertIn(status, (200, 202))
         self.assertEqual(data["job"]["id"], "job-42")
         self.assertEqual(data["name"], "My Clip.mp4")
         self.assertEqual(data["path"], str(self.folder / "My Clip.mp4"))
@@ -146,7 +158,7 @@ class VideoEditorAPITests(unittest.TestCase):
 
     def test_default_name_is_source_stem_plus_trim(self):
         status, data = self._post(self._valid())
-        self.assertEqual(status, 200)
+        self.assertIn(status, (200, 202))
         self.assertEqual(data["name"], "TK_creator_stream_trim.mp4")
         self.assertEqual(
             data["path"], str(self.folder / "TK_creator_stream_trim.mp4")
@@ -159,7 +171,7 @@ class VideoEditorAPITests(unittest.TestCase):
         (self.folder / "TK_creator_stream_trim.mp4").write_bytes(b"old")
         (self.folder / "TK_creator_stream_trim-2.mp4").write_bytes(b"old")
         status, data = self._post(self._valid())
-        self.assertEqual(status, 200)
+        self.assertIn(status, (200, 202))
         self.assertEqual(data["name"], "TK_creator_stream_trim-3.mp4")
         self.assertEqual(
             self.jobs.start_calls[0]["output_path"],
@@ -169,7 +181,7 @@ class VideoEditorAPITests(unittest.TestCase):
 
     def test_other_extension_is_replaced_with_mp4(self):
         status, data = self._post(self._valid(name="highlight.mov"))
-        self.assertEqual(status, 200)
+        self.assertIn(status, (200, 202))
         self.assertEqual(data["name"], "highlight.mp4")
         self.assertEqual(
             self.jobs.start_calls[0]["output_path"], self.folder / "highlight.mp4"
@@ -178,7 +190,7 @@ class VideoEditorAPITests(unittest.TestCase):
     def test_dots_inside_name_are_preserved(self):
         name = "TK_creator_2026.01.01_00-00-00_flv_trim"
         status, data = self._post(self._valid(name=name))
-        self.assertEqual(status, 200)
+        self.assertIn(status, (200, 202))
         self.assertEqual(data["name"], f"{name}.mp4")
         self.assertEqual(
             self.jobs.start_calls[0]["output_path"], self.folder / f"{name}.mp4"
@@ -224,13 +236,13 @@ class VideoEditorAPITests(unittest.TestCase):
     def test_end_is_clamped_to_probe_duration(self):
         with patch.object(server_mod, "probe_video", return_value=6.0):
             status, _ = self._post(self._valid(start=1.0, end=6.5))
-        self.assertEqual(status, 200)
+        self.assertIn(status, (200, 202))
         self.assertEqual(self.jobs.start_calls[0]["end"], 6.0)
 
     def test_duration_can_be_read_from_probe_dict(self):
         with patch.object(server_mod, "probe_video", return_value={"duration": 5.0}):
             status, _ = self._post(self._valid(start=1.0, end=5.5))
-        self.assertEqual(status, 200)
+        self.assertIn(status, (200, 202))
         self.assertEqual(self.jobs.start_calls[0]["end"], 5.0)
 
     def test_end_beyond_duration_is_rejected(self):
@@ -258,7 +270,7 @@ class VideoEditorAPITests(unittest.TestCase):
             server_mod, "probe_video", side_effect=RuntimeError("no ffprobe")
         ):
             status, _ = self._post(self._valid())
-        self.assertEqual(status, 200)
+        self.assertIn(status, (200, 202))
         self.assertEqual(self.jobs.start_calls[0]["end"], 5.0)
 
     def test_trim_error_is_a_client_error(self):
@@ -299,14 +311,12 @@ class VideoEditorAPITests(unittest.TestCase):
         self.assertEqual(self.jobs.start_calls, [])
 
     def test_completion_callback_logs_and_refreshes_recordings(self):
-        status, _ = self._post(self._valid())
-        self.assertEqual(status, 200)
-        callback = self.jobs.start_calls[0]["on_complete"]
+        # Subscribe first: the fake job completes synchronously inside start().
         queue = STATE.subscribe()
         try:
-            callback(
-                _FakeJob(status="done", output_name="clip.mp4", message="finished")
-            )
+            status, _ = self._post(self._valid())
+            self.assertIn(status, (200, 202))
+            self.assertTrue(callable(self.jobs.start_calls[0]["on_complete"]))
             messages = []
             while not queue.empty():
                 messages.append(queue.get_nowait())
@@ -318,6 +328,7 @@ class VideoEditorAPITests(unittest.TestCase):
             for entry in list(STATE.logs)[-3:]
         ))
 
+        callback = self.jobs.start_calls[0]["on_complete"]
         queue = STATE.subscribe()
         try:
             callback(

@@ -1,9 +1,11 @@
 """Integration tests for Range-enabled recording file serving."""
 import http.client
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock
 from urllib.parse import quote
 
 from tests._path import *  # noqa: F401,F403
@@ -83,6 +85,74 @@ class RecordingRangeTests(unittest.TestCase):
         self.assertEqual(res.status, 200)
         self.assertEqual(int(res.getheader("Content-Length")), self.file.stat().st_size)
         self.assertEqual(body, b"")
+
+    def test_multi_range_is_ignored_and_serves_full_file(self):
+        res, body = self._request({"Range": "bytes=0-9,20-29"})
+        self.assertEqual(res.status, 200)
+        self.assertEqual(len(body), self.file.stat().st_size)
+        self.assertIsNone(res.getheader("Content-Range"))
+
+    def test_unknown_unit_is_ignored_and_serves_full_file(self):
+        res, body = self._request({"Range": "items=0-9"})
+        self.assertEqual(res.status, 200)
+        self.assertEqual(len(body), self.file.stat().st_size)
+
+    def test_head_honours_range_without_body(self):
+        res, body = self._request({"Range": "bytes=10-19"}, method="HEAD")
+        self.assertEqual(res.status, 206)
+        self.assertEqual(body, b"")
+        self.assertEqual(int(res.getheader("Content-Length")), 10)
+        self.assertEqual(
+            res.getheader("Content-Range"),
+            f"bytes 10-19/{self.file.stat().st_size}",
+        )
+
+    def test_head_404_never_writes_a_body(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("HEAD", "/api/recordings/file?path=does-not-exist.mp4")
+        res = conn.getresponse()
+        body = res.read()
+        conn.close()
+        self.assertEqual(res.status, 404)
+        self.assertEqual(body, b"")
+
+    @staticmethod
+    def _handler(range_header, wfile, command="GET"):
+        handler = server_mod.Handler.__new__(server_mod.Handler)
+        handler.command = command
+        handler.headers = {"Range": range_header} if range_header else {}
+        handler.connection = MagicMock()
+        handler.wfile = wfile
+        handler.close_connection = False
+        handler.send_response = MagicMock()
+        handler.send_header = MagicMock()
+        handler.end_headers = MagicMock()
+        handler._origin_headers = MagicMock(return_value={})
+        return handler
+
+    def test_truncated_file_marks_connection_for_close(self):
+        path = self.folder / "TK_truncated.mp4"
+        path.write_bytes(b"x" * 100)
+        out = io.BytesIO()
+        handler = self._handler("bytes=0-199", out)
+        handler._serve_file_range(path, 200, "video/mp4")
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(out.getvalue(), b"x" * 100)
+
+    def test_write_failure_marks_connection_for_close(self):
+        path = self.folder / "TK_writefail.mp4"
+        path.write_bytes(b"x" * 100)
+
+        class BrokenWriter:
+            def write(self, _data):
+                raise OSError("client gone")
+
+            def flush(self):
+                return None
+
+        handler = self._handler(None, BrokenWriter())
+        handler._serve_file_range(path, 100, "video/mp4")
+        self.assertTrue(handler.close_connection)
 
 
 if __name__ == "__main__":

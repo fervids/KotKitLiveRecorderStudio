@@ -620,5 +620,86 @@ class NonApiPathTests(ContractTestCase):
         self.assertNotIn("wait_turn(", notifier_source)
 
 
+class PacerMetricsAgreementTests(ContractTestCase):
+    """H3: the displayed factor must be the pacer's factor, not a copy."""
+
+    def test_displayed_factor_follows_the_pacer_after_simulated_429s(self):
+        from core import tiktok_api as api_mod
+
+        with patch.object(api_mod, "_DEFAULT_PACER", None):
+            pacer = api_mod._default_pacer()
+        if pacer is None or not callable(getattr(pacer, "adaptive_factor", None)):
+            self.skipTest("pacing module unavailable")
+        hook = getattr(pacer, "outcome_hook", None)
+        self.assertTrue(callable(hook))
+        self.assertIs(hook(), request_metrics.record_outcome)
+
+        for _ in range(3):
+            pacer.record_outcome("api", 429, 120)
+        snap = request_metrics.snapshot()
+        self.assertAlmostEqual(snap["adaptive_factor"], pacer.adaptive_factor())
+        self.assertEqual(snap["rate_limit_hits"], 3)
+        self.assertEqual(snap["outcome_count"], 3)
+
+        for _ in range(20):
+            pacer.record_outcome("api", 200, 20)
+        self.assertAlmostEqual(
+            request_metrics.snapshot()["adaptive_factor"], pacer.adaptive_factor()
+        )
+
+    def test_get_browser_honours_pacer_retry_delay_on_429(self):
+        from core.tiktok_api import TikTokAPI
+
+        api = TikTokAPI(proxy=None, cookies=None, use_tikrec=False)
+        api._wait_for_gap = lambda context="api": None
+        sleeps = []
+        api._sleep = sleeps.append
+        seen = []
+
+        def retry_delay(status, headers, attempt):
+            seen.append((status, dict(headers or {}), attempt))
+            return 42.0
+
+        api.pacer = SimpleNamespace(
+            retry_delay=retry_delay,
+            record_outcome=lambda *args, **kwargs: None,
+        )
+        responses = iter(
+            [
+                SimpleNamespace(status_code=429, headers={"Retry-After": "5"}, text=""),
+                SimpleNamespace(status_code=200, headers={}, text="ok"),
+            ]
+        )
+        calls = []
+
+        class Client:
+            def get(self, url, **kwargs):
+                calls.append(url)
+                return next(responses)
+
+        api.http_client = Client()
+        result = api._get_browser("https://www.tiktok.com/api/test")
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleeps, [42.0])
+        self.assertEqual(seen[0][0], 429)
+        self.assertEqual(seen[0][1]["Retry-After"], "5")
+        self.assertEqual(seen[0][2], 0)
+
+
+class LazyP95Tests(ContractTestCase):
+    """LOW-11: AIMD must not sort the bounded history on each response."""
+
+    def test_record_outcome_never_calls_percentile(self):
+        pacing = _require(self, pc, "http_utils.pacing")
+        pacer = _pacer(pacing)
+        with patch.object(
+            pacing, "percentile", side_effect=AssertionError("p95 sorted eagerly")
+        ):
+            for _ in range(250):
+                pacer.record_outcome("api", 200, 6000)
+        self.assertGreaterEqual(pacer.adaptive_factor(), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

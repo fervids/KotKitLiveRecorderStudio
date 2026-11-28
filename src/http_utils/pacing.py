@@ -28,6 +28,33 @@ __all__ = ["PacingPolicy", "RequestPacer", "retry_after_seconds"]
 _HISTORY = 200
 _ACTIVE_HOURS_RE = re.compile(r"^\s*(\d{1,2})\s*-\s*(\d{1,2})\s*$")
 
+
+def percentile(values, q: float) -> float:
+    """Nearest-rank percentile of *values* (the one AIMD decision threshold).
+
+    Kept as a module-level helper so the metrics facade can compute its
+    *display-only* p95 lazily in ``snapshot()`` without maintaining a second
+    percentile implementation.
+    """
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, math.ceil(q * len(ordered)) - 1))
+    return float(ordered[index])
+
+
+def slow_sample_threshold(sample_count: int, q: float = 0.95) -> int:
+    """Minimum count of samples above the slow threshold for p95 > threshold.
+
+    ``percentile(values, 0.95) > T`` is equivalent to at least
+    ``n - ceil(0.95 * n) + 1`` samples being greater than T.  Comparing a
+    running counter against this number avoids sorting the whole history on
+    every response while preserving the AIMD decision exactly.
+    """
+    if sample_count <= 0:
+        return 1
+    return sample_count - math.ceil(q * sample_count) + 1
+
 # AIMD: a small multiplicative penalty for negative signals, and a slow
 # additive recovery so single mistakes do not permanently cripple throughput.
 _ADAPTIVE_MULTIPLIER = 1.5
@@ -62,6 +89,10 @@ class PacingPolicy:
     quiet_hours_scale: float = 3.0
     idle_probability: float = 0.1
     idle_max_s: float = 180.0
+    # Compatibility mode for the metrics facade: penalise each individually
+    # slow response (the historical metrics behaviour) instead of using the
+    # rolling p95 transition. Default False preserves the pacer's semantics.
+    penalty_per_response: bool = False
 
 
 def retry_after_seconds(value: Any, *, now: float | None = None) -> float | None:
@@ -152,6 +183,9 @@ class RequestPacer:
         # True once the multiplicative slow-p95 penalty has been applied;
         # it is charged only on the transition into the slow state.
         self._slow_p95 = False
+        # Running count of latencies above _P95_SLOW_MS. Let us decide the
+        # AIMD transition without sorting the bounded history each response.
+        self._slow_latency_count = 0
         self._cooldown_until = 0.0
 
         self._wall_anchor = time.time()
@@ -166,11 +200,8 @@ class RequestPacer:
 
     @staticmethod
     def _percentile(values: deque[float], q: float) -> float:
-        if not values:
-            return 0.0
-        ordered = sorted(values)
-        index = min(len(ordered) - 1, max(0, math.ceil(q * len(ordered)) - 1))
-        return float(ordered[index])
+        """Back-compatible alias for the shared :func:`percentile` helper."""
+        return percentile(values, q)
 
     @staticmethod
     def _is_active_hour(hour: int, active_hours: str) -> bool:
@@ -266,6 +297,20 @@ class RequestPacer:
         """Current AIMD slowdown multiplier (``1.0`` means no slowdown)."""
         with self._lock:
             return self._adaptive
+
+    def outcome_hook(self):
+        """Return the hook fed by :meth:`record_outcome` (may be ``None``)."""
+        with self._lock:
+            return self._on_outcome
+
+    def set_outcome_hook(self, hook) -> None:
+        """Replace the outcome hook so one pacer can feed the metrics facade.
+
+        This makes the pacer the single source of truth for AIMD: observers
+        receive outcomes through this hook instead of recomputing the factor.
+        """
+        with self._lock:
+            self._on_outcome = hook
 
     def cooldown_remaining(self) -> float:
         """Seconds left in the cooldown established by a retry signal."""
@@ -464,14 +509,45 @@ class RequestPacer:
             code = 0
 
         with self._lock:
-            self._latencies.append(latency)
+            # Keep the bounded history, but decide the p95 threshold with an
+            # O(1) running counter instead of sorting up to 200 floats on
+            # every response. The comparison is exactly equivalent to
+            # ``percentile(self._latencies, 0.95) > _P95_SLOW_MS``.
+            latencies = self._latencies
+            if len(latencies) == latencies.maxlen:
+                evicted = latencies[0]
+                if evicted > _P95_SLOW_MS:
+                    self._slow_latency_count -= 1
+            latencies.append(latency)
+            if latency > _P95_SLOW_MS:
+                self._slow_latency_count += 1
             self._statuses.append(code)
             throttled = code in (429, 403)
+            if self.policy.penalty_per_response:
+                # Legacy metrics compatibility: only the offending slow
+                # response is penalised, independent of the rolling p95.
+                slow = (not throttled) and latency > _P95_SLOW_MS
+            else:
+                slow = (not throttled) and (
+                    self._slow_latency_count
+                    >= slow_sample_threshold(len(latencies))
+                )
+            # Charge the multiplicative penalty only once when entering the
+            # slow-p95 state; otherwise it compounds on every clean outcome
+            # and saturates at _ADAPTIVE_MAX within a handful of calls.
+            # penalty_per_response is the legacy metrics facade's compatibility
+            # mode and is False for every real pacer.
+            penalise = throttled or (
+                slow and (self.policy.penalty_per_response or not self._slow_p95)
+            )
             if throttled:
                 self._rate_limit_hits += 1
+            if penalise:
                 self._clean_streak = 0
                 if self.policy.adaptive_enabled:
-                    self._adaptive = min(_ADAPTIVE_MAX, self._adaptive * _ADAPTIVE_MULTIPLIER)
+                    self._adaptive = min(
+                        _ADAPTIVE_MAX, self._adaptive * _ADAPTIVE_MULTIPLIER
+                    )
             else:
                 self._clean_streak += 1
                 if (
@@ -480,16 +556,7 @@ class RequestPacer:
                     and self._clean_streak >= _CLEAN_BEFORE_RECOVERY
                 ):
                     self._adaptive = max(1.0, self._adaptive - _ADAPTIVE_ADDITIVE)
-            p95 = self._percentile(self._latencies, 0.95)
-            slow = (not throttled) and p95 > _P95_SLOW_MS
-            # Charge the multiplicative penalty only once when entering the
-            # slow-p95 state; otherwise it compounds on every clean outcome
-            # and saturates at _ADAPTIVE_MAX within a handful of calls.
             if slow and not self._slow_p95:
-                if self.policy.adaptive_enabled:
-                    self._adaptive = min(
-                        _ADAPTIVE_MAX, self._adaptive * _ADAPTIVE_MULTIPLIER
-                    )
                 self._slow_p95 = True
             elif not slow:
                 self._slow_p95 = False

@@ -2,14 +2,30 @@
 __pycache__/
 *.py[cod]
 .venv/
+*.egg-info/
+
+# Build artifacts
+dist/
+build/
+*.whl
+*.tar.gz
+
+# Tool caches
+.pytest_cache/
+.ruff_cache/
 
 # Local data
 gui_state.json
 gui_state.sqlite3
 gui_state.sqlite3-*
+*.sqlite3-wal
+*.sqlite3-shm
 src/cookies.json
 src/cookies-*.json
 *.log
+
+# Local test captures
+baseline_tests.txt
 
 # Recordings
 *.mp4

@@ -1,8 +1,22 @@
 """Tests for the embedded SQLite state persistence layer."""
+import atexit
+import os
+import shutil
+import tempfile
+
+# Redirect live app-data paths before importing any app module: the
+# module-level STATE must never open a real user database during tests.
+if not os.environ.get("TIKTOK_RECORDER_DATA_DIR"):
+    _TEST_DATA_DIR = tempfile.mkdtemp(prefix="agent7-tests-storage-")
+    os.environ["TIKTOK_RECORDER_DATA_DIR"] = _TEST_DATA_DIR
+    atexit.register(shutil.rmtree, _TEST_DATA_DIR, ignore_errors=True)
+
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
+from unittest.mock import patch
 from contextlib import closing
 from pathlib import Path
 
@@ -190,8 +204,15 @@ class RobustnessTests(StorageTestCase):
         storage.save(payload)
         self.set_meta(self.path, "schema_version", 99)
 
-        self.assertEqual(storage.load(), payload)
-        storage.save(payload)
+        loaded = storage.load()
+        self.assertEqual(loaded["schema_version"], 99)
+        self.assertEqual(
+            {k: v for k, v in loaded.items() if k != "schema_version"},
+            {k: v for k, v in payload.items() if k != "schema_version"},
+        )
+        # A build that does not understand v99 must never write into it.
+        with self.assertRaises(storage_mod.StateSchemaTooNew):
+            storage.save(payload)
         with closing(sqlite3.connect(str(self.path))) as conn:
             version = conn.execute(
                 "SELECT value FROM meta WHERE key = 'schema_version'"
@@ -275,6 +296,129 @@ class ReopenTests(StorageTestCase):
         storage.save(payload)
         storage.close()
         self.assertEqual(storage.load(), payload)
+
+
+class SafetyTests(StorageTestCase):
+    """Regressions for destructive/lossy storage behaviour."""
+
+    def _quarantined(self):
+        return sorted(self.path.parent.glob(self.path.name + ".corrupt-*"))
+
+    def test_locked_database_is_not_quarantined_or_destroyed(self):
+        payload = make_payload("locked")
+        writer = self.new_storage()
+        writer.save(payload)
+        holder = sqlite3.connect(
+            str(self.path), timeout=0.2, check_same_thread=False
+        )
+        holder.execute("BEGIN EXCLUSIVE")
+        holder.execute("UPDATE settings SET value = '\"changed\"'")
+        try:
+            with patch.object(storage_mod, "_BUSY_TIMEOUT_S", 0.05), \
+                 patch.object(storage_mod, "_RETRY_DELAYS", (0.01, 0.01)):
+                reader = self.new_storage()
+                self.assertEqual(reader.load(), default_payload())
+            self.assertEqual(self._quarantined(), [])
+        finally:
+            holder.rollback()
+            holder.close()
+        self.assertEqual(writer.load(), payload)
+
+    def test_bounded_busy_retry_can_recover(self):
+        payload = make_payload("retry")
+        writer = self.new_storage()
+        writer.save(payload)
+        holder = sqlite3.connect(
+            str(self.path), timeout=0.2, check_same_thread=False
+        )
+        holder.execute("BEGIN EXCLUSIVE")
+
+        def release():
+            time.sleep(0.22)
+            holder.rollback()
+
+        thread = threading.Thread(target=release)
+        thread.start()
+        try:
+            with patch.object(storage_mod, "_BUSY_TIMEOUT_S", 0.1), \
+                 patch.object(storage_mod, "_RETRY_DELAYS", (0.05, 0.05)):
+                reader = self.new_storage()
+                loaded = reader.load()
+        finally:
+            thread.join()
+            holder.close()
+        self.assertEqual(loaded, payload)
+        self.assertEqual(self._quarantined(), [])
+
+    def test_genuine_corruption_is_quarantined_not_deleted(self):
+        garbage = b"this is not a sqlite database at all"
+        self.path.write_bytes(garbage)
+        storage = self.new_storage()
+        self.assertEqual(storage.load(), default_payload())
+        quarantined = self._quarantined()
+        self.assertEqual(len(quarantined), 1)
+        self.assertEqual(quarantined[0].read_bytes(), garbage)
+        self.assertTrue(self.path.exists())
+        payload = make_payload("after-corruption")
+        storage.save(payload)
+        self.assertEqual(storage.load(), payload)
+
+    def test_wrong_shaped_table_self_heals_and_preserves_backup(self):
+        storage = self.new_storage()
+        payload = make_payload("heal", count=2)
+        storage.save(payload)
+        with closing(sqlite3.connect(str(self.path))) as conn:
+            conn.execute("ALTER TABLE settings RENAME TO settings_old")
+            conn.execute(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, bogus TEXT NOT NULL)"
+            )
+            conn.execute("INSERT INTO settings VALUES ('legacy', 'x')")
+            conn.commit()
+        reader = self.new_storage()
+        loaded = reader.load()
+        self.assertEqual(loaded["accounts"], payload["accounts"])
+        self.assertEqual(loaded["settings"], {})
+        with closing(sqlite3.connect(str(self.path))) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(settings)")}
+            self.assertEqual(columns, {"key", "value"})
+            backups = [
+                row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type='table' AND name LIKE 'settings_backup_%'"
+                )
+            ]
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(
+                conn.execute(f'SELECT COUNT(*) FROM "{backups[0]}"').fetchone()[0], 1
+            )
+        reader.save(make_payload("healed"))
+        self.assertEqual(reader.load()["accounts"][0]["username"], "user0")
+
+    def test_empty_payload_cannot_clobber_nonempty_state(self):
+        storage = self.new_storage()
+        payload = make_payload("keep")
+        storage.save(payload)
+        with self.assertRaises(storage_mod.StateStorageError):
+            storage.save(default_payload())
+        self.assertEqual(storage.load(), payload)
+        storage.save(default_payload(), allow_empty=True)
+        self.assertEqual(storage.load(), default_payload())
+
+    def test_case_collisions_do_not_rollback_whole_save(self):
+        storage = self.new_storage()
+        payload = make_payload("collide")
+        payload["accounts"] = [
+            {"username": "User", "tags": ["first"]},
+            {"username": "user", "tags": ["last"]},
+        ]
+        payload["settings"] = {1: "one", "1": "two"}
+        payload["stats"] = {"User": {"sessions": 1}, "user": {"sessions": 2}}
+        storage.save(payload)
+        loaded = storage.load()
+        self.assertEqual(len(loaded["accounts"]), 1)
+        self.assertEqual(loaded["accounts"][0]["tags"], ["last"])
+        self.assertEqual(loaded["settings"], {"1": "two"})
+        self.assertEqual(loaded["stats"]["user"]["sessions"], 2)
 
 
 if __name__ == "__main__":

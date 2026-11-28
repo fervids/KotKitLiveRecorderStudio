@@ -7,14 +7,18 @@ name = "tiktok-live-recorder"
 version = "7.7.1"
 description = "Local web UI for previewing and recording TikTok live streams"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
-    "ffmpeg-python>=0.2.0",
-    "telethon>=1.42.0",
-    "distro>=1.9.0",
-    "curl_cffi>=0.12.0",
-    "requests>=2.32.0",
+    # Kept for the legacy recorder core's FLV->MP4 helper; the web UI builds
+    # ffmpeg argv directly. Upper bounds are deliberate: future majors have
+    # broken the impersonation/transport APIs this project relies on.
+    "ffmpeg-python>=0.2.0,<0.3",
+    "telethon>=1.42.0,<2",       # optional Telegram upload, imported lazily
+    "distro>=1.9.0,<2",          # Termux detection (unused on Windows, harmless)
+    "curl_cffi>=0.12.0,<0.18",
+    "requests>=2.32.0,<3",
 ]
 
 [project.scripts]

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -48,10 +49,51 @@ def _renamed(path: str, extension: str) -> str:
     return str(p.with_name(base + extension))
 
 
+def _discard_partial_outputs(path: str) -> None:
+    """Delete a failed conversion's MP4 and any ffmpeg temporary files.
+
+    The recordings browser globs ``*.mp4`` and labels matches as completed, so
+    a partial file left by a failed ffmpeg run must never keep the final name.
+    """
+    out = Path(path)
+    candidates = [out]
+    try:
+        candidates.extend(out.parent.glob(out.stem + ".tmp*.mp4"))
+    except OSError:
+        pass
+    for candidate in candidates:
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _do_telegram_upload(file_path: str) -> bool:
     """Single, patchable seam for the (potentially blocking) Telegram upload."""
     from upload.telegram import Telegram
     return bool(Telegram().upload(file_path))
+
+
+def _safe_user_component(user) -> str:
+    """Reduce a TikTok username to a safe single filename component.
+
+    The CLI recorder applies the same rule. Without it an API-provided display
+    id containing a separator could escape the configured output directory.
+    """
+    raw = str(user or "").strip()
+    if not raw or ".." in raw or "/" in raw or "\\" in raw or "\x00" in raw:
+        raise ValueError(f"Unsafe username for output path: {user!r}")
+    safe = re.sub(r"[^A-Za-z0-9_.]", "", raw)
+    if not safe or safe in (".", ".."):
+        raise ValueError(f"Unsafe username for output path: {user!r}")
+    return safe
+
+
+# A single FLV tag must never be allowed to stall the normalizer forever.
+# TikTok tags are far smaller (typically a few KiB); 8 MiB leaves generous
+# headroom. The ceiling must stay below 0xFFFFFF (16 MiB - 1), the largest
+# value a 24-bit FLV data-size field can hold, or malformed tags slip through.
+_MAX_TAG_DATA_SIZE = 8 * 1024 * 1024
 
 
 class FlvTimestampNormalizer:
@@ -210,10 +252,47 @@ class FlvTimestampNormalizer:
         while len(self.buffer) >= 11:
             # Recover from a desynchronised byte stream instead of trusting a
             # random byte as a ~5 MB tag size and stalling forever.
-            if self.buffer[0] not in (8, 9, 18):
-                del self.buffer[:1]
-                continue
             data_size = (self.buffer[1] << 16) | (self.buffer[2] << 8) | self.buffer[3]
+            if self.buffer[0] in (8, 9, 18) and data_size <= _MAX_TAG_DATA_SIZE:
+                pass  # plausible tag header: process it below
+            else:
+                # Scan for the next plausible boundary in ONE pass. Dropping a
+                # byte at a time is O(n^2) in memmoves when a corrupt size makes
+                # the buffer grow to megabytes. Advancing directly to the next
+                # candidate is byte-for-byte equivalent to the old loop.
+                candidate = -1
+                search_from = 1
+                end = len(self.buffer) - 10  # last start that still has 11 bytes
+                while search_from < end:
+                    hits = [
+                        self.buffer.find(bytes((tag_type,)), search_from, end)
+                        for tag_type in (8, 9, 18)
+                    ]
+                    hits = [hit for hit in hits if hit >= 0]
+                    if not hits:
+                        break
+                    hit = min(hits)
+                    size = (
+                        (self.buffer[hit + 1] << 16)
+                        | (self.buffer[hit + 2] << 8)
+                        | self.buffer[hit + 3]
+                    )
+                    if size <= _MAX_TAG_DATA_SIZE:
+                        candidate = hit
+                        break
+                    search_from = hit + 1
+                if candidate > 0:
+                    del self.buffer[:candidate]
+                else:
+                    # No plausible boundary in the buffered bytes. The old
+                    # loop dropped one byte until fewer than 11 remained, i.e.
+                    # it kept the last 10 bytes. Do that in one operation so a
+                    # long garbage run cannot cause O(n^2) memmoves.
+                    if len(self.buffer) > 10:
+                        del self.buffer[: len(self.buffer) - 10]
+                    else:
+                        break
+                continue
             total = 11 + data_size + 4  # tag header + data + PreviousTagSize
             if len(self.buffer) < total:
                 break
@@ -329,6 +408,7 @@ class RecordingJob:
         self.on_stats = on_stats
 
         self.stop_event = threading.Event()
+        self._start_lock = threading.Lock()
         self.thread: threading.Thread | None = None
         self.stats = RecordingStats(username=self.username, room_id=self.room_id)
         self._start_time: float = 0.0
@@ -440,6 +520,9 @@ class RecordingJob:
                 pass
 
     def _build_output_path(self, user: str) -> str:
+        # The display id comes from the API: never let it inject separators
+        # into the capture path (the CLI recorder applies the same rule).
+        user = _safe_user_component(user)
         stamp = time.strftime('%Y.%m.%d_%H-%M-%S', time.localtime())
         filename = f"TK_{user}_{stamp}_flv.mp4"
         if self.output_dir:
@@ -457,24 +540,28 @@ class RecordingJob:
 
     # -- public ----------------------------------------------------------
     def start(self):
-        if self.thread and self.thread.is_alive():
-            return
-        # A job object may be started again for a new session: clear all
-        # per-run state so stale stats or a spent "finished" flag cannot leak.
-        self.stop_event.clear()
-        self._finished_sent = False
-        self._last_push = 0.0
-        self._api_client = None
-        fresh = RecordingStats(username=self.username, room_id=self.room_id)
-        self.stats.__dict__.update(fresh.__dict__)
-        self.thread = threading.Thread(target=self._run, daemon=True, name=f"rec-{self.username or self.room_id}")
-        self.thread.start()
+        with self._start_lock:
+            if self.thread and self.thread.is_alive():
+                return
+            # A job object may be started again for a new session: clear all
+            # per-run state so stale stats or a spent "finished" flag cannot leak.
+            self.stop_event.clear()
+            self._finished_sent = False
+            self._last_push = 0.0
+            self._api_client = None
+            fresh = RecordingStats(username=self.username, room_id=self.room_id)
+            self.stats.__dict__.update(fresh.__dict__)
+            self.thread = threading.Thread(target=self._run, daemon=True, name=f"rec-{self.username or self.room_id}")
+            self.thread.start()
 
     def request_stop(self) -> bool:
         """Ask the job to stop. Returns True when a stop was actually requested."""
-        if not self.is_running():
-            return False
+        running = self.is_running()
+        # Set the event unconditionally: a stop arriving in the small window
+        # before the worker becomes alive must still be recorded.
         self.stop_event.set()
+        if not running:
+            return False
         # Wake the API's cooperative waits now; otherwise the recorder can stay
         # stuck in pacing/backoff sleeps long after the watchdog fired.
         self._shutdown_api()
@@ -579,7 +666,9 @@ class RecordingJob:
                 self._emit("log", message=f"Automatic loop error: {ex}")
                 if self._wait_jittered(60, spread=0.25, low=0.8):
                     break
-        if self.stats.status not in ("done", "error"):
+        # A stop requested after a failed session is still a stop, not a stale
+        # "error"; an unattended failure without a stop stays an error.
+        if self.stop_event.is_set() or self.stats.status not in ("done", "error"):
             self.stats.status = "stopped"
             self.stats.message = "Stopped"
             self._push_stats()
@@ -687,27 +776,49 @@ class RecordingJob:
             try:
                 with open(output, "wb") as out_file:
                     try:
+                        # The stream itself is the liveness signal: while bytes
+                        # arrive the room is live, so we never poll the API
+                        # mid-recording. Both limits must be re-evaluated for
+                        # every chunk: a live generator keeps control inside the
+                        # ``for`` loop indefinitely, so checks placed outside it
+                        # run only once per CDN.
+                        def _disk_limit_reached() -> bool:
+                            nonlocal last_disk_check
+                            if self.min_free_gb <= 0:
+                                return False
+                            now = time.time()
+                            if now - last_disk_check < 30:
+                                return False
+                            last_disk_check = now
+                            try:
+                                free = shutil.disk_usage(Path(output).parent).free / (1024 ** 3)
+                            except OSError:
+                                return False
+                            if free >= self.min_free_gb:
+                                return False
+                            self._emit("log", message=f"Low disk space ({free:.1f} GB) — stopping.")
+                            self.stats.message = "Stopped: low disk space"
+                            self.stop_event.set()
+                            return True
+
                         while not self.stop_event.is_set() and not stop_this:
                             try:
-                                now = time.time()
-                                # The stream itself is the liveness signal: while
-                                # bytes arrive the room is live, so we never poll
-                                # the API mid-recording. A stall rotates CDNs.
-                                if self.min_free_gb > 0 and now - last_disk_check >= 30:
-                                    last_disk_check = now
-                                    try:
-                                        free = shutil.disk_usage(Path(output).parent).free / (1024 ** 3)
-                                        if free < self.min_free_gb:
-                                            self._emit("log", message=f"Low disk space ({free:.1f} GB) — stopping.")
-                                            self.stats.message = "Stopped: low disk space"
-                                            self.stop_event.set()
-                                            stop_this = True
-                                            break
-                                    except OSError:
-                                        pass
+                                if _disk_limit_reached():
+                                    stop_this = True
+                                    break
 
                                 for chunk in api.download_live_stream(live_url):
                                     if self.stop_event.is_set():
+                                        stop_this = True
+                                        break
+                                    if _disk_limit_reached():
+                                        stop_this = True
+                                        break
+                                    # Measure the gap before the new chunk resets
+                                    # the timer: a trickling stream must not be
+                                    # able to avoid CDN rotation.
+                                    if time.time() - last_chunk_ts >= self.stall_timeout:
+                                        self._emit("log", message=f"No data for {int(self.stall_timeout)}s — trying next stream…")
                                         stop_this = True
                                         break
                                     if chunk:
@@ -800,6 +911,16 @@ class RecordingJob:
                 self._emit("log", message=f"Stream {index} error: {self.stats.message}")
                 self._emit("error", message=self.stats.message)
                 self._push_stats()
+                # A partial capture must not masquerade as a finished MP4: the
+                # recordings browser globs *.mp4 and would list it as completed.
+                try:
+                    if Path(output).exists():
+                        honest = _renamed(output, ".flv")
+                        if honest != output:
+                            Path(output).rename(honest)
+                            self.stats.output_file = honest
+                except OSError:
+                    pass
                 return
 
             avc_config_changed = avc_config_changed or normalizer.avc_config_changed
@@ -979,7 +1100,8 @@ class RecordingJob:
                     )
             # +faststart moves the moov index to the front so browsers can seek
             # without downloading the entire recording first.
-            cmd = [self.ffmpeg_path or "ffmpeg", "-y", "-i", output,
+            cmd = [self.ffmpeg_path or "ffmpeg", "-hide_banner", "-loglevel", "error",
+                   "-y", "-i", output,
                    "-fflags", "+genpts", "-avoid_negative_ts", "make_zero",
                    *video_args, "-movflags", "+faststart", out_mp4]
             proc = subprocess.run(
@@ -1012,6 +1134,9 @@ class RecordingJob:
                     raw_path = raw_flv
                 except OSError:
                     pass
+            # Decode validation failures land here too: in every failure case
+            # the raw capture is kept, but no finished-looking MP4 may remain.
+            _discard_partial_outputs(out_mp4)
             self._emit("error", message=f"ffmpeg conversion failed — kept raw capture: {e}")
             return raw_path, False
 

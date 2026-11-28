@@ -459,6 +459,57 @@ class VideoEditorTests(unittest.TestCase):
         self.assertTrue(factory.procs[0].killed)
         self.assertFalse(self.output.exists())
 
+    def test_blocking_stdout_cannot_bypass_the_deadline(self):
+        """A stalled ffmpeg that emits no lines must still hit the timeout.
+
+        The old ``for line in proc.stdout`` only checked the clock *after* a
+        line arrived, so a silent hang could block a worker forever.
+        """
+        class BlockingStdout:
+            def __init__(self):
+                self.release = threading.Event()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self.release.wait(2)  # never yields a progress line
+                raise StopIteration
+
+            def close(self):
+                pass
+
+        blocker = BlockingStdout()
+        created = []
+
+        def popen(cmd, **_kwargs):
+            proc = _FakePopen(cmd)
+            proc.returncode = None  # still running when the deadline fires
+            proc.stdout = blocker
+            created.append(proc)
+            return proc
+
+        fake = SimpleNamespace(
+            Popen=popen,
+            run=_fake_run,
+            PIPE=subprocess.PIPE,
+            DEVNULL=subprocess.DEVNULL,
+            TimeoutExpired=subprocess.TimeoutExpired,
+        )
+        started = time.monotonic()
+        try:
+            with patch.object(ve, "TRIM_TIMEOUT", 0.05), \
+                 patch.object(ve, "subprocess", fake):
+                with self.assertRaises(ve.TrimError) as ctx:
+                    ve.trim_clip(self.source, self.output, 0, 2, mode="fast")
+        finally:
+            blocker.release.set()
+
+        self.assertIn("Timed out", str(ctx.exception))
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertTrue(created[0].killed)
+        self.assertFalse(self.output.exists())
+
     # ---------------------------------------------------------- job manager
     def test_manager_success_state_progress_and_completion_hook(self):
         manager = ve.TrimJobManager()
@@ -536,6 +587,127 @@ class VideoEditorTests(unittest.TestCase):
         self.assertIsNone(manager.get(jobs[0].id))
         self.assertIs(manager.get(jobs[-1].id), jobs[-1])
         self.assertEqual(retained[0].id, jobs[-1].id)
+
+    def test_manager_caps_concurrent_workers(self):
+        manager = ve.TrimJobManager()
+        gate = threading.Event()
+        monitor = threading.Condition()
+        state = {"active": 0, "peak": 0}
+
+        def slow_trim(_src, output_path, _start, _end, **_kwargs):
+            with monitor:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                monitor.notify_all()
+            gate.wait(3)
+            with monitor:
+                state["active"] -= 1
+            return {"path": str(output_path), "duration": 1.0, "size": 4}
+
+        result = {"path": "unused", "duration": 1.0, "size": 1}
+        try:
+            with patch.object(ve, "trim_clip", side_effect=slow_trim):
+                jobs = [
+                    manager.start(
+                        self.source, self.folder / f"cap-{index}.mp4", 0, 1,
+                        output_name=f"cap-{index}.mp4",
+                    )
+                    for index in range(7)
+                ]
+                self.assertTrue(
+                    self._wait_for(lambda: state["peak"] == ve.MAX_TRIM_WORKERS)
+                )
+                # Give the queued workers a chance to (incorrectly) start.
+                time.sleep(0.05)
+                running = [job for job in jobs if job.status == "running"]
+                queued = [job for job in jobs if job.status == "queued"]
+                self.assertEqual(len(running), ve.MAX_TRIM_WORKERS)
+                self.assertEqual(len(queued), len(jobs) - ve.MAX_TRIM_WORKERS)
+                gate.set()  # release while the fake trim_clip is still installed
+                self.assertTrue(
+                    self._wait_for(
+                        lambda: all(job.status == "done" for job in jobs)
+                    )
+                )
+        finally:
+            gate.set()
+
+        self.assertEqual(state["peak"], ve.MAX_TRIM_WORKERS)
+        self.assertEqual(state["active"], 0)
+
+    def test_manager_never_evicts_queued_or_running_jobs(self):
+        with patch.object(ve, "MAX_TRIM_WORKERS", 80):
+            manager = ve.TrimJobManager()
+            gate = threading.Event()
+
+            def slow_trim(_src, output_path, _start, _end, **_kwargs):
+                gate.wait(3)
+                return {"path": str(output_path), "duration": 1.0, "size": 4}
+
+            try:
+                with patch.object(ve, "trim_clip", side_effect=slow_trim):
+                    blocked = [
+                        manager.start(
+                            self.source, self.folder / f"slow-{index}.mp4", 0, 1,
+                            output_name=f"slow-{index}.mp4",
+                        )
+                        for index in range(55)
+                    ]
+                    self.assertTrue(
+                        self._wait_for(
+                            lambda: all(j.status == "running" for j in blocked)
+                        )
+                    )
+
+                    def fast_trim(_src, output_path, _start, _end, **_kwargs):
+                        return {
+                            "path": str(output_path), "duration": 1.0, "size": 4,
+                        }
+
+                    with patch.object(ve, "trim_clip", side_effect=fast_trim):
+                        quick = [
+                            manager.start(
+                                self.source, self.folder / f"quick-{index}.mp4",
+                                0, 1, output_name=f"quick-{index}.mp4",
+                            )
+                            for index in range(8)
+                        ]
+                    self.assertTrue(
+                        self._wait_for(lambda: all(j.status == "done" for j in quick))
+                    )
+                for job in blocked:
+                    self.assertIs(manager.get(job.id), job)
+            finally:
+                gate.set()
+
+    def test_manager_single_flight_for_the_same_output(self):
+        manager = ve.TrimJobManager()
+        gate = threading.Event()
+
+        def slow_trim(_src, output_path, _start, _end, **_kwargs):
+            gate.wait(3)
+            return {"path": str(output_path), "duration": 1.0, "size": 4}
+
+        try:
+            with patch.object(ve, "trim_clip", side_effect=slow_trim):
+                first = manager.start(
+                    self.source, self.output, 0, 1, output_name="clip.mp4"
+                )
+                with self.assertRaises(ve.TrimError) as ctx:
+                    manager.start(
+                        self.source, self.output, 0, 1, output_name="clip.mp4"
+                    )
+                self.assertIn("already being trimmed", str(ctx.exception))
+                gate.set()
+                self.assertTrue(self._wait_for(lambda: first.status == "done"))
+                # The claim is released on completion: a later request works.
+                second = manager.start(
+                    self.source, self.output, 0, 1, output_name="clip.mp4"
+                )
+                self.assertNotEqual(first.id, second.id)
+                self.assertTrue(self._wait_for(lambda: second.status == "done"))
+        finally:
+            gate.set()
 
     def test_public_is_json_safe_and_contains_every_field(self):
         job = ve.TrimJob(

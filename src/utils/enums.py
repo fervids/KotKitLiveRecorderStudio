@@ -1,13 +1,6 @@
 from enum import Enum, IntEnum
 
 
-class Regex(Enum):
-    def __str__(self):
-        return str(self.value)
-
-    IS_TIKTOK_LIVE = r".*www\.tiktok\.com.*|.*vm\.tiktok\.com.*"
-
-
 class TimeOut(IntEnum):
     """
     Enumeration that defines timeout values.
@@ -23,8 +16,6 @@ class TimeOut(IntEnum):
 
 class StatusCode(IntEnum):
     OK = 200
-    REDIRECT = 302
-    MOVED = 301
 
 
 class Mode(IntEnum):
@@ -117,15 +108,6 @@ class Info(Enum):
 
     def __iter__(self):
         return iter(self.value)
-
-    NEW_FEATURES = [
-        "Rejected ended TikTok rooms that still expose stale stream URLs.",
-        "Tried alternate stream URLs and skipped empty CDN responses.",
-        "Resolved room IDs before country checks for manual username recordings.",
-        "Validated live rooms with stream info to avoid fake recordings.",
-        "Added restricted LIVE fallback for TikTok 4003110 responses.",
-        "Added -ffmpeg-path for custom FFmpeg binaries.",
-    ]
 
     VERSION = "7.7.1"
     BANNER = rf"""

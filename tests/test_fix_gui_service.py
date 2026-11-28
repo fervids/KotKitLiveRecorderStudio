@@ -92,7 +92,11 @@ class TailFlushTests(unittest.TestCase):
             job = RecordingJob(username="creator", stall_timeout=60)
             job._record_stream(BoomApi(), "creator", "123", ["https://cdn/a.flv"], out)
 
-            self.assertEqual(Path(out).read_bytes(), payload)
+            # A fatal error keeps the buffered bytes but under an honest .flv
+            # name: a partial capture must not be listed as a completed MP4.
+            honest = Path(out).with_name("capture.flv")
+            self.assertEqual(honest.read_bytes(), payload)
+            self.assertFalse(Path(out).exists())
             self.assertEqual(job.stats.status, "error")
             self.assertIn("unexpected decoder failure", job.stats.message)
 

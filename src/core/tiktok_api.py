@@ -1,5 +1,6 @@
 import html
 import json
+import math
 import re
 import secrets
 import threading
@@ -7,6 +8,7 @@ import time
 from urllib.parse import quote, urljoin, urlparse
 
 from http_utils.http_client import HttpClient
+from utils import request_metrics as _metrics
 from utils.enums import StatusCode, TikTokError
 from utils.logger_manager import logger
 from utils.request_metrics import bump
@@ -131,10 +133,42 @@ def _default_pacer():
     with _DEFAULT_LOCK:
         if _DEFAULT_PACER is None:
             try:
-                _DEFAULT_PACER = _RequestPacer()
+                # One pacer owns AIMD; metrics observe it through the hook
+                # instead of recomputing a second factor.
+                _DEFAULT_PACER = _RequestPacer(on_outcome=_record_metrics)
+            except TypeError:  # older pacer without the hook keyword
+                try:
+                    _DEFAULT_PACER = _RequestPacer()
+                except Exception:
+                    return None
             except Exception:
                 return None
-        return _DEFAULT_PACER
+        pacer = _DEFAULT_PACER
+    factor = getattr(pacer, "adaptive_factor", None)
+    if callable(factor):
+        try:
+            _metrics.bind_factor_provider(factor)
+        except Exception:
+            pass
+    return pacer
+
+
+def _normalise_timeout(value, fallback=(10.0, 30.0)) -> tuple[float, float]:
+    """Coerce a configured timeout to a positive finite ``(connect, read)`` pair.
+
+    A bare number applies to both phases; malformed values fall back to the
+    historical defaults so a bad setting can never disable timeouts.
+    """
+    if value is None:
+        return tuple(fallback)
+    pair = value if isinstance(value, (tuple, list)) and len(value) == 2 else (value, value)
+    try:
+        connect, read = float(pair[0]), float(pair[1])
+    except (TypeError, ValueError, OverflowError):
+        return tuple(fallback)
+    if not all(math.isfinite(v) and v > 0 for v in (connect, read)):
+        return tuple(fallback)
+    return min(connect, 300.0), min(read, 3600.0)
 
 
 def _safe_level(value) -> int:
@@ -154,6 +188,7 @@ class TikTokAPI:
         use_tikrec: bool = True,
         profile=None,
         pacing=None,
+        default_timeout=None,
     ):
         self.use_tikrec = bool(use_tikrec)
         self.BASE_URL = "https://www.tiktok.com"
@@ -167,6 +202,14 @@ class TikTokAPI:
         self.profile = profile or _default_profile(self.device_id)
         self.pacer = pacing or _default_pacer()
         self._shutdown_event = threading.Event()
+        # Request-timeout setting (request_timeout_s) is threaded through here.
+        # Streaming keeps generous floors so a configured short API timeout
+        # cannot break slow CDN downloads.
+        self.default_timeout = _normalise_timeout(default_timeout)
+        self.stream_timeout = (
+            max(10.0, self.default_timeout[0]),
+            max(30.0, self.default_timeout[1]),
+        )
 
         # A single HttpClient owns every session: two clients meant two proxy
         # probes and two unrelated cookie jars for the same identity.
@@ -174,6 +217,7 @@ class TikTokAPI:
             "proxy": proxy,
             "cookies": cookies,
             "device_id": self.device_id,
+            "default_timeout": self.default_timeout,
         }
         if self.profile is not None:
             client_kwargs["profile"] = self.profile
@@ -193,6 +237,26 @@ class TikTokAPI:
         self.headers = getattr(self._shared_client, "headers", None) or {}
         self.profile = self.profile or getattr(self._shared_client, "profile", None)
         self.pacer = self.pacer or getattr(self._shared_client, "pacer", None)
+
+        # One pacer is the single source of truth for AIMD. Bind its factor to
+        # the metrics facade so /api/request-stats displays the real value, and
+        # route outcomes through its hook so they are not recorded twice.
+        self._metrics_via_pacer = False
+        pacer = self.pacer
+        if pacer is not None:
+            setter = getattr(pacer, "set_outcome_hook", None)
+            if callable(setter) and _record_metrics is not None:
+                try:
+                    setter(_record_metrics)
+                    self._metrics_via_pacer = True
+                except Exception:
+                    self._metrics_via_pacer = False
+            factor = getattr(pacer, "adaptive_factor", None)
+            if callable(factor):
+                try:
+                    _metrics.bind_factor_provider(factor)
+                except Exception:
+                    pass
 
         # Third-party signers get a cookie-free session with no X-Device-Id.
         self._http_client_third_party = getattr(
@@ -315,7 +379,9 @@ class TikTokAPI:
                     pass
             except Exception:
                 pass
-        if _record_metrics is not None:
+        # When the pacer owns the metrics hook, its record_outcome() already
+        # fed the counters; calling the facade again would double-count.
+        if _record_metrics is not None and not getattr(self, "_metrics_via_pacer", False):
             try:
                 _record_metrics(kind, status, latency_ms, retry_after)
             except TypeError:
@@ -1265,7 +1331,10 @@ class TikTokAPI:
 
     def download_live_stream(self, live_url: str):
         """Generator that yields stream chunks, with a bounded read timeout."""
-        stream = self._http_client_stream.get(live_url, stream=True, timeout=(10, 30))
+        timeout = getattr(self, "stream_timeout", (10.0, 30.0))
+        stream = self._http_client_stream.get(
+            live_url, stream=True, timeout=timeout
+        )
         try:
             stream.raise_for_status()
             for chunk in stream.iter_content(chunk_size=4096):

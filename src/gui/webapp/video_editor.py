@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import queue
 import subprocess
 import threading
 import time
@@ -43,6 +44,8 @@ PROBE_TIMEOUT = 30
 THUMB_TIMEOUT = 120
 #: Only the most recent jobs are kept in memory.
 MAX_JOBS = 50
+#: At most this many ffmpeg trims run at once; the rest wait as ``queued``.
+MAX_TRIM_WORKERS = 4
 
 
 class TrimError(Exception):
@@ -369,7 +372,11 @@ def _finalize(
 def _run_ffmpeg(cmd: list[str], duration: float, progress: _Progress) -> None:
     """Run ffmpeg, streaming ``-progress`` output into *progress*.
 
-    The process is bounded by :data:`TRIM_TIMEOUT` and is killed on failure.
+    The process is bounded by :data:`TRIM_TIMEOUT`.  stdout is read on a
+    daemon thread and handed to this thread through a queue, because a direct
+    ``for line in proc.stdout`` blocks indefinitely when ffmpeg stalls without
+    emitting a line — the deadline check in the loop body would never run.
+    The process is killed on any failure, including a read that never finishes.
     Raw stderr is logged locally but never included in a raised exception.
     """
     deadline = time.monotonic() + TRIM_TIMEOUT
@@ -381,14 +388,40 @@ def _run_ffmpeg(cmd: list[str], duration: float, progress: _Progress) -> None:
         encoding="utf-8",
         errors="replace",
     )
+    lines: queue.Queue[tuple[str, object]] = queue.Queue()
+
+    def read_progress() -> None:
+        """Never let a blocked stdout keep the trim alive past its deadline."""
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    lines.put(("line", line))
+        except Exception as exc:  # pragma: no cover - defensive against fakes
+            lines.put(("error", exc))
+        finally:
+            lines.put(("eof", None))
+
+    reader = threading.Thread(
+        target=read_progress, name="trim-progress", daemon=True
+    )
+    reader.start()
     try:
-        if proc.stdout is not None:
-            for line in proc.stdout:
-                if time.monotonic() > deadline:
-                    raise subprocess.TimeoutExpired(cmd, TRIM_TIMEOUT)
-                percent = _parse_progress(line, duration)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, TRIM_TIMEOUT)
+            try:
+                kind, value = lines.get(timeout=remaining)
+            except queue.Empty:
+                raise subprocess.TimeoutExpired(cmd, TRIM_TIMEOUT) from None
+            if kind == "line":
+                percent = _parse_progress(str(value), duration)
                 if percent is not None:
                     progress.update(percent)
+            elif kind == "error":
+                raise TrimError("Lost contact with the ffmpeg encoder") from value
+            else:  # eof
+                break
         remaining = max(0.0, deadline - time.monotonic())
         returncode = proc.wait(timeout=remaining)
         try:
@@ -414,6 +447,9 @@ def _run_ffmpeg(cmd: list[str], duration: float, progress: _Progress) -> None:
                     pipe.close()
             except Exception:
                 pass
+        # The daemon reader unblocks when the process is killed; never wait
+        # indefinitely on it here.
+        reader.join(timeout=1.0)
 
 
 def trim_clip(
@@ -502,6 +538,10 @@ class TrimJobManager:
         self._jobs: dict[str, TrimJob] = {}
         self._order: deque[str] = deque()
         self._lock = threading.RLock()
+        self._workers = threading.Semaphore(MAX_TRIM_WORKERS)
+        # Output paths claimed by queued/running jobs.  Two requests for the
+        # same target must never both spawn ffmpeg (single flight).
+        self._claimed: set[str] = set()
 
     def start(
         self,
@@ -547,11 +587,27 @@ class TrimJobManager:
             created_at=time.time(),
             finished_at=None,
         )
+        claim = str(out.resolve())
         with self._lock:
+            if claim in self._claimed:
+                raise TrimError("That output file is already being trimmed")
+            self._claimed.add(claim)
             self._jobs[job.id] = job
             self._order.append(job.id)
+            # Evict finished jobs first, even if older running queued jobs are
+            # still in front: dropping a non-terminal job would orphan its
+            # worker and free its output path for a duplicate trim.
             while len(self._order) > MAX_JOBS:
-                self._jobs.pop(self._order.popleft(), None)
+                removed = False
+                for index, job_id in enumerate(self._order):
+                    existing = self._jobs.get(job_id)
+                    if existing is None or existing.status in ("done", "error"):
+                        del self._order[index]
+                        self._jobs.pop(job_id, None)
+                        removed = True
+                        break
+                if not removed:
+                    break
 
         threading.Thread(
             target=self._run,
@@ -593,40 +649,49 @@ class TrimJobManager:
     ) -> None:
         """Worker entry point; translates the trim result into job state."""
         del output_name  # stored on the job for API consumers
-        self._update(job, status="running", message="Trimming clip")
+        # Bounded concurrency: extra jobs stay ``queued`` until a worker slot
+        # frees up.  The semaphore is always released below, including on
+        # unexpected exceptions, so a failed trim cannot starve the manager.
+        self._workers.acquire()
         try:
-            result = trim_clip(
-                src, out, start, end,
-                ffmpeg_path=ffmpeg_path,
-                encoder=encoder,
-                mode=mode,
-                progress_cb=lambda value: self._update(job, progress=value),
-            )
-        except TrimError as exc:
+            self._update(job, status="running", message="Trimming clip")
+            try:
+                result = trim_clip(
+                    src, out, start, end,
+                    ffmpeg_path=ffmpeg_path,
+                    encoder=encoder,
+                    mode=mode,
+                    progress_cb=lambda value: self._update(job, progress=value),
+                )
+            except TrimError as exc:
+                self._finish(
+                    job, on_complete,
+                    status="error",
+                    message="Trim failed",
+                    error=_short_message(exc),
+                )
+                return
+            except Exception:
+                LOG.exception("Unexpected error in trim job %s", job.id)
+                self._finish(
+                    job, on_complete,
+                    status="error",
+                    message="Trim failed",
+                    error="Unexpected trim error",
+                )
+                return
             self._finish(
                 job, on_complete,
-                status="error",
-                message="Trim failed",
-                error=_short_message(exc),
+                status="done",
+                progress=100.0,
+                message="Clip ready",
+                duration=float(result.get("duration") or 0),
+                error=None,
             )
-            return
-        except Exception:
-            LOG.exception("Unexpected error in trim job %s", job.id)
-            self._finish(
-                job, on_complete,
-                status="error",
-                message="Trim failed",
-                error="Unexpected trim error",
-            )
-            return
-        self._finish(
-            job, on_complete,
-            status="done",
-            progress=100.0,
-            message="Clip ready",
-            duration=float(result.get("duration") or 0),
-            error=None,
-        )
+        finally:
+            with self._lock:
+                self._claimed.discard(str(Path(out).resolve()))
+            self._workers.release()
 
     def _update(self, job: TrimJob, **fields: object) -> None:
         """Apply field updates under the lock, keeping progress monotonic."""

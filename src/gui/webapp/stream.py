@@ -5,16 +5,46 @@ resolve the CDN URLs server-side and proxy the bytes through localhost.
 HLS playlists are rewritten so every segment also goes through the proxy.
 Media requests deliberately use one long-lived plain ``requests`` session:
 no impersonation, no pacing and no browser fetch metadata for CDN assets.
+
+``requests`` is imported lazily (via :class:`_LazyModule`): importing the web
+app must not pay for the HTTP stack until a media request actually happens.
 """
 from __future__ import annotations
 
+import importlib
+import ipaddress
 import re
+import socket
 import threading
 import time
 from collections import OrderedDict
 from urllib.parse import quote, urljoin, urlparse
 
-import requests
+
+class _LazyModule:
+    """Proxy that imports a module on first attribute access.
+
+    Attribute writes (notably ``patch('...requests.post')``) are stored on the
+    proxy itself, so test monkeypatching keeps working without importing the
+    real module up front.
+    """
+
+    def __init__(self, name: str) -> None:
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_module", None)
+
+    def _load(self):
+        module = object.__getattribute__(self, "_module")
+        if module is None:
+            module = importlib.import_module(object.__getattribute__(self, "_name"))
+            object.__setattr__(self, "_module", module)
+        return module
+
+    def __getattr__(self, name):
+        return getattr(self._load(), name)
+
+
+requests = _LazyModule("requests")
 
 try:
     from http_utils.fingerprint import BrowserProfile, KIND_MEDIA, is_tiktok_host
@@ -38,11 +68,111 @@ _MEDIA_PROFILE = BrowserProfile()
 _UA = _MEDIA_PROFILE.user_agent()
 _HEADERS = _MEDIA_PROFILE.full_headers(KIND_MEDIA)
 
-_ALLOWED_HOST_PARTS = ("tiktok", "ibytedtos", "byteoversea", "ttlivecdn", "tiktokcdn")
+# Exact host names (and their subdomains) TikTok is known to serve media from.
+# A substring test here would let lookalikes such as ``tiktok.evil.example``
+# through, so every candidate must match a whole label boundary.
+_ALLOWED_HOSTS = (
+    "tiktok.com",
+    "tiktokcdn.com",
+    "tiktokcdn-us.com",
+    "ibytedtos.com",
+    "byteoversea.com",
+    "byteoversea.cn",
+    "ttlivecdn.com",
+    "byteimg.com",
+)
 
 _FLV_TIMEOUT = (10, 30)
 _PLAYLIST_TIMEOUT = 15
 _COOKIE_DOMAIN = ".tiktok.com"
+_MAX_REDIRECTS = 3
+
+
+def _unsafe_address(ip) -> bool:
+    """True for any address that must never be proxied to."""
+    try:
+        parsed = ipaddress.ip_address(str(ip).split("%", 1)[0])
+    except ValueError:
+        return True
+    return bool(
+        parsed.is_loopback
+        or parsed.is_private
+        or parsed.is_link_local
+        or parsed.is_reserved
+        or parsed.is_multicast
+        or parsed.is_unspecified
+    )
+
+
+def _allowed(url: str) -> bool:
+    """Validate a media URL before the local proxy fetches it.
+
+    Checks, in order: HTTPS, no userinfo, exact/dot-suffix host match against
+    :data:`_ALLOWED_HOSTS`, default TLS port, and DNS answers that are all
+    globally routable.  Anything else is refused so the proxy cannot be used
+    as an SSRF relay to loopback, RFC1918 or link-local services.
+    """
+    try:
+        parsed = urlparse(str(url))
+        if parsed.scheme != "https":
+            return False
+        if parsed.username or parsed.password:
+            return False
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host:
+            return False
+        if not any(host == name or host.endswith("." + name) for name in _ALLOWED_HOSTS):
+            return False
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        if port is not None and port != 443:
+            return False
+        answers = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+        if not answers:
+            return False
+        # Every resolved address must be safe: a mixed A/AAAA answer with one
+        # private record must not let the connection slip through.
+        return not any(_unsafe_address(info[4][0]) for info in answers)
+    except Exception:
+        return False
+
+
+def _safe_get(session, url: str, *, validate: bool = False, **kwargs):
+    """GET with redirects disabled and re-validated at every hop.
+
+    ``validate=True`` applies :func:`_allowed` to the initial URL and to each
+    redirect target.  Callers that only accept server-derived URLs (the FLV
+    live URL) can skip host validation but still get bounded, checked hops.
+    """
+    if validate and not _allowed(url):
+        raise ValueError("Media URL is not an allowed CDN endpoint")
+    kwargs.setdefault("allow_redirects", False)
+    for _ in range(_MAX_REDIRECTS + 1):
+        response = session.get(url, **kwargs)
+        status = getattr(response, "status_code", None)
+        if not isinstance(status, int) or not (300 <= status < 400):
+            return response
+        location = None
+        headers = getattr(response, "headers", None)
+        try:
+            location = headers.get("Location") if headers is not None else None
+        except Exception:
+            location = None
+        close = getattr(response, "close", None)
+        if close:
+            try:
+                close()
+            except Exception:
+                pass
+        if not location:
+            return response
+        url = urljoin(url, location)
+        if validate and not _allowed(url):
+            raise ValueError("Media redirect points outside the CDN allowlist")
+    raise ValueError("Too many media redirects")
+
 
 # A requests.Session is not thread-safe, so each thread gets its own session
 # for a given (proxy, device, cookies) configuration. The cache is a bounded
@@ -50,14 +180,6 @@ _COOKIE_DOMAIN = ".tiktok.com"
 _MAX_MEDIA_SESSIONS = 16
 _MEDIA_SESSIONS: "OrderedDict[tuple, requests.Session]" = OrderedDict()
 _MEDIA_SESSION_LOCK = threading.Lock()
-
-
-def _allowed(url: str) -> bool:
-    try:
-        host = (urlparse(url).hostname or "").lower()
-        return any(p in host for p in _ALLOWED_HOST_PARTS)
-    except Exception:
-        return False
 
 
 def _cookie_items(cookies) -> tuple:
@@ -235,12 +357,14 @@ def pipe_flv(
     client_gone = False
 
     def emit(data: bytes):
-        # Socket failures mean the browser hung up; never treat them as an
-        # upstream retry, or a dead preview would loop forever.
+        # *Any* failure delivering bytes means the browser is gone (closed
+        # socket, aborted request, torn-down handler).  Treat it as fatal for
+        # this stream: an upstream retry on a dead client would loop forever
+        # and waste CDN requests.
         nonlocal client_gone
         try:
             write(data)
-        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+        except Exception:
             client_gone = True
             raise
 
@@ -254,7 +378,8 @@ def pipe_flv(
         tags_before = normalizer.tag_count if normalizer else 0
         response = None
         try:
-            response = s.get(
+            response = _safe_get(
+                s,
                 url,
                 stream=True,
                 timeout=_FLV_TIMEOUT,
@@ -319,7 +444,8 @@ def pipe_flv(
 # ---------------------------------------------------------------- HLS proxy
 def fetch_playlist(url: str, name: str, q: int, cookies=None, device_id=None, proxy=None) -> str:
     s = _session(cookies, device_id, proxy)
-    r = s.get(
+    r = _safe_get(
+        s,
         url,
         timeout=_PLAYLIST_TIMEOUT,
         headers=_request_headers(url, device_id),
@@ -350,22 +476,84 @@ def fetch_playlist(url: str, name: str, q: int, cookies=None, device_id=None, pr
     return "\n".join(lines) + "\n"
 
 
-def pipe_asset(url: str, write, cookies=None, device_id=None, should_stop=None, proxy=None) -> None:
+def pipe_asset(
+    url: str,
+    write,
+    cookies=None,
+    device_id=None,
+    should_stop=None,
+    proxy=None,
+) -> None:
+    """Proxy one HLS asset (segment/key/init) to ``write(bytes)``.
+
+    ``should_stop`` may be a :class:`threading.Event` or a zero-argument
+    callable.  The HTTP handler is expected to pass an event set by its
+    write-error callback, so an abandoned segment fetch stops promptly.  The
+    event is checked before every chunk and the upstream response is always
+    closed on exit.
+
+    Errors are split by origin: an upstream connect/read failure is swallowed
+    (the player can retry the fragment), while *any* exception raised by
+    ``write`` means the browser hung up and is propagated so the handler tears
+    the response down instead of pumping a dead connection.
+    """
     if not _allowed(url):
         return
+
+    def stopped() -> bool:
+        if should_stop is None:
+            return False
+        if isinstance(should_stop, threading.Event):
+            return should_stop.is_set()
+        try:
+            return bool(should_stop())
+        except Exception:
+            return True
+
+    if stopped():
+        return
     s = _session(cookies, device_id, proxy)
+    # Only upstream failures are absorbed here.  A write error must escape the
+    # function, so it is deliberately issued outside these try blocks.
+    response = None
     try:
-        with s.get(
+        response = _safe_get(
+            s,
             url,
+            validate=True,
             stream=True,
             timeout=_FLV_TIMEOUT,
             headers=_request_headers(url, device_id),
-        ) as r:
-            r.raise_for_status()
-            for chunk in r.iter_content(chunk_size=64 * 1024):
-                if should_stop and should_stop():
-                    return
-                if chunk:
-                    write(chunk)
+        )
+        response.raise_for_status()
+        chunks = response.iter_content(chunk_size=64 * 1024)
     except Exception:
+        if response is not None:
+            close = getattr(response, "close", None)
+            if close:
+                try:
+                    close()
+                except Exception:
+                    pass
         return
+
+    try:
+        while True:
+            if stopped():
+                return
+            try:
+                chunk = next(chunks)
+            except StopIteration:
+                break
+            except Exception:
+                # Upstream dropped mid-fragment: the caller can retry.
+                break
+            if chunk:
+                write(chunk)
+    finally:
+        close = getattr(response, "close", None)
+        if close:
+            try:
+                close()
+            except Exception:
+                pass

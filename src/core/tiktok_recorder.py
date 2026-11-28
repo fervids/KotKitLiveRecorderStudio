@@ -303,6 +303,10 @@ class TikTokRecorder:
 
         min_stream_bytes = 4096
         avc_config_changed = False
+        # The duration covers the whole recording, including CDN rotation:
+        # resetting this per CDN would give every replacement URL a fresh
+        # window and let a recording run N times the requested length.
+        start_time = time.time()
         for index, live_url in enumerate(live_urls, start=1):
             if self.duration:
                 logger.info(
@@ -316,8 +320,6 @@ class TikTokRecorder:
             buffer = bytearray()
             normalizer = FlvTimestampNormalizer()
             bytes_written = 0
-            # The duration covers the whole recording, including CDN reconnects.
-            start_time = time.time()
 
             logger.info("[PRESS CTRL + C ONCE TO STOP]")
             Path(output).parent.mkdir(parents=True, exist_ok=True)

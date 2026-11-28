@@ -1,0 +1,407 @@
+"""Regressions for recording correctness, cleanup and lifecycle fixes.
+
+All fixtures are synthetic FLV bytes and fake APIs: no network, no real
+recordings, no cookies and no ffmpeg binary are required.
+"""
+import subprocess
+import tempfile
+import threading
+import time as realtime
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from tests._path import *  # noqa: F401,F403  (adds src/ to sys.path)
+
+import core.tiktok_recorder as cr
+import gui.recorder_service as rs
+import utils.video_management as vm
+from gui.recorder_service import FlvTimestampNormalizer, RecordingJob
+
+
+FLV_HEADER = b"FLV\x01\x05\x00\x00\x00\x09" + b"\x00\x00\x00\x00"
+
+
+def flv_tag(ts, data=b"abc", tag_type=18):
+    size = len(data)
+    header = bytes([
+        tag_type,
+        (size >> 16) & 0xFF, (size >> 8) & 0xFF, size & 0xFF,
+        (ts >> 16) & 0xFF, (ts >> 8) & 0xFF, ts & 0xFF, (ts >> 24) & 0xFF,
+        0, 0, 0,
+    ])
+    return header + data + (11 + size).to_bytes(4, "big")
+
+
+def tag_timestamps(raw):
+    stamps = []
+    pos = 13
+    while pos + 11 <= len(raw):
+        size = (raw[pos + 1] << 16) | (raw[pos + 2] << 8) | raw[pos + 3]
+        stamps.append(
+            (raw[pos + 4] << 16) | (raw[pos + 5] << 8)
+            | raw[pos + 6] | (raw[pos + 7] << 24)
+        )
+        pos += 11 + size + 4
+    return stamps
+
+
+def silent_logger():
+    noop = lambda *args, **kwargs: None
+    return SimpleNamespace(info=noop, warning=noop, error=noop, debug=noop,
+                           exception=noop)
+
+
+class DiskLimitTests(unittest.TestCase):
+    def test_low_disk_space_detected_mid_stream(self):
+        """The 30 s disk guard must be re-checked while chunks keep arriving."""
+        with tempfile.TemporaryDirectory() as folder:
+            out = str(Path(folder) / "capture_flv.mp4")
+
+            class Api:
+                def download_live_stream(self, url):
+                    for _ in range(40):
+                        yield b"x" * 5000
+
+            job = RecordingJob(username="creator", min_free_gb=1.0,
+                               stall_timeout=600)
+            clock = [1000.0]
+
+            def fake_time():
+                clock[0] += 10.0
+                return clock[0]
+
+            calls = [0]
+
+            def fake_usage(path):
+                calls[0] += 1
+                free = 100.0 if calls[0] <= 2 else 0.0
+                return SimpleNamespace(free=free * 1024 ** 3)
+
+            with patch.object(rs, "time", SimpleNamespace(time=fake_time)), \
+                 patch.object(rs.shutil, "disk_usage", side_effect=fake_usage), \
+                 patch.object(job, "_convert", side_effect=lambda p: (p, True)):
+                job._record_stream(Api(), "creator", "123",
+                                   ["https://cdn/a.flv"], out)
+
+            self.assertGreater(calls[0], 1, "disk check ran only once")
+            self.assertTrue(job.stop_event.is_set())
+            self.assertEqual(job.stats.status, "stopped")
+            self.assertTrue(job.stats.message.startswith("Stopped: low disk space"))
+            self.assertGreater(job.stats.bytes_written, 5000,
+                               "guard must fire after the stream started")
+
+
+class ConversionCleanupTests(unittest.TestCase):
+    def test_failed_conversion_removes_partial_mp4(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "TK_creator_x_flv.mp4"
+            src.write_bytes(b"FLVDATA")
+            temp = Path(folder) / "TK_creator_x.tmp1.mp4"
+            temp.write_bytes(b"PARTIAL")
+
+            def fake_run(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b"PARTIAL")
+                return SimpleNamespace(returncode=1, stderr=b"boom")
+
+            with patch("gui.recorder_service.subprocess.run", side_effect=fake_run):
+                job = RecordingJob(username="creator", ffmpeg_path="ffmpeg")
+                final, ok = job._convert(str(src))
+
+            self.assertFalse(ok)
+            self.assertTrue(final.endswith(".flv"))
+            self.assertTrue(Path(final).exists())
+            self.assertFalse((Path(folder) / "TK_creator_x.mp4").exists())
+            self.assertFalse(temp.exists())
+
+    def test_decode_validation_failure_removes_partial_mp4(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "TK_creator_x_flv.mp4"
+            src.write_bytes(b"FLVDATA")
+
+            def fake_run(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b"BADMP4")
+                return SimpleNamespace(returncode=0, stderr=b"")
+
+            job = RecordingJob(username="creator", ffmpeg_path="ffmpeg")
+            with patch("gui.recorder_service.subprocess.run", side_effect=fake_run), \
+                 patch.object(job, "_decode_ok", return_value=False):
+                final, ok = job._convert(str(src), validate=True)
+
+            self.assertFalse(ok)
+            self.assertTrue(final.endswith(".flv"))
+            self.assertTrue(Path(final).exists())
+            self.assertFalse((Path(folder) / "TK_creator_x.mp4").exists())
+
+    def test_conversion_command_suppresses_banner(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "TK_creator_x_flv.mp4"
+            src.write_bytes(b"FLVDATA")
+            seen = []
+
+            def fake_run(cmd, **kwargs):
+                seen.append(cmd)
+                Path(cmd[-1]).write_bytes(b"MP4")
+                return SimpleNamespace(returncode=0, stderr=b"")
+
+            with patch("gui.recorder_service.subprocess.run", side_effect=fake_run):
+                job = RecordingJob(username="creator", ffmpeg_path="ffmpeg")
+                job._convert(str(src))
+
+            cmd = next(c for c in seen if "-movflags" in c)
+            self.assertIn("-hide_banner", cmd)
+            self.assertEqual(cmd[cmd.index("-loglevel") + 1], "error")
+            # Remux/seek flags must be untouched.
+            self.assertEqual(cmd[cmd.index("-fflags") + 1], "+genpts")
+            self.assertEqual(cmd[cmd.index("-avoid_negative_ts") + 1], "make_zero")
+            self.assertEqual(cmd[cmd.index("-movflags") + 1], "+faststart")
+
+
+class FatalErrorNamingTests(unittest.TestCase):
+    def test_fatal_stream_error_renames_partial_capture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = str(Path(folder) / "capture_flv.mp4")
+            payload = b"x" * 5000
+
+            class BoomApi:
+                def download_live_stream(self, url):
+                    yield payload
+                    raise RuntimeError("decoder died")
+
+            job = RecordingJob(username="creator", stall_timeout=600)
+            job._record_stream(BoomApi(), "creator", "123",
+                               ["https://cdn/a.flv"], out)
+
+            honest = Path(folder) / "capture.flv"
+            self.assertFalse(Path(out).exists())
+            self.assertEqual(honest.read_bytes(), payload)
+            self.assertEqual(job.stats.output_file, str(honest))
+            self.assertEqual(job.stats.status, "error")
+
+
+class CliDurationTests(unittest.TestCase):
+    def test_cli_duration_not_reset_on_cdn_rotation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            recorder = cr.TikTokRecorder.__new__(cr.TikTokRecorder)
+            defaults = dict(
+                use_tikrec=False, _profile=None, _pacing=None, _proxy=None,
+                _cookies=None, _api_proxy=None, url=None, user="u", room_id="1",
+                mode=cr.Mode.MANUAL, automatic_interval=1, duration=10,
+                output=folder, bitrate=None, ffmpeg_path=None,
+                use_telegram=False, sec_uid="s",
+            )
+            for key, value in defaults.items():
+                setattr(recorder, key, value)
+
+            class Api:
+                def resolve_stream(self, room_id, user=None):
+                    return (True, {}, [])
+
+                def download_live_stream(self, url):
+                    if url.endswith("a.flv"):
+                        yield b"x" * 100  # below minimum -> rotate CDN
+                    else:
+                        for _ in range(50):
+                            yield b"x" * 5000
+
+            recorder.tiktok = Api()
+            clock = [0.0]
+
+            def fake_time():
+                clock[0] += 1.0
+                return clock[0]
+
+            fake_time_module = SimpleNamespace(
+                time=fake_time, sleep=lambda seconds: None,
+                strftime=realtime.strftime, localtime=realtime.localtime,
+            )
+            with patch("core.tiktok_recorder.time", fake_time_module), \
+                 patch("core.tiktok_recorder.logger", silent_logger()), \
+                 patch("core.tiktok_recorder.VideoManagement.convert_flv_to_mp4"):
+                recorder.start_recording(
+                    "u", "1",
+                    live_urls=[{"url": "https://cdn/a.flv"},
+                               {"url": "https://cdn/b.flv"}],
+                )
+
+            # 1 session clock + ~10 chunk checks. A per-CDN reset reaches 13+.
+            self.assertLessEqual(clock[0], 11.0)
+
+
+class VideoManagementTests(unittest.TestCase):
+    def test_output_path_with_flv_in_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder) / "archive_flv.mp4"
+            parent.mkdir()
+            src = parent / "TK_creator_x_flv.mp4"
+            src.write_bytes(b"FLVDATA")
+            seen = {}
+
+            def fake_run(cmd, **kwargs):
+                seen["out"] = cmd[-1]
+                Path(cmd[-1]).write_bytes(b"MP4")
+                return SimpleNamespace(returncode=0)
+
+            with patch("utils.video_management.subprocess.run", side_effect=fake_run), \
+                 patch("utils.video_management.logger", silent_logger()):
+                vm.VideoManagement.convert_flv_to_mp4(src)
+
+            self.assertEqual(seen["out"], str(parent / "TK_creator_x.mp4"))
+            self.assertTrue((parent / "TK_creator_x.mp4").exists())
+            self.assertFalse(src.exists())
+
+    def test_removes_partial_output_on_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "TK_creator_x_flv.mp4"
+            src.write_bytes(b"FLVDATA")
+
+            def fake_run(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b"PARTIAL")
+                raise subprocess.CalledProcessError(1, cmd, stderr=b"boom")
+
+            with patch("utils.video_management.subprocess.run", side_effect=fake_run), \
+                 patch("utils.video_management.logger", silent_logger()):
+                vm.VideoManagement.convert_flv_to_mp4(src)
+
+            self.assertTrue(src.exists())
+            self.assertFalse((Path(folder) / "TK_creator_x.mp4").exists())
+
+
+class MalformedTagTests(unittest.TestCase):
+    def test_malformed_tag_size_resyncs(self):
+        good1 = flv_tag(1000)
+        bad = bytes([9, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0]) + b"junk"
+        stream = FLV_HEADER + good1 + bad + flv_tag(1040) + flv_tag(1080)
+
+        normalizer = FlvTimestampNormalizer()
+        out = normalizer.feed(stream) + normalizer.finish()
+
+        self.assertEqual(normalizer.tag_count, 3)
+        self.assertEqual(tag_timestamps(out), [1000, 1040, 1080])
+        self.assertEqual(out.count(b"FLV"), 1)
+
+
+class StallTests(unittest.TestCase):
+    def test_stall_rotates_cdn_between_chunks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = str(Path(folder) / "capture_flv.mp4")
+            tried = []
+            clock = [0.0]
+
+            class Api:
+                def download_live_stream(self, url):
+                    tried.append(url)
+                    if url.endswith("a.flv"):
+                        yield b"x" * 100
+                        clock[0] += 20.0  # trickle: 20 s until the next chunk
+                        yield b"x" * 100
+                    else:
+                        yield b"x" * 5000
+
+            job = RecordingJob(username="creator", stall_timeout=5)
+            with patch.object(rs, "time", SimpleNamespace(time=lambda: clock[0])), \
+                 patch.object(job, "_convert", side_effect=lambda p: (p, True)):
+                job._record_stream(
+                    Api(), "creator", "123",
+                    ["https://cdn/a.flv", "https://cdn/b.flv"], out,
+                )
+
+            self.assertEqual(tried,
+                             ["https://cdn/a.flv", "https://cdn/b.flv"])
+
+
+class OutputPathTests(unittest.TestCase):
+    def test_gui_output_path_rejects_traversal(self):
+        job = RecordingJob(username="creator", output_dir="ignored")
+        for bad in ("../evil", "a/b", "a\\b", "..", ".", "", "x/../y", "a\x00b"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                job._build_output_path(bad)
+
+        plain = RecordingJob(username="creator")
+        name = plain._build_output_path("bad user!")
+        self.assertTrue(name.startswith("TK_baduser_"))
+        self.assertEqual(Path(name).name, name)
+
+
+class LifecycleTests(unittest.TestCase):
+    def test_request_stop_sets_event_when_not_running(self):
+        job = RecordingJob(username="creator")
+        self.assertFalse(job.request_stop())
+        self.assertTrue(job.stop_event.is_set())
+
+    def test_concurrent_start_creates_single_thread(self):
+        job = RecordingJob(username="creator")
+        release = threading.Event()
+        started = []
+
+        def fake_run():
+            started.append(1)
+            release.wait(5)
+
+        with patch.object(job, "_run", side_effect=fake_run):
+            barrier = threading.Barrier(4)
+
+            def worker():
+                barrier.wait()
+                job.start()
+
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+            release.set()
+            if job.thread is not None:
+                job.thread.join(timeout=5)
+
+        self.assertEqual(len(started), 1)
+
+    def test_automatic_stop_overrides_stale_error(self):
+        job = RecordingJob(username="creator", mode="automatic",
+                           automatic_interval=1)
+        job.stats.status = "error"
+        job.stop_event.set()
+        with patch.object(job, "_wait_jittered", return_value=False):
+            job._run_automatic()
+        self.assertEqual(job.stats.status, "stopped")
+
+
+class ChunkSplitEquivalenceTests(unittest.TestCase):
+    def test_chunk_split_equivalence_across_reconnects(self):
+        stream = (
+            FLV_HEADER + flv_tag(0) + flv_tag(40)
+            + FLV_HEADER + flv_tag(0) + flv_tag(40)
+            + FLV_HEADER + flv_tag(0)
+        )
+        # The fixture has 2 + 2 + 1 = 5 tags and two reconnect headers.
+        baseline = None
+        for width in (1, 2, 3, 7, 13, 64, len(stream)):
+            normalizer = FlvTimestampNormalizer()
+            out = b"".join(
+                normalizer.feed(stream[i:i + width])
+                for i in range(0, len(stream), width)
+            ) + normalizer.finish()
+            if baseline is None:
+                baseline = out
+            self.assertEqual(out, baseline, f"chunk width {width}")
+            self.assertEqual(normalizer.reconnects, 2, f"chunk width {width}")
+        self.assertEqual(baseline.count(b"FLV"), 1)
+        self.assertEqual(tag_timestamps(baseline), [0, 40, 80, 120, 160])
+
+    def test_split_reconnect_header_after_partial_tag(self):
+        first = FLV_HEADER + flv_tag(0) + flv_tag(40)
+        partial = bytes([9, 0, 0, 200]) + b"\x00" * 11
+        stream = first + partial + FLV_HEADER + flv_tag(0) + flv_tag(40)
+
+        normalizer = FlvTimestampNormalizer()
+        out = b"".join(normalizer.feed(stream[i:i + 1])
+                       for i in range(len(stream))) + normalizer.finish()
+
+        self.assertEqual(normalizer.reconnects, 1)
+        self.assertEqual(out.count(b"FLV"), 1)
+        self.assertEqual(tag_timestamps(out), [0, 40, 80, 120])
+
+
+if __name__ == "__main__":
+    unittest.main()

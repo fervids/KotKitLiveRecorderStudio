@@ -9,6 +9,7 @@ callers that still read it and is never applied wholesale to a session.
 from __future__ import annotations
 
 import copy
+import re
 import secrets
 import threading
 import time
@@ -38,14 +39,30 @@ except ImportError:  # pragma: no cover - only when pacing is not yet landed
 _PROXY_TTL_S = 300.0
 _PROXY_RESULTS: dict[str, tuple[bool, float]] = {}
 _PROXY_LOCK = threading.Lock()
+# Per-proxy rendezvous: only one client probes a given proxy at a time.
+_PROXY_INFLIGHT: dict[str, threading.Event] = {}
+_PROXY_PROBE_WAIT = 15.0
 
 _TIKTOK_COOKIE_DOMAIN = ".tiktok.com"
+
+# Proxy URLs frequently embed credentials. Strip them from every message that
+# can reach a log sink, including exception text from a failed probe.
+_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@")
+_BARE_USERINFO_RE = re.compile(r"(?<![\w/])[\w.-]+:[\w.-]+@")
+
+
+def _redact(text) -> str:
+    """Remove ``user:pass@`` from a proxy URL or error message."""
+    value = str(text or "")
+    value = _USERINFO_RE.sub(r"\1***@", value)
+    return _BARE_USERINFO_RE.sub("***@", value)
 
 
 def reset_proxy_cache() -> None:
     """Forget all memoised proxy probes (also handy for tests/reconnects)."""
     with _PROXY_LOCK:
         _PROXY_RESULTS.clear()
+        _PROXY_INFLIGHT.clear()
 
 
 def reset_proxy_results() -> None:
@@ -62,6 +79,9 @@ class _TimedSession(requests.Session):
     """
 
     def __init__(self, timeout=None, **kwargs) -> None:
+        if timeout is None:
+            # A missing timeout would silently reintroduce infinite hangs.
+            raise ValueError("Timed sessions require a finite default timeout")
         super().__init__(**kwargs)
         self._timeout = timeout
 
@@ -210,53 +230,86 @@ class HttpClient:
                 # scoping is impossible, dropping the cookie is the only safe
                 # option.
                 logger.debug(
-                    "Skipping cookie %r: session jar cannot store a domain-scoped cookie",
-                    str(name),
+                    "Skipping a cookie: session jar cannot store a "
+                    "domain-scoped cookie"
                 )
 
     # ------------------------------------------------------------------
     # Proxy diagnostics
     # ------------------------------------------------------------------
+    @staticmethod
+    def _probe_proxy(key: str) -> bool:
+        """One diagnostic request; credentials are never written to logs."""
+        logger.info("Testing %s...", _redact(key))
+        proxies = {"http": key, "https": key}
+        status = None
+        try:
+            response = requests.get(
+                "https://ifconfig.me/ip", proxies=proxies, timeout=10
+            )
+            status = response.status_code
+            usable = status == StatusCode.OK
+        except Exception as exc:
+            # A dead proxy must not prevent the app from starting; fall back
+            # to a direct connection instead of crashing the constructor.
+            logger.warning(
+                "Proxy test failed (%s); continuing without proxy.", _redact(exc)
+            )
+            usable = False
+        if status is not None and not usable:
+            logger.warning(
+                "Proxy test returned HTTP %s; continuing without proxy.", status
+            )
+        return bool(usable)
+
     def check_proxy(self):
         """Probe (and cache) a proxy, then install it on all sessions.
 
-        The probe itself is a plain, one-off diagnostic request: it carries no
-        browser headers and no cookies, and its result is memoised by proxy
-        string so constructing two clients (as TikTokAPI does) probes once.
-        A dead proxy never prevents startup.
+        The probe is a plain, one-off diagnostic request: no browser headers,
+        no cookies.  Results are memoised by proxy string and *single-flight*:
+        concurrent clients sharing a proxy wait for the one in-flight probe
+        instead of each launching their own request.  A dead proxy never
+        prevents startup.
         """
         if not self.proxy:
             return None
 
-        probed_at = time.monotonic()
+        key = str(self.proxy)
+        now = time.monotonic()
         with _PROXY_LOCK:
-            cached = _PROXY_RESULTS.get(self.proxy)
-        if cached is not None and probed_at - cached[1] < _PROXY_TTL_S:
-            usable = cached[0]
-        else:
-            logger.info(f"Testing {self.proxy}...")
-            proxies = {"http": self.proxy, "https": self.proxy}
-            status = None
-            try:
-                response = requests.get(
-                    "https://ifconfig.me/ip", proxies=proxies, timeout=10
-                )
-                status = response.status_code
-                usable = status == StatusCode.OK
-            except Exception as e:
-                # A dead proxy must not prevent the app from starting; fall back
-                # to a direct connection instead of crashing the constructor.
-                logger.warning(f"Proxy test failed ({e}); continuing without proxy.")
+            cached = _PROXY_RESULTS.get(key)
+            fresh = cached is not None and now - cached[1] < _PROXY_TTL_S
+            if fresh:
+                usable = cached[0]
+                waiter = None
+                leader = False
+            else:
+                waiter = _PROXY_INFLIGHT.get(key)
+                leader = waiter is None
+                if leader:
+                    waiter = threading.Event()
+                    _PROXY_INFLIGHT[key] = waiter
+
+        if not fresh:
+            if leader:
                 usable = False
-            if status is not None and not usable:
-                logger.warning(
-                    f"Proxy test returned HTTP {status}; continuing without proxy."
-                )
-            with _PROXY_LOCK:
-                _PROXY_RESULTS[self.proxy] = (usable, time.monotonic())
+                try:
+                    usable = self._probe_proxy(key)
+                finally:
+                    with _PROXY_LOCK:
+                        _PROXY_RESULTS[key] = (usable, time.monotonic())
+                        done = _PROXY_INFLIGHT.pop(key, None)
+                    if done is not None:
+                        done.set()
+            else:
+                # Wait outside the lock so the probing thread can publish.
+                waiter.wait(timeout=_PROXY_PROBE_WAIT)
+                with _PROXY_LOCK:
+                    latest = _PROXY_RESULTS.get(key)
+                usable = bool(latest and latest[0])
 
         if usable:
-            proxies = {"http": self.proxy, "https": self.proxy}
+            proxies = {"http": key, "https": key}
             for session in (self.req, self.req_stream, self.req_third_party):
                 session.proxies.update(proxies)
             logger.info("Proxy set up successfully")

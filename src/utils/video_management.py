@@ -12,7 +12,39 @@ from utils.logger_manager import logger
 _FFMPEG_TIMEOUT_S = 600
 
 
+def _renamed(path: str | Path, extension: str) -> str:
+    """Change only the filename's capture suffix, never a directory substring.
+
+    A plain ``str.replace("_flv.mp4", ...)`` also rewrites parent directories
+    containing that text and sends ffmpeg's output to a path nobody created.
+    """
+    p = Path(path)
+    name = p.name
+    if name.endswith("_flv.mp4"):
+        base = name[:-len("_flv.mp4")]
+    else:
+        base = p.stem
+    return str(p.with_name(base + extension))
+
+
 class VideoManagement:
+    @staticmethod
+    def _discard_partial(output_file: str, source: str) -> None:
+        """Remove ffmpeg's partial output after a failed conversion."""
+        out = Path(output_file)
+        candidates = [out]
+        try:
+            candidates.extend(out.parent.glob(out.stem + ".tmp*.mp4"))
+        except OSError:
+            pass
+        for candidate in candidates:
+            if str(candidate) == source:
+                continue
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     @staticmethod
     def wait_for_file_release(file: str | Path, timeout: int = 10) -> bool:
         """
@@ -49,6 +81,7 @@ class VideoManagement:
         config and every later frame would be undecodable.
         """
         file = str(file)
+        output_file = _renamed(file, ".mp4")
         logger.info("Converting {} to MP4 format...".format(file))
 
         if not VideoManagement.wait_for_file_release(file):
@@ -63,8 +96,6 @@ class VideoManagement:
                 "y": None,  # ffmpeg-python emits a bare -y for None
                 "movflags": "+faststart",
             }
-            output_file = file.replace("_flv.mp4", ".mp4")
-
             if bitrate or force_reencode:
                 del output_args["c"]
                 output_args["c:v"] = "libx264"
@@ -90,11 +121,13 @@ class VideoManagement:
             )
 
         except subprocess.TimeoutExpired:
+            VideoManagement._discard_partial(output_file, file)
             logger.error(
                 f"ffmpeg conversion timed out after {_FFMPEG_TIMEOUT_S}s: {file}"
             )
             return
         except subprocess.CalledProcessError as e:
+            VideoManagement._discard_partial(output_file, file)
             stderr = (
                 e.stderr.decode(errors="replace")
                 if isinstance(e.stderr, bytes)
@@ -103,12 +136,14 @@ class VideoManagement:
             logger.error(f"ffmpeg conversion failed: {stderr}")
             return
         except Exception as e:
+            VideoManagement._discard_partial(output_file, file)
             logger.error(f"ffmpeg conversion failed: {e}")
             return
 
         # Never delete the source unless ffmpeg produced a non-empty output.
         output_path = Path(output_file)
         if not output_path.is_file() or output_path.stat().st_size == 0:
+            VideoManagement._discard_partial(output_file, file)
             logger.error(
                 f"ffmpeg produced no usable MP4 at {output_file}; "
                 f"keeping the source recording {file}."

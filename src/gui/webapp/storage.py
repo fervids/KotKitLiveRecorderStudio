@@ -2,9 +2,9 @@
 
 This module is the embedded database the app uses to persist the same payload
 that used to live in ``gui_state.json``: accounts, settings, per-account stats
-and the sessions log.  It is intentionally self-contained and depends only on
-the Python standard library, so it can be imported and unit tested without
-starting the web server or any of the app's other services.
+and the sessions log.  It depends only on the standard library plus the local
+``paths`` helper, so it can be imported and unit tested without starting the
+web server or any of the app's other services.
 
 Persistence model
 -----------------
@@ -33,24 +33,32 @@ Thread safety and atomicity
 opened with ``check_same_thread=False`` and every operation is guarded by an
 ``RLock``.  save() replaces the whole state inside one ``BEGIN IMMEDIATE``
 transaction, so readers never observe a half-written state and concurrent
-writers are serialised (no lost writes).
+writers are serialised (no torn writes).
 
 Robustness
 ----------
-``load()`` never raises: a missing, partial, corrupt or unreadable database
-yields safe empty defaults (with ``schema_version = 1``).  A corrupt database
-file is quarantined (deleted) and recreated on the next operation so future
-saves still work.  The schema version is tracked in ``meta.schema_version``;
-older versions are upgraded in place and newer versions are read without being
-downgraded, leaving room for future migrations.
+* A missing/unreadable database yields safe empty defaults, but transient
+  SQLite errors (busy, locked, read-only, I/O) are retried and never treated as
+  corruption.  Only a genuine file-format failure (bad header / failed
+  ``PRAGMA quick_check``) triggers quarantine.
+* Quarantine **renames** the database and its sidecars to
+  ``<name>.corrupt-<timestamp>-<token>``; nothing is unlinked, so a user can
+  recover data manually.
+* Tables with an unexpected shape are rebuilt in place, keeping the original
+  as a ``<table>_backup_*`` table and copying compatible columns; unrelated
+  tables are untouched.
+* ``save()`` refuses to overwrite a non-empty database with an empty payload
+  unless ``allow_empty=True`` is passed explicitly, so a failed load can never
+  silently erase real state.  It also refuses to write when the stored schema
+  version is newer than this build understands.
 
 Integration
 -----------
 ``AppState`` (``src/gui/webapp/state.py``) owns one instance, e.g.::
 
-    self.storage = StateStorage()          # repo-root/gui_state.sqlite3
-    raw = self.storage.load()              # in _load(), instead of json/STATE_PATH
-    self.storage.save(payload)             # in save(), with the existing payload
+    self.storage = StateStorage()          # <app data>/gui_state.sqlite3
+    raw = self.storage.load()              # in _load()
+    self.storage.save(payload)             # in save()
     self.storage.close()                   # in shutdown()
 """
 from __future__ import annotations
@@ -59,53 +67,83 @@ import json
 import logging
 import sqlite3
 import threading
+import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+
+from gui.webapp.paths import state_db_path
 
 __all__ = [
     "CURRENT_SCHEMA_VERSION",
     "DEFAULT_PATH",
     "StateStorage",
+    "StateStorageError",
+    "StateSchemaTooNew",
     "default_payload",
 ]
 
 _LOG = logging.getLogger(__name__)
 
-# state.py resolves the repo root the same way: this file is
-# <root>/src/gui/webapp/storage.py.
-ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_PATH = ROOT / "gui_state.sqlite3"
+DEFAULT_PATH = state_db_path()
 
 # Version 1 is the baseline (the payload written by the JSON implementation).
 # Bump this and extend _upgrade() when the on-disk layout changes.
 CURRENT_SCHEMA_VERSION = 1
 
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS settings (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS accounts (
-    username   TEXT PRIMARY KEY,
-    sort_order INTEGER NOT NULL DEFAULT 0,
-    payload    TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS stats (
-    username TEXT PRIMARY KEY,
-    payload  TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sessions (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    payload TEXT NOT NULL
-);
-"""
+_SQLITE_HEADER = b"SQLite format 3\x00"
+_BUSY_TIMEOUT_S = 5.0
+_BUSY_RETRIES = 3
+_RETRY_DELAYS = (0.05, 0.15)
+_CORRUPT_MARKERS = (
+    "file is not a database",
+    "not a database",
+    "database disk image is malformed",
+    "malformed database",
+)
+
+_TABLE_DDL = {
+    "meta": (
+        "CREATE TABLE IF NOT EXISTS meta ("
+        "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    ),
+    "settings": (
+        "CREATE TABLE IF NOT EXISTS settings ("
+        "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    ),
+    "accounts": (
+        "CREATE TABLE IF NOT EXISTS accounts ("
+        "username TEXT PRIMARY KEY, sort_order INTEGER NOT NULL DEFAULT 0, "
+        "payload TEXT NOT NULL)"
+    ),
+    "stats": (
+        "CREATE TABLE IF NOT EXISTS stats ("
+        "username TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+    ),
+    "sessions": (
+        "CREATE TABLE IF NOT EXISTS sessions ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL)"
+    ),
+}
+_EXPECTED_COLUMNS = {
+    "meta": ("key", "value"),
+    "settings": ("key", "value"),
+    "accounts": ("username", "sort_order", "payload"),
+    "stats": ("username", "payload"),
+    "sessions": ("id", "payload"),
+}
 
 _KNOWN_KEYS = (
     "schema_version", "settings", "order", "stats", "sessions_log", "accounts",
 )
+
+
+class StateStorageError(RuntimeError):
+    """Raised when a write would be unsafe (e.g. clobbering real state)."""
+
+
+class StateSchemaTooNew(StateStorageError, ValueError):
+    """Raised when the on-disk schema is newer than this build understands."""
 
 
 def default_payload() -> dict:
@@ -144,13 +182,21 @@ def _version(value) -> int:
         return CURRENT_SCHEMA_VERSION
 
 
+def _is_busy(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+def _stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+
+
 class StateStorage:
     """Thread-safe SQLite-backed replacement for ``gui_state.json``.
 
     Args:
-        path: Database file location.  Defaults to ``gui_state.sqlite3`` next
-            to the repository's old ``gui_state.json``.  Tests can pass a
-            temporary path.
+        path: Database file location.  Defaults to the app-data
+            ``gui_state.sqlite3``; tests can pass a temporary path.
 
     All public methods are safe to call from multiple threads.  The connection
     is created lazily, so constructing an instance performs no I/O.
@@ -170,26 +216,34 @@ class StateStorage:
     def load(self) -> dict:
         """Read the persisted state and return it in the canonical payload shape.
 
-        Missing/corrupt/partial data is ignored and safe defaults are returned
-        instead of raising.  Older schema versions are upgraded in place.
+        A genuinely missing/corrupt database yields safe defaults.  Transient
+        errors are retried in ``_open()``; if one still escapes, defaults are
+        returned but **no** destructive file operation is performed.
         """
         with self._lock:
             try:
                 conn = self._open()
                 version = self._version(conn)
                 self._upgrade(conn, version)
-                return self._read_payload(conn)
+                # Report the version actually left on disk (an upgrade may
+                # have advanced the marker during this load).
+                return self._read_payload(conn, self._version(conn))
             except Exception as exc:  # never break app startup over stored state
                 _LOG.warning("Could not load state from %s: %s", self._path, exc)
                 self._invalidate()
                 return default_payload()
 
-    def save(self, payload: dict) -> None:
+    def save(self, payload: dict, *, allow_empty: bool = False) -> None:
         """Atomically replace the persisted state with ``payload``.
 
-        Only the known keys are persisted; extra keys are ignored.  The whole
-        replacement happens in a single transaction, so a failure rolls back
-        and leaves the previously saved state intact.
+        Only known keys are persisted; extra keys are ignored.  The whole
+        replacement happens in one transaction, so a failure rolls back and
+        leaves the previously saved state intact.
+
+        Safety guards:
+        * an empty payload cannot replace a non-empty database unless
+          ``allow_empty=True`` (protects against a failed load clobbering data);
+        * a database with a newer schema version is never written.
         """
         with self._lock:
             conn = self._open()
@@ -199,52 +253,74 @@ class StateStorage:
                 stored_version = self._version(conn)
             except sqlite3.Error:
                 stored_version = CURRENT_SCHEMA_VERSION
-            # Keep a newer schema marker if one is already on disk: loading
-            # future data must not silently downgrade it when the app saves.
+            if stored_version > CURRENT_SCHEMA_VERSION:
+                raise StateSchemaTooNew(
+                    f"state schema {stored_version} is newer than supported "
+                    f"version {CURRENT_SCHEMA_VERSION}; refusing to write"
+                )
             version = max(_version(payload.get("schema_version")), stored_version)
 
-            settings = payload.get("settings")
-            settings = settings if isinstance(settings, dict) else {}
+            settings_value = payload.get("settings")
+            settings_value = settings_value if isinstance(settings_value, dict) else {}
             accounts = payload.get("accounts")
             accounts = accounts if isinstance(accounts, list) else []
             order = payload.get("order")
             order = order if isinstance(order, list) else []
-            stats = payload.get("stats")
-            stats = stats if isinstance(stats, dict) else {}
+            stats_value = payload.get("stats")
+            stats_value = stats_value if isinstance(stats_value, dict) else {}
             sessions = payload.get("sessions_log")
             sessions = sessions if isinstance(sessions, list) else []
 
-            normalised_order = [str(name).lower() for name in order]
+            normalised_order = list(dict.fromkeys(
+                str(name).lower() for name in order
+            ))
             position = {name: i for i, name in enumerate(normalised_order)}
 
-            account_rows = []
+            # Deduplicate normalised keys: a case collision must not turn into
+            # a UNIQUE violation that rolls back the entire state write.
+            account_by_key = {}
             for index, account in enumerate(accounts):
                 if not isinstance(account, dict):
                     continue
                 username = str(account.get("username") or "").lower()
                 if not username:
                     continue
-                account_rows.append((
-                    username,
+                account_by_key[username] = (
                     position.get(username, len(normalised_order) + index),
                     _encode(account),
-                ))
+                )
+            account_rows = [
+                (username, sort_order, encoded)
+                for username, (sort_order, encoded) in account_by_key.items()
+            ]
 
-            stat_rows = []
-            for username, value in stats.items():
+            stat_by_key = {}
+            for username, value in stats_value.items():
                 username = str(username).lower()
                 if isinstance(value, dict):
-                    stat_rows.append((username, _encode(value)))
+                    stat_by_key[username] = _encode(value)
+            stat_rows = list(stat_by_key.items())
 
             session_rows = [
                 (_encode(entry),)
                 for entry in sessions
                 if isinstance(entry, dict)
             ]
-            setting_rows = [
-                (str(key), _encode(value))
-                for key, value in settings.items()
-            ]
+            setting_by_key = {
+                str(key): _encode(value)
+                for key, value in settings_value.items()
+            }
+            setting_rows = list(setting_by_key.items())
+
+            if (
+                not allow_empty
+                and not (account_rows or setting_rows or stat_rows or session_rows)
+                and self._has_rows(conn)
+            ):
+                raise StateStorageError(
+                    "refusing to overwrite a non-empty state database with an "
+                    "empty payload"
+                )
 
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -279,6 +355,24 @@ class StateStorage:
                 conn.rollback()
                 raise
 
+    def get_meta(self, key: str, default=None):
+        """Return a ``meta`` value (used for one-time migration markers)."""
+        with self._lock:
+            conn = self._open()
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (str(key),)
+            ).fetchone()
+            return row[0] if row else default
+
+    def set_meta(self, key: str, value) -> None:
+        """Persist a ``meta`` value in its own small transaction."""
+        with self._lock:
+            conn = self._open()
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (str(key), str(value)),
+            )
+
     def close(self) -> None:
         """Close the connection.  Later calls reopen it lazily."""
         self._invalidate()
@@ -288,40 +382,134 @@ class StateStorage:
         parent = self._path.parent
         if str(parent):
             parent.mkdir(parents=True, exist_ok=True)
-        return sqlite3.connect(
+        conn = sqlite3.connect(
             str(self._path),
-            timeout=30.0,
+            timeout=_BUSY_TIMEOUT_S,
             check_same_thread=False,
             isolation_level=None,  # explicit BEGIN/COMMIT control
         )
+        conn.execute(f"PRAGMA busy_timeout={int(_BUSY_TIMEOUT_S * 1000)}")
+        return conn
 
     def _open(self) -> sqlite3.Connection:
         """Return the live connection, creating/repairing the DB as needed."""
         if self._conn is not None:
             return self._conn
         conn = self._connect()
+        for attempt in range(_BUSY_RETRIES):
+            try:
+                self._create_schema(conn)
+                self._conn = conn
+                return conn
+            except sqlite3.OperationalError as exc:
+                # Busy/locked/read-only/I/O errors are transient or
+                # environmental.  NEVER quarantine the user's file for these.
+                if _is_busy(exc) and attempt + 1 < _BUSY_RETRIES:
+                    _LOG.warning(
+                        "State database busy on %s (attempt %s/%s): %s",
+                        self._path, attempt + 1, _BUSY_RETRIES, exc,
+                    )
+                    time.sleep(_RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)])
+                    continue
+                conn.close()
+                raise
+            except sqlite3.DatabaseError as exc:
+                if self._is_file_corruption(conn, exc):
+                    _LOG.warning(
+                        "Quarantining corrupt state database %s: %s", self._path, exc
+                    )
+                    conn.close()
+                    self._quarantine_file()
+                    conn = self._connect()
+                    self._create_schema(conn)
+                    self._conn = conn
+                    return conn
+                conn.close()
+                raise
+        raise StateStorageError("could not open state database")  # pragma: no cover
+
+    def _header_state(self) -> str:
+        """Return 'missing', 'empty', 'ok' or 'bad' for the DB file header."""
         try:
-            self._create_schema(conn)
-        except sqlite3.DatabaseError:
-            # A file exists but is not a usable SQLite database.  There is no
-            # data to recover, so remove it (and any stale journal) and retry
-            # once with a fresh database so later saves keep working.
-            _LOG.warning("Recreating corrupt state database: %s", self._path)
-            conn.close()
-            self._discard_file()
-            conn = self._connect()
-            self._create_schema(conn)
-        self._conn = conn
-        return conn
+            with self._path.open("rb") as fh:
+                header = fh.read(16)
+        except OSError:
+            return "missing"
+        if not header:
+            return "empty"  # a zero-byte file is a valid new SQLite database
+        return "ok" if header == _SQLITE_HEADER else "bad"
+
+    def _is_file_corruption(self, conn: sqlite3.Connection, exc: BaseException) -> bool:
+        """Only a genuine file-format failure may trigger quarantine."""
+        message = str(exc).lower()
+        if any(marker in message for marker in _CORRUPT_MARKERS):
+            return True
+        if self._header_state() == "bad":
+            return True
+        try:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+        except sqlite3.Error:
+            return False  # locked/read-only: not corruption
+        return bool(row and row[0] and row[0] != "ok")
+
+    def _quarantine_file(self) -> None:
+        """Rename an unusable DB and sidecars so data remains recoverable."""
+        suffix = ".corrupt-" + _stamp()
+        paths = [self._path]
+        paths.extend(
+            Path(str(self._path) + ext)
+            for ext in ("-journal", "-wal", "-shm")
+        )
+        for path in paths:
+            try:
+                if not path.exists():
+                    continue
+                target = Path(str(path) + suffix)
+                path.rename(target)
+                _LOG.error("Quarantined %s -> %s", path, target)
+            except OSError as rename_exc:
+                _LOG.error("Could not quarantine %s: %s", path, rename_exc)
 
     def _create_schema(self, conn: sqlite3.Connection) -> None:
-        conn.executescript(_SCHEMA_SQL)
-        conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
-            (str(CURRENT_SCHEMA_VERSION),),
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('order', '[]')"
+        """Create missing tables and self-heal wrong-shaped ones atomically."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for table, ddl in _TABLE_DDL.items():
+                info = {
+                    str(row[1]): str(row[2]).upper()
+                    for row in conn.execute(f"PRAGMA table_info({table})")
+                }
+                if not info:
+                    conn.execute(ddl)
+                elif set(info) != set(_EXPECTED_COLUMNS[table]):
+                    self._repair_table(conn, table, ddl, info)
+            conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+                (str(CURRENT_SCHEMA_VERSION),),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES ('order', '[]')"
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    @staticmethod
+    def _repair_table(conn, table, ddl, info) -> None:
+        """Rebuild a malformed table, keeping the original as a backup table."""
+        backup = f"{table}_backup_{_stamp()}"
+        conn.execute(f'ALTER TABLE "{table}" RENAME TO "{backup}"')
+        conn.execute(ddl)
+        common = [name for name in _EXPECTED_COLUMNS[table] if name in info]
+        if len(common) == len(_EXPECTED_COLUMNS[table]):
+            columns = ", ".join(f'"{name}"' for name in common)
+            conn.execute(
+                f'INSERT INTO "{table}"({columns}) SELECT {columns} FROM "{backup}"'
+            )
+        _LOG.warning(
+            "Rebuilt malformed state table %s; original preserved as %s",
+            table, backup,
         )
 
     def _version(self, conn: sqlite3.Connection) -> int:
@@ -339,19 +527,28 @@ class StateStorage:
         steps here (each in its own transaction) before updating the marker.
         """
         if version < CURRENT_SCHEMA_VERSION:
-            conn.execute(
-                "UPDATE meta SET value = ? WHERE key = 'schema_version'",
-                (str(CURRENT_SCHEMA_VERSION),),
-            )
+            try:
+                conn.execute(
+                    "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                    (str(CURRENT_SCHEMA_VERSION),),
+                )
+            except sqlite3.Error as exc:  # e.g. read-only DB: keep reading anyway
+                _LOG.warning("Could not upgrade state schema marker: %s", exc)
         elif version > CURRENT_SCHEMA_VERSION:
             _LOG.warning(
                 "State schema %s is newer than supported version %s; "
-                "reading it without downgrading.",
+                "reading it without downgrading (writes are disabled).",
                 version,
                 CURRENT_SCHEMA_VERSION,
             )
 
-    def _read_payload(self, conn: sqlite3.Connection) -> dict:
+    def _has_rows(self, conn: sqlite3.Connection) -> bool:
+        for table in ("settings", "accounts", "stats", "sessions"):
+            if conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                return True
+        return False
+
+    def _read_payload(self, conn: sqlite3.Connection, version: int) -> dict:
         settings = {}
         for key, value in conn.execute("SELECT key, value FROM settings"):
             settings[str(key)] = _decode(value, None)
@@ -405,26 +602,13 @@ class StateStorage:
                 sessions.append(data)
 
         return {
-            "schema_version": CURRENT_SCHEMA_VERSION,
+            "schema_version": version,
             "settings": settings,
             "order": [str(a.get("username") or "").lower() for a in ordered],
             "stats": stats,
             "sessions_log": sessions,
             "accounts": ordered,
         }
-
-    def _discard_file(self) -> None:
-        """Remove an unusable database and its sidecars (best effort)."""
-        paths = [self._path]
-        paths.extend(
-            Path(str(self._path) + suffix)
-            for suffix in ("-journal", "-wal", "-shm")
-        )
-        for path in paths:
-            try:
-                path.unlink()
-            except OSError:
-                pass
 
     def _invalidate(self) -> None:
         with self._lock:

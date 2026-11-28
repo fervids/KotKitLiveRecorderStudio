@@ -9,7 +9,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/)
 [![License](https://img.shields.io/badge/License-MIT-4cb782)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-107%20passing-4cb782)](tests/)
+[![Tests](https://img.shields.io/badge/tests-288%20passing-4cb782)](tests/)
 [![Local only](https://img.shields.io/badge/network-localhost%20only-5e6ad2)](#security-and-privacy)
 
 </div>
@@ -60,7 +60,7 @@
 3. **Records** one or many streams at once, directly from TikTok's CDN.
 4. **Produces clean MP4 files** with a continuous timeline, ready to play, seek, archive, or upload.
 
-The app is a small Python server (`http.server`, standard library only) that serves a polished web UI and opens it in a native Edge/Chrome WebView window via `msedgewebview2`. There is no Electron, no Node runtime, and no cloud service. Everything runs on your machine, and the server only binds to `127.0.0.1`.
+The app is a small Python server (`http.server`, standard library only) that serves a polished web UI and opens it in a native **Edge/Chrome app window** (`msedge.exe --app=` / `chrome.exe --app=`). It does **not** use WebView2, Electron, Node, or a cloud service. Everything runs on your machine, and the server only binds to `127.0.0.1`.
 
 > **In one sentence:** it turns "I want to watch and save this livestream" into a single click, without freezing videos or hammering TikTok's APIs.
 
@@ -168,7 +168,7 @@ python -m venv .venv
 
 ### Installed entry point
 
-The package also exposes a CLI-style launcher:
+The package also exposes a console script that launches the **same desktop app** (there is no CLI recorder):
 
 ```powershell
 .venv\Scripts\python.exe -m pip install -e .
@@ -183,21 +183,23 @@ tiktok-live-recorder
 
 | Requirement | Notes |
 |---|---|
-| Windows 10/11 | The native window uses Edge WebView2, which ships with modern Windows |
+| Windows 10/11 | The native window is an Edge/Chrome `--app` window |
 | Python 3.11+ | Enforced by `run.bat`; the package metadata requires `>=3.11` |
-| FFmpeg on `PATH` | Used for conversion, thumbnails, metadata probing, `+faststart`, and repair |
-| Edge or Chrome | WebView2 runtime for the app window; any modern browser can also open the local URL manually |
+| FFmpeg on `PATH` | Used for conversion, thumbnails, metadata probing, `+faststart`, and repair; an absolute path in Settings is honoured too |
+| Edge or Chrome | Provides the app window; any modern browser can also open the local URL manually |
 | Optional: `tikrec` | Third-party signer for restricted streams; can be disabled in Settings |
 
-Python dependencies (from `requirements.txt` / `pyproject.toml`):
+Python dependencies (from `requirements.txt` / `pyproject.toml`; `requirements.txt` mirrors the package metadata):
 
 ```
-ffmpeg-python>=0.2.0
-telethon>=1.42.0
-distro>=1.9.0
-curl_cffi>=0.12.0
-requests>=2.32.0
+ffmpeg-python>=0.2.0,<0.3
+telethon>=1.42.0,<2
+distro>=1.9.0,<2
+curl_cffi>=0.12.0,<0.18
+requests>=2.32.0,<3
 ```
+
+`requests` and `curl_cffi` are core HTTP/transport dependencies; `telethon` is loaded lazily for the optional Telegram upload. `ffmpeg-python` is retained for the legacy recorder core's conversion helper (the web UI builds ffmpeg arguments directly), and `distro` is used by Termux detection in the shared HTTP client; both are intentionally kept for compatibility for now.
 
 ---
 
@@ -481,18 +483,22 @@ All settings live in the embedded `gui_state.sqlite3` database and are editable 
 
 | File | Purpose |
 |---|---|
-| `gui_state.sqlite3` | **Live state**: accounts, settings, stats and session log in a small embedded SQLite database created and managed by the app itself |
+| `%LOCALAPPDATA%\TikTokLiveRecorder\gui_state.sqlite3` | **Live state**: accounts, settings, stats and session log in an embedded SQLite database |
+| `%LOCALAPPDATA%\TikTokLiveRecorder\cookies.json`, `cookies-*.json` | TikTok cookie profiles for restricted streams (legacy `src/cookies*.json` files are still read) |
+| `%LOCALAPPDATA%\TikTokLiveRecorder\tiktok-recorder-<pid>.log` | Per-process debug log; one file per running instance avoids Windows file-lock rollover errors |
 | `gui_state.json` | Legacy state file, imported once into SQLite on first launch after upgrading; kept only as a backup and never written again |
-| `src/cookies.json`, `src/cookies-*.json` | TikTok cookie profiles for restricted streams |
-| `src/telegram.json` | Optional Telegram credentials |
-| `%USERPROFILE%\Videos\TikTokRecorder\` | Recordings, `.json` sidecars, `.jpg` thumbnails |
+| `src/telegram.json` | Optional Telegram credentials (template only; keep real credentials private) |
+| `%USERPROFILE%\Videos\TikTokRecorder\` | Recordings, `.json` sidecars, `.jpg` thumbnails, and the JSON state backup |
+
+The app-data directory can be overridden with `TIKTOK_RECORDER_DATA_DIR`; logs further accept `TIKTOK_RECORDER_LOG_DIR` and `TIKTOK_RECORDER_LOG_FILE=0` (disables file logging, useful in CI).
 
 <details>
 <summary><b>Security and privacy notes</b></summary>
 
 - The server binds **only** to `127.0.0.1`; nothing is exposed to the LAN or internet.
 - Closing the app window stops the server.
-- Cookie files contain authentication secrets: keep them private and out of version control (`.gitignore` excludes them).
+- Cookie files contain authentication secrets: keep them private and out of version control (`.gitignore` excludes them). Cookie **values** are not included in state backups.
+- **State backups ARE sensitive.** Settings → Backup writes plain JSON into the output folder and includes settings such as `webhook_url` and `proxy`, which can embed tokens or credentials. Treat backups like secrets: do not commit or share them, and delete them when no longer needed.
 - Recording paths are validated before any read/write/delete operation.
 - Cookie profile summaries never reveal secret values.
 - A state backup action is available in Settings.
@@ -503,7 +509,7 @@ All settings live in the embedded `gui_state.sqlite3` database and are editable 
 
 ## Cookie profiles
 
-Cookie profiles live in `src/cookies.json` plus any `src/cookies-*.json` files. The original single-object format is still supported:
+Cookie profiles live in the app-data folder (`%LOCALAPPDATA%\TikTokLiveRecorder`), with legacy `src/cookies.json` and `src/cookies-*.json` files still supported. The original single-object format is still supported:
 
 ```json
 {
@@ -598,15 +604,15 @@ The UI and the Python backend talk over a small JSON API on localhost. Everythin
 
 ```text
 jargon/
-├── gui.py                         # Native WebView launcher
+├── gui.py                         # Starts the local server + Edge/Chrome app window
 ├── run.bat                        # Windows bootstrap (venv + deps + launch)
 ├── pyproject.toml                 # Package metadata and console script
-├── requirements.txt               # Runtime dependencies
+├── requirements.txt               # Runtime dependencies (mirrors pyproject.toml)
 ├── efficiency.html                # Request-engine efficiency report
 ├── src/
 │   ├── core/
 │   │   ├── tiktok_api.py          # Room resolution, stream URLs, download, batch gate
-│   │   └── tiktok_recorder.py     # CLI recorder core (legacy entry point)
+│   │   └── tiktok_recorder.py     # Legacy recorder core (library; no CLI entry point)
 │   ├── gui/
 │   │   ├── recorder_service.py    # RecordingJob + FlvTimestampNormalizer
 │   │   ├── live_info.py           # Viewer/metadata fetcher
@@ -615,8 +621,9 @@ jargon/
 │   │       ├── video_editor.py    # Trim core: probe, ffmpeg jobs, job registry
 │   │       ├── state.py           # Accounts, settings, stats, jobs, maintenance
 │   │       ├── storage.py         # Embedded SQLite state store (thread-safe, atomic)
+│   │       ├── paths.py           # App-data directory / state and cookie paths
 │   │       ├── stream.py          # FLV/HLS same-origin proxying
-│   │       ├── launcher.py        # WebView2 window + server startup
+│   │       ├── launcher.py        # Edge/Chrome app window + server startup
 │   │       └── web/
 │   │           ├── index.html     # App shell and all page markup
 │   │           ├── app.js         # UI logic, players, shortcuts
@@ -624,14 +631,17 @@ jargon/
 │   │           └── vendor/        # Bundled hls.js and mpegts.js
 │   ├── utils/
 │   │   ├── encoder.py             # GPU encoder detection and args
-│   │   ├── video_management.py    # File maintenance helpers
-│   │   ├── enums.py               # Version, errors, modes
-│   │   ├── notifier.py            # Webhook/desktop notifications
-│   │   └── ...                    # Logging, config, request metrics
-│   ├── http_utils/http_client.py  # Lean HTTP client
+│   │   ├── video_management.py    # Legacy FLV->MP4 helper
+│   │   ├── logger_manager.py      # Console + per-process rotating file log
+│   │   ├── notifier.py            # Webhook delivery
+│   │   └── ...                    # Enums, config, request metrics
+│   ├── http_utils/
+│   │   ├── http_client.py         # Lean HTTP client / sessions
+│   │   ├── fingerprint.py         # One coherent browser identity + headers
+│   │   └── pacing.py              # Request spacing and jitter
 │   └── upload/telegram.py         # Optional Telegram upload
-├── tests/                         # 69 standard-library unittest cases
-├── gui_state.sqlite3              # Live state database (git-ignored)
+├── tests/                         # 288 standard-library unittest cases
+├── gui_state.sqlite3              # Legacy/local state DB (git-ignored)
 └── gui_state.json                 # Legacy state / migration source (git-ignored)
 ```
 
@@ -705,7 +715,7 @@ The suite uses only the Python standard library (`unittest`) — no pytest requi
 .venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-**107 tests pass.** Coverage:
+**288 tests pass.** Coverage:
 
 | File | Area |
 |---|---|

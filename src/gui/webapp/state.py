@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
+import os
 import queue
 import re
 import shutil
@@ -22,7 +24,20 @@ from gui.recorder_service import RecordingJob
 from utils.notifier import notify_async
 from utils.encoder import resolve_encoder, encoder_args
 from utils.request_metrics import bump
-from gui.webapp.storage import StateStorage
+from gui.webapp.storage import StateStorage, default_payload
+from gui.webapp.paths import (
+    DATA_DIR_ENV,
+    ROOT as _ROOT,
+    cookies_path,
+    legacy_state_db_path,
+    legacy_state_path,
+    state_db_path,
+)
+
+_LOG = logging.getLogger(__name__)
+_LOG_EVENT_MESSAGE_LIMIT = 500
+_STATS_FLUSH_INTERVAL_S = 60.0
+_MIGRATION_MARKER = "legacy_json_migrated"
 
 # Politeness helpers are optional during staged rollout: keep the app working
 # (and old settings files loadable) even if a helper module is not present.
@@ -41,10 +56,11 @@ except ImportError:
 class _PacedLiveInfoFetcher(LiveInfoFetcher):
     """Live-info fetcher whose API client shares the app's identity and pacer."""
 
-    def __init__(self, *args, profile=None, pacing=None, **kwargs):
+    def __init__(self, *args, profile=None, pacing=None, default_timeout=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._shared_profile = profile
         self._shared_pacing = pacing
+        self._default_timeout = default_timeout
 
     def _api(self):
         from core.tiktok_api import TikTokAPI
@@ -60,19 +76,22 @@ class _PacedLiveInfoFetcher(LiveInfoFetcher):
             extras["profile"] = self._shared_profile
         if self._shared_pacing is not None:
             extras["pacing"] = self._shared_pacing
+        if self._default_timeout is not None:
+            extras["default_timeout"] = self._default_timeout
         try:
             return TikTokAPI(**kwargs, **extras)
         except TypeError:
             return TikTokAPI(**kwargs)
 
 
-ROOT = Path(__file__).resolve().parents[3]
-# Embedded SQLite database is the live state store, created and managed by the
-# app itself. The old JSON file is kept only as a one-time migration source and
-# as a human-readable backup format; it is never written again.
-STATE_DB_PATH = ROOT / "gui_state.sqlite3"
-STATE_PATH = ROOT / "gui_state.json"
-COOKIES_PATH = ROOT / "src" / "cookies.json"
+ROOT = _ROOT
+# Live state and cookies live in the per-user app-data directory so installed
+# builds never write into their site-packages tree.  The old source-checkout
+# DB/JSON are read once as migration sources and are never written again.
+STATE_DB_PATH = state_db_path()
+LEGACY_DB_PATH = legacy_state_db_path()
+STATE_PATH = legacy_state_path()
+COOKIES_PATH = cookies_path()
 
 DEFAULT_SETTINGS = {
     "output_dir": str(Path.home() / "Videos" / "TikTokRecorder"),
@@ -123,8 +142,53 @@ DEFAULT_SETTINGS = {
 }
 
 
-def unlink_recording_sidecars(path: Path) -> None:
-    """Remove the metadata and thumbnail files belonging to a deleted video."""
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def sanitize_username(value) -> str:
+    """Return a safe creator username, or ``""`` when it cannot be trusted.
+
+    Shared by state insertion, the recorder output path and HTTP handlers so a
+    crafted username cannot escape the output directory.
+    """
+    if not isinstance(value, str):
+        return ""
+    name = value.strip().lstrip("@").strip()
+    if name.strip("._-") == "":  # reject ".", "..", "---", etc.
+        return ""
+    return name if _USERNAME_RE.fullmatch(name) else ""
+
+
+def _atomic_write_json(path: Path, data) -> None:
+    """Write JSON via a temp file + atomic replace (never truncate in place)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{uuid.uuid4().hex[:8]}")
+    try:
+        tmp.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def unlink_recording_sidecars(path: Path, sidecar: dict | None = None) -> None:
+    """Remove metadata/thumbnail files belonging to a deleted video.
+
+    Callers that already validated ownership may omit ``sidecar`` (legacy
+    behaviour).  When a sidecar dict is supplied, files are removed only if it
+    actually describes this video, so unrelated ``.json``/``.jpg`` files that
+    happen to share the stem are preserved.
+    """
+    if sidecar is not None:
+        validated = isinstance(sidecar, dict) and (
+            str(sidecar.get("file") or "") == path.name
+        )
+        if not validated:
+            return
     for suffix in (".json", ".jpg"):
         try:
             path.with_suffix(suffix).unlink(missing_ok=True)
@@ -358,7 +422,10 @@ def cookie_profiles_public() -> list[dict]:
     return out
 
 
-_COOKIE_PROFILE_LOCK = threading.Lock()
+# One lock for the full read -> modify -> write -> invalidate sequence.  A
+# plain index is an unstable identifier, so every operation re-verifies the
+# resolved source path before touching a file.
+_COOKIE_PROFILE_LOCK = threading.RLock()
 
 
 def _cookie_profile_path(name: str) -> Path:
@@ -369,73 +436,116 @@ def _cookie_profile_path(name: str) -> Path:
     return COOKIES_PATH.parent / f"cookies-{slug}-{uuid.uuid4().hex[:16]}.json"
 
 
+def _resolve_profile_source(index) -> tuple[int, Path, dict] | None:
+    """Resolve an index to (index, source path, profile) under the CRUD lock."""
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return None
+    profiles = read_cookie_profiles()
+    if not 0 <= index < len(profiles):
+        return None
+    profile = profiles[index]
+    return index, Path(profile["source"]), profile
+
+
+def _profile_still_at(index: int, source: Path) -> bool:
+    """Guard against an index shifting to a different file mid-operation."""
+    profiles = read_cookie_profiles()
+    return (
+        0 <= index < len(profiles)
+        and Path(profiles[index]["source"]).resolve() == source.resolve()
+    )
+
+
 def add_cookie_profile(name: str, cookies: dict) -> list[dict] | None:
     if not isinstance(cookies, dict) or not cookies:
         return None
     with _COOKIE_PROFILE_LOCK:
         path = _cookie_profile_path(name)
-        path.write_text(
-            json.dumps(
-                {"name": str(name or path.stem)[:80], "cookies": cookies}, indent=2
-            ),
-            encoding="utf-8",
+        _atomic_write_json(
+            path, {"name": str(name or path.stem)[:80], "cookies": cookies}
         )
         invalidate_cookie_cache()
         return cookie_profiles_public()
 
 
 def update_cookie_profile(index: int, data: dict) -> list[dict] | None:
-    profiles = read_cookie_profiles()
-    if not 0 <= index < len(profiles):
-        return None
-    path = Path(profiles[index]["source"])
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        raw = {}
-    if isinstance(raw, list):
-        raw = {"name": profiles[index]["name"], "cookies": profiles[index]["cookies"]}
-    if not isinstance(raw, dict):
-        raw = {}
-    if "cookies" not in raw:
-        raw = {"name": profiles[index]["name"], "cookies": raw}
-    if "name" in data:
-        raw["name"] = str(data["name"])[:80]
-    if "device_id" in data:
-        raw["device_id"] = str(data["device_id"])[:80]
-    if "cookies" in data:
-        if not isinstance(data["cookies"], dict) or not data["cookies"]:
-            raise ValueError("cookies must be a non-empty object")
-        raw["cookies"] = data["cookies"]
-    path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-    invalidate_cookie_cache()
-    return cookie_profiles_public()
+    with _COOKIE_PROFILE_LOCK:
+        resolved = _resolve_profile_source(index)
+        if resolved is None:
+            return None
+        index, path, profile = resolved
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+        if isinstance(raw, list):
+            raw = {"name": profile["name"], "cookies": profile["cookies"]}
+        if not isinstance(raw, dict):
+            raw = {}
+        if "cookies" not in raw:
+            raw = {"name": profile["name"], "cookies": raw}
+        if "name" in data:
+            raw["name"] = str(data["name"])[:80]
+        if "device_id" in data:
+            raw["device_id"] = str(data["device_id"])[:80]
+        if "cookies" in data:
+            if not isinstance(data["cookies"], dict) or not data["cookies"]:
+                raise ValueError("cookies must be a non-empty object")
+            raw["cookies"] = data["cookies"]
+        if not _profile_still_at(index, path):
+            return None  # another edit shifted the index; do not touch a wrong file
+        _atomic_write_json(path, raw)
+        invalidate_cookie_cache()
+        return cookie_profiles_public()
 
 
 def delete_cookie_profile(index: int) -> list[dict] | None:
-    profiles = read_cookie_profiles()
-    if not 0 <= index < len(profiles):
-        return None
-    path = Path(profiles[index]["source"])
-    if path.resolve() == COOKIES_PATH.resolve():
-        # Keep the base file but clear its secrets instead of deleting it.
-        path.write_text(
-            json.dumps({"name": "cookie-1", "cookies": {}}, indent=2), encoding="utf-8"
-        )
-    else:
-        path.unlink(missing_ok=True)
-    invalidate_cookie_cache()
-    app = globals().get("STATE")
-    if app is not None:
-        with app.lock:
-            for acc in app.accounts.values():
-                current = acc.get("cookie_profile")
-                if current == index:
-                    acc["cookie_profile"] = 0
-                elif isinstance(current, int) and current > index:
-                    acc["cookie_profile"] = current - 1
-        app.save()
-    return cookie_profiles_public()
+    with _COOKIE_PROFILE_LOCK:
+        resolved = _resolve_profile_source(index)
+        if resolved is None:
+            return None
+        index, path, _profile = resolved
+        if not _profile_still_at(index, path):
+            return None
+        if path.resolve() == COOKIES_PATH.resolve():
+            # Keep the base file but clear its secrets instead of deleting it.
+            _atomic_write_json(
+                path, {"name": "cookie-1", "cookies": {}}
+            )
+        else:
+            path.unlink(missing_ok=True)
+        invalidate_cookie_cache()
+        app = globals().get("STATE")
+        if app is not None:
+            with app.lock:
+                for acc in app.accounts.values():
+                    current = acc.get("cookie_profile")
+                    if current == index:
+                        acc["cookie_profile"] = 0
+                    elif isinstance(current, int) and current > index:
+                        acc["cookie_profile"] = current - 1
+            app.save()
+        return cookie_profiles_public()
+
+
+def cookie_profile_secrets(index) -> dict | None:
+    """Full cookie values for a caller that has already passed its guard.
+
+    Never log this payload: it contains live session cookies.
+    """
+    with _COOKIE_PROFILE_LOCK:
+        resolved = _resolve_profile_source(index)
+        if resolved is None:
+            return None
+        index, _path, profile = resolved
+        return {
+            "index": index,
+            "name": profile["name"],
+            "device_id": profile["device_id"],
+            "cookies": dict(profile["cookies"]),
+        }
 
 
 class AppState:
@@ -459,8 +569,10 @@ class AppState:
         self._cycle_count = 0
         self._watcher: threading.Thread | None = None
         self._stop_watcher = threading.Event()
+        self._last_persist_error = 0.0
+        # No watcher thread here: importing state/server must not spawn work.
+        # The launcher (or an explicit test) calls start() once the app runs.
         self._load()
-        self._start_watcher()
 
     # ------------------------------------------------------- pacing / identity
     def _pacer(self):
@@ -486,6 +598,15 @@ class AppState:
         pacer = self._pacer()
         if pacer is not None:
             extras["pacing"] = pacer
+        # The documented request-timeout setting must actually reach the API
+        # client; tiktok_api floors only the streaming timeout, so a short API
+        # timeout cannot truncate a slow live download.
+        try:
+            extras["default_timeout"] = float(
+                self.settings.get("request_timeout_s", 15) or 15
+            )
+        except (TypeError, ValueError):
+            pass
         return extras
 
     def _live_fetcher(self, **kwargs):
@@ -550,85 +671,235 @@ class AppState:
     # ------------------------------------------------------------- persistence
     @staticmethod
     def _migrate(raw: dict) -> dict:
-        """Upgrade persisted state to the current schema version.
+        """Normalise the schema version of a loaded payload.
 
         Version 1 is the baseline. Future schema changes should be applied
         here, in ascending order, before the data is handed to _load().
         """
-        try:
-            version = int(raw.get("schema_version") or 1)
-        except (TypeError, ValueError):
-            version = 1
-        # Normalise an invalid/missing version so future migrations can rely
-        # on this field being an int.
-        raw["schema_version"] = version
-        # if version < 2:
-        #     ... migrate v1 -> v2 ...
+        if not isinstance(raw, dict):
+            return default_payload()
+        raw["schema_version"] = _integer(raw.get("schema_version"), 1)
         return raw
 
-    def _load(self):
-        """Load from the embedded database, migrating legacy JSON once.
+    @staticmethod
+    def _has_state(raw) -> bool:
+        return isinstance(raw, dict) and any(
+            raw.get(key) for key in ("accounts", "order", "settings")
+        )
 
-        Existing installations have a gui_state.json with accounts/settings.
-        On the first run after upgrading we import it into SQLite, leaving the
-        original file untouched as a backup, and never write JSON again.
+    @staticmethod
+    def _normalise_legacy_payload(raw) -> dict | None:
+        """Validate and coerce a legacy JSON payload *before* any DB write.
+
+        Malformed accounts are skipped with a warning; a structurally invalid
+        payload returns ``None``.  This prevents a bad JSON file from being
+        committed and permanently poisoning the SQLite database.
+        """
+        if not isinstance(raw, dict):
+            return None
+        clean = default_payload()
+        try:
+            clean["schema_version"] = _integer(raw.get("schema_version"), 1)
+        except Exception:
+            clean["schema_version"] = 1
+
+        settings = raw.get("settings")
+        if isinstance(settings, dict):
+            for key, value in settings.items():
+                if isinstance(key, str):
+                    clean["settings"][key] = value
+
+        accounts = raw.get("accounts")
+        if isinstance(accounts, list):
+            for acc in accounts:
+                if not isinstance(acc, dict):
+                    _LOG.warning("Skipping malformed legacy account: %s", type(acc).__name__)
+                    continue
+                username = sanitize_username(acc.get("username"))
+                if not username:
+                    _LOG.warning("Skipping legacy account without a safe username")
+                    continue
+                entry = dict(acc)
+                entry["username"] = username
+                entry["auto_record"] = bool(acc.get("auto_record"))
+                entry["added"] = _number(acc.get("added"), time.time())
+                entry["room_id"] = str(acc.get("room_id") or "")
+                profile = acc.get("cookie_profile")
+                entry["cookie_profile"] = (
+                    None if profile is None else _integer(profile, 0)
+                )
+                tags = acc.get("tags")
+                entry["tags"] = (
+                    [str(t).strip()[:40] for t in tags if str(t).strip()][:20]
+                    if isinstance(tags, (list, tuple)) else []
+                )
+                entry["notes"] = str(acc.get("notes") or "")[:2000]
+                entry["priority"] = max(0, min(100, _integer(acc.get("priority"), 0)))
+                clean["accounts"].append(entry)
+
+        names = {a["username"].lower() for a in clean["accounts"]}
+        order = raw.get("order")
+        if isinstance(order, list):
+            for name in order:
+                key = str(name).lower()
+                if key in names and key not in clean["order"]:
+                    clean["order"].append(key)
+        for account in clean["accounts"]:
+            key = account["username"].lower()
+            if key not in clean["order"]:
+                clean["order"].append(key)
+
+        stats = raw.get("stats")
+        if isinstance(stats, dict):
+            for name, value in stats.items():
+                key = str(name).lower()
+                if isinstance(value, dict) and key in names:
+                    clean["stats"][key] = value
+
+        sessions = raw.get("sessions_log")
+        if isinstance(sessions, list):
+            clean["sessions_log"] = [s for s in sessions[-200:] if isinstance(s, dict)]
+        return clean
+
+    def _mark_migration_done(self) -> None:
+        try:
+            self.storage.set_meta(_MIGRATION_MARKER, "1")
+        except Exception as exc:
+            _LOG.warning("Could not mark legacy migration complete: %s", exc)
+
+    def _load(self):
+        """Load from the embedded database, migrating legacy sources once.
+
+        Existing installations may have ``gui_state.json`` (or a source-checkout
+        ``gui_state.sqlite3``).  Both are imported into the app-data database
+        only when it holds no real data; the sources are never written to.
         """
         try:
             raw = self.storage.load() or {}
         except Exception:
             raw = {}
-        # A fresh database may still return an empty-but-structured payload.
-        # Only import the legacy JSON when the database has no real data.
-        if not any(raw.get(key) for key in ("accounts", "order", "settings")):
-            try:
-                raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-            except Exception:
-                raw = {}
-            if raw:
+        if not isinstance(raw, dict):
+            raw = {}
+
+        if not self._has_state(raw):
+            # Source-checkout DB -> app-data DB, only for an unredirected app.
+            if (
+                not os.environ.get(DATA_DIR_ENV)  # no test/install override
+                and STATE_DB_PATH == state_db_path()
+                and LEGACY_DB_PATH != STATE_DB_PATH
+                and LEGACY_DB_PATH.exists()
+            ):
                 try:
-                    self.storage.save(self._migrate(dict(raw)))
-                except Exception:
-                    pass
+                    legacy = StateStorage(LEGACY_DB_PATH)
+                    legacy_raw = legacy.load()
+                    legacy.close()
+                    if self._has_state(legacy_raw):
+                        clean = self._normalise_legacy_payload(legacy_raw)
+                        if clean is not None:
+                            self.storage.save(clean)
+                            raw = clean
+                            self._mark_migration_done()
+                except Exception as exc:
+                    _LOG.warning("Could not migrate legacy database: %s", exc)
+
+        if not self._has_state(raw):
+            try:
+                marker = self.storage.get_meta(_MIGRATION_MARKER)
+            except Exception:
+                marker = None
+            if marker != "1":
+                legacy_raw = None
+                legacy_missing = False
+                try:
+                    legacy_raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    # No legacy file yet: leave the marker unset so a file
+                    # created later can still be imported.
+                    legacy_missing = True
+                except Exception as exc:
+                    _LOG.warning("Could not read legacy state %s: %s", STATE_PATH, exc)
+                    self._mark_migration_done()  # permanently bad file: stop retrying
+                if not legacy_missing and legacy_raw is not None:
+                    clean = self._normalise_legacy_payload(legacy_raw)
+                    if clean is not None:
+                        try:
+                            self.storage.save(clean)
+                        except Exception as exc:
+                            # Do not mark done: a valid migration can be retried.
+                            _LOG.warning("Could not persist migrated state: %s", exc)
+                        else:
+                            raw = clean
+                    self._mark_migration_done()
+
         raw = self._migrate(raw)
-        for k, v in (raw.get("settings") or {}).items():
-            if k in DEFAULT_SETTINGS:
-                self.settings[k] = v
-        for acc in raw.get("accounts") or []:
-            name = str(acc.get("username") or "").lower()
-            if not name:
-                continue
-            self.accounts[name] = {
-                "username": acc.get("username") or name,
-                "auto_record": bool(acc.get("auto_record")),
-                "added": acc.get("added") or time.time(),
-                "live": False,
-                "viewers": 0,
-                "likes": 0,
-                "title": "",
-                "nickname": "",
-                "avatar": "",
-                "cover": "",
-                "room_id": str(acc.get("room_id") or ""),
-                "streams": [],
-                "last_checked": 0,
-                "error": "",
-                "recording": False,
-                "cookie_profile": acc.get("cookie_profile"),
-                "tags": list(acc.get("tags") or []),
-                "notes": str(acc.get("notes") or ""),
-                "priority": int(acc.get("priority") or 0),
-            }
+        settings_raw = raw.get("settings")
+        if isinstance(settings_raw, dict):
+            for key, value in settings_raw.items():
+                if key in DEFAULT_SETTINGS:
+                    self.settings[key] = value
+
+        accounts_raw = raw.get("accounts")
+        if isinstance(accounts_raw, list):
+            for acc in accounts_raw:
+                if not isinstance(acc, dict):
+                    continue
+                name = sanitize_username(acc.get("username"))
+                if not name:
+                    continue
+                key = name.lower()
+                tags = acc.get("tags")
+                profile = acc.get("cookie_profile")
+                self.accounts[key] = {
+                    "username": name,
+                    "auto_record": bool(acc.get("auto_record")),
+                    "added": _number(acc.get("added"), time.time()),
+                    "live": False,
+                    "viewers": 0,
+                    "likes": 0,
+                    "title": "",
+                    "nickname": "",
+                    "avatar": "",
+                    "cover": "",
+                    "room_id": str(acc.get("room_id") or ""),
+                    "streams": [],
+                    "last_checked": 0,
+                    "error": "",
+                    "recording": False,
+                    "cookie_profile": (
+                        None if profile is None else _integer(profile, 0)
+                    ),
+                    "tags": (
+                        [str(t).strip()[:40] for t in tags if str(t).strip()][:20]
+                        if isinstance(tags, (list, tuple)) else []
+                    ),
+                    "notes": str(acc.get("notes") or "")[:2000],
+                    "priority": max(0, min(100, _integer(acc.get("priority"), 0))),
+                }
+
+        order_raw = raw.get("order")
         self.order = [
-            n for n in (raw.get("order") or []) if n in self.accounts
-        ] or list(self.accounts.keys())
-        profile_count = len(read_cookie_profiles())
+            n for n in order_raw if n in self.accounts
+        ] if isinstance(order_raw, list) else []
+        self.order = self.order or list(self.accounts.keys())
+        try:
+            profile_count = len(read_cookie_profiles())
+        except Exception:
+            profile_count = 0
         for index, name in enumerate(self.order):
             if self.accounts[name].get("cookie_profile") is None:
                 self.accounts[name]["cookie_profile"] = index % max(1, profile_count)
-        self.stats = raw.get("stats") or {}
-        self.sessions_log = list(raw.get("sessions_log") or [])[-200:]
+
+        stats_raw = raw.get("stats")
+        self.stats = {
+            str(k).lower(): v for k, v in stats_raw.items() if isinstance(v, dict)
+        } if isinstance(stats_raw, dict) else {}
+        sessions_raw = raw.get("sessions_log")
+        self.sessions_log = (
+            [s for s in sessions_raw if isinstance(s, dict)][-200:]
+            if isinstance(sessions_raw, list) else []
+        )
         self.settings["poll_interval"] = max(
-            65, int(self.settings.get("poll_interval", 90) or 90)
+            65, _integer(self.settings.get("poll_interval"), 90)
         )
         for name in self.accounts:
             self.stats.setdefault(name, {"samples": [], "sessions": 0, "seconds": 0.0})
@@ -663,17 +934,70 @@ class AppState:
     def save(self):
         """Persist atomically through the embedded SQLite store."""
         try:
-            self.storage.save(self._payload())
-        except Exception:
-            # A storage error must never take down a recording session.
-            pass
+            # Snapshot AND write under one lock: another thread cannot mutate
+            # state between building the payload and handing it to SQLite.
+            with self.lock:
+                payload = self._payload()
+                self.storage.save(payload)
+        except Exception as exc:
+            # Never crash a recording over storage, but never fail silently.
+            self._log_persist_failure(exc)
+
+    def _log_persist_failure(self, exc: Exception) -> None:
+        """Rate-limited log of a failed write (at most once per minute)."""
+        now = time.monotonic()
+        if now - self._last_persist_error >= 60.0:
+            self._last_persist_error = now
+            _LOG.error("Could not persist application state: %s", exc)
+            try:
+                self.log("error", "Changes could not be saved to disk; check storage.")
+            except Exception:
+                pass
 
     def export_json(self) -> str:
         """Human-readable JSON snapshot for the backup endpoint."""
+        return json.dumps(self._payload(), indent=2, ensure_ascii=False)
+
+    @staticmethod
+    def sanitize_username(value) -> str:
+        """AppState-facing delegate for the shared username sanitizer."""
+        return sanitize_username(value)
+
+    @staticmethod
+    def cookie_profile_secrets(index) -> dict | None:
+        """AppState-facing delegate for the guarded cookie reveal helper.
+
+        The HTTP layer calls this only after its own guard has passed.
+        """
+        return cookie_profile_secrets(index)
+
+    def atomic_backup(self, path) -> dict:
+        """Write a validated JSON snapshot atomically and return metadata.
+
+        The temp-file + ``os.replace`` sequence guarantees an existing backup
+        is never left truncated by a crash or disk-full write.
+        """
+        target = Path(path).expanduser().resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        snapshot = self.export_json()
+        parsed = json.loads(snapshot)
+        if not isinstance(parsed, dict) or not parsed:
+            raise ValueError("backup snapshot is empty")
+        tmp = target.with_name(f"{target.name}.tmp-{uuid.uuid4().hex[:8]}")
         try:
-            return json.dumps(self._payload(), indent=2, ensure_ascii=False)
-        except Exception:
-            return "{}"
+            tmp.write_text(snapshot, encoding="utf-8")
+            os.replace(tmp, target)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {
+            "path": str(target),
+            "bytes": target.stat().st_size,
+            "schema_version": parsed.get("schema_version"),
+            "accounts": len(parsed.get("accounts") or []),
+        }
 
     # ----------------------------------------------------------------- events
     def subscribe(self) -> queue.Queue:
@@ -699,13 +1023,18 @@ class AppState:
                 pass
 
     def log(self, level: str, message: str):
+        text = str(message)
         entry = {
             "ts": time.time(),
             "level": level,
-            "message": str(message),
+            "message": text,
         }
         self.logs.append(entry)
-        self.broadcast("log", {"log": entry})
+        # SSE log events are broadcast to every connected browser; keep their
+        # text bounded so a long error/exception string cannot flood clients.
+        safe_entry = dict(entry)
+        safe_entry["message"] = text[:_LOG_EVENT_MESSAGE_LIMIT]
+        self.broadcast("log", {"log": safe_entry})
 
     def _notify(self, title: str, message: str, kind: str, enabled_key: str):
         """Send an optional webhook notification for a notable event."""
@@ -719,8 +1048,8 @@ class AppState:
         )
 
     # ----------------------------------------------------------------- accounts
-    def public_account(self, name: str) -> dict | None:
-        key = name.lower()
+    def public_account(self, name: str, *, include_streams: bool = True) -> dict | None:
+        key = str(name).lower()
         a = self.accounts.get(key)
         if not a:
             return None
@@ -741,7 +1070,9 @@ class AppState:
             "avatar": a["avatar"],
             "cover": a["cover"],
             "room_id": a["room_id"],
-            "streams": a["streams"],
+            # Signed CDN URLs are only for the local HTTP API; event streams
+            # must not redistribute them to every subscriber.
+            "streams": list(a["streams"]) if include_streams else [],
             "last_checked": a["last_checked"],
             "error": a["error"],
             "recording": running and status in ("starting", "recording"),
@@ -755,10 +1086,10 @@ class AppState:
             "priority": a.get("priority", 0),
         }
 
-    def accounts_public(self) -> list[dict]:
+    def accounts_public(self, *, include_streams: bool = True) -> list[dict]:
         with self.lock:
             return [
-                self.public_account(n)
+                self.public_account(n, include_streams=include_streams)
                 for n in self.order
                 if n in self.accounts
             ]
@@ -771,7 +1102,7 @@ class AppState:
         created it (the network work in parse_input happens before the lock).
         """
         parsed = LiveInfoFetcher.parse_input(username)
-        name = parsed["username"]
+        name = sanitize_username(parsed["username"])
         if not name and parsed["url"]:
             # Short links (vm.tiktok.com/...) have no @username in the URL;
             # follow the redirect once to find the creator.
@@ -783,7 +1114,7 @@ class AppState:
                     device_id=cookie_profile["device_id"],
                     use_tikrec=bool(self.settings.get("use_tikrec", True)),
                 ).fetch(live_url=parsed["url"])
-                name = info.username or ""
+                name = sanitize_username(info.username)
             except Exception:
                 name = ""
         if not name:
@@ -817,7 +1148,7 @@ class AppState:
             self.stats.setdefault(key, {"samples": [], "sessions": 0, "seconds": 0.0})
         self.save()
         self.log("info", f"Added @{name} to the watchlist.")
-        self.broadcast("accounts", {"accounts": self.accounts_public()})
+        self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
         return self.public_account(key), True
 
     def add_account(self, username: str) -> dict | None:
@@ -921,18 +1252,20 @@ class AppState:
         return result, added, None
 
     def remove_account(self, name: str):
-        key = name.lower()
-        job = self.jobs.get(key)
-        if job and job.is_running():
-            job.stop()
+        key = str(name).lower()
         with self.lock:
+            # Stop and unregister under one lock: a concurrent start_recording
+            # cannot insert a fresh job into the gap between stop and removal.
+            job = self.jobs.get(key)
+            if job and job.is_running():
+                job.stop()
             self.accounts.pop(key, None)
             self.jobs.pop(key, None)
             self.stats.pop(key, None)
             self._manual_stop.discard(key)
             self.order = [n for n in self.order if n != key]
         self.save()
-        self.broadcast("accounts", {"accounts": self.accounts_public()})
+        self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
 
     def set_auto_record(self, name: str, value: bool):
         key = name.lower()
@@ -940,7 +1273,7 @@ class AppState:
             if key in self.accounts:
                 self.accounts[key]["auto_record"] = bool(value)
         self.save()
-        self.broadcast("accounts", {"accounts": self.accounts_public()})
+        self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
 
     def update_account(self, name: str, data: dict):
         key = name.lower()
@@ -954,9 +1287,9 @@ class AppState:
             if "notes" in data:
                 account["notes"] = str(data["notes"] or "")[:2000]
             if "priority" in data:
-                account["priority"] = max(0, min(100, int(data["priority"] or 0)))
+                account["priority"] = max(0, min(100, _integer(data["priority"], 0)))
         self.save()
-        self.broadcast("accounts", {"accounts": self.accounts_public()})
+        self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
         return self.public_account(key)
 
     def reorder(self, order: list[str]):
@@ -967,7 +1300,7 @@ class AppState:
                 if k not in self.order:
                     self.order.append(k)
         self.save()
-        self.broadcast("accounts", {"accounts": self.accounts_public()})
+        self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
 
     # ------------------------------------------------------------------- check
     def check_account(
@@ -1045,8 +1378,9 @@ class AppState:
                         "error": "" if info.is_live else (info.error or ""),
                     }
                 )
-                if info.username:
-                    acc["username"] = info.username
+                resolved_name = sanitize_username(info.username)
+                if resolved_name:
+                    acc["username"] = resolved_name
                 if info.room_id:
                     acc["_room_resolved_at"] = time.time()
                 if not info.is_live:
@@ -1071,7 +1405,7 @@ class AppState:
                         # keep the normal poll interval for fast go-live alerts.
                         streak = int(acc.get("_offline_streak") or 0)
                         mult = 8 if streak >= 20 else 4 if streak >= 10 else 2 if streak >= 5 else 1
-                        cap = max(base, int(self.settings.get("offline_backoff_max") or 900))
+                        cap = max(base, _integer(self.settings.get("offline_backoff_max"), 900))
                         delay = min(base * mult, cap)
                 self._next_check[key] = time.time() + self._paced_delay(delay, acc)
                 became_live = bool(
@@ -1085,7 +1419,7 @@ class AppState:
                 f"@{acc['username']} is {state_word}"
                 + (f" · {info.viewers:,} watching" if info.is_live else ""),
             )
-            self.broadcast("account", {"account": self.public_account(key)})
+            self.broadcast("account", {"account": self.public_account(key, include_streams=False)})
             if became_live:
                 username = acc.get("username", key)
                 message = f"@{username} just went live."
@@ -1142,18 +1476,17 @@ class AppState:
             acc["streams"] = []
             acc["last_checked"] = time.time()
             acc["error"] = ""
-            acc["_offline_streak"] = int(acc.get("_offline_streak") or 0) + 1
-            base = max(65, int(self.settings.get("poll_interval", 90) or 90))
+            acc["_offline_streak"] = _integer(acc.get("_offline_streak"), 0) + 1
+            base = max(65, _integer(self.settings.get("poll_interval"), 90))
             if self.settings.get("rate_saver", True):
                 streak = acc["_offline_streak"]
                 mult = 8 if streak >= 20 else 4 if streak >= 10 else 2 if streak >= 5 else 1
-                cap = max(base, int(self.settings.get("offline_backoff_max") or 900))
+                cap = max(base, _integer(self.settings.get("offline_backoff_max"), 900))
                 delay = min(base * mult, cap)
             else:
                 delay = base
             self._next_check[key] = time.time() + self._paced_delay(delay, acc)
-            public = self.public_account(key)
-        self.broadcast("account", {"account": public})
+        self.broadcast("account", {"account": self.public_account(key, include_streams=False)})
 
     def _batch_gate(self, names: list[str], cycle: int) -> list[str]:
         """Use one batched check_alive call to skip full checks for offline rooms.
@@ -1398,7 +1731,7 @@ class AppState:
             job.start()
         self.log("info", f"Recording started for @{acc['username']}.")
         self.broadcast("job", {"username": acc["username"], "job": asdict(job.stats)})
-        self.broadcast("accounts", {"accounts": self.accounts_public()})
+        self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
         self._notify(
             "Recording started",
             f"@{acc['username']} is now recording.",
@@ -1425,11 +1758,11 @@ class AppState:
                 job.request_stop()
         username = acc.get("username", name)
         if job is None:
-            self.broadcast("accounts", {"accounts": self.accounts_public()})
+            self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
             return
         self.log("info", f"Stopping @{username}…")
         self.broadcast("job", {"username": username, "job": asdict(job.stats)})
-        self.broadcast("accounts", {"accounts": self.accounts_public()})
+        self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
         threading.Thread(
             target=self._stop_watchdog, args=(key, job, username), daemon=True
         ).start()
@@ -1453,7 +1786,7 @@ class AppState:
         self.log("warn", f"@{username} did not stop cleanly — marked as stopped.")
         self.save()
         self.broadcast("job", {"username": username, "job": asdict(job.stats)})
-        self.broadcast("accounts", {"accounts": self.accounts_public()})
+        self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
 
     def stop_all(self):
         for key in list(self.jobs):
@@ -1485,7 +1818,7 @@ class AppState:
                 if key in self.accounts and not superseded:
                     self.accounts[key]["recording"] = False
             self.save()
-            self.broadcast("accounts", {"accounts": self.accounts_public()})
+            self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
             self.broadcast("stats", {"stats": self.stats_public()})
         elif kind in ("finished", "session_saved"):
             # session_saved is one completed session of a still-running
@@ -1538,7 +1871,7 @@ class AppState:
             self.broadcast("recordings", {})
             self.broadcast("stats", {"stats": self.stats_public()})
             if not superseded:
-                self.broadcast("accounts", {"accounts": self.accounts_public()})
+                self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
 
     # ------------------------------------------------------------------- stats
     def stats_public(self) -> dict:
@@ -1803,6 +2136,10 @@ class AppState:
                 if not base.exists():
                     continue
                 for p in base.glob("*.mp4"):
+                    # Intermediates created by optimize/repair are not
+                    # user recordings and must never be listed or deleted.
+                    if p.name.endswith(".tmp.mp4"):
+                        continue
                     try:
                         st = p.stat()
                         files[str(p)] = {
@@ -1827,7 +2164,15 @@ class AppState:
         return sorted(files.values(), key=lambda f: f["mtime"], reverse=True)
 
     def output_folder(self) -> Path:
-        return Path(self.settings.get("output_dir") or ".").expanduser().resolve()
+        """Resolve the configured output directory, tolerating bad settings."""
+        raw = self.settings.get("output_dir")
+        if not isinstance(raw, (str, Path)):
+            raw = DEFAULT_SETTINGS["output_dir"]
+        text = str(raw).strip() or DEFAULT_SETTINGS["output_dir"]
+        try:
+            return Path(text).expanduser().resolve()
+        except (OSError, ValueError, RuntimeError):
+            return Path(DEFAULT_SETTINGS["output_dir"]).expanduser().resolve()
 
     def safe_recording_path(self, value: str, must_exist: bool = False) -> Path | None:
         try:
@@ -1867,30 +2212,95 @@ class AppState:
             "output_dir": str(folder),
         }
 
+    def active_recording_paths(self) -> set[str]:
+        """Resolved output paths of jobs that are actively writing a file.
+
+        Exposed for the HTTP layer so delete/repair endpoints can apply the
+        same protection as retention cleanup.
+        """
+        paths: set[str] = set()
+        with self.lock:
+            jobs = list(self.jobs.values())
+        for job in jobs:
+            try:
+                if not job.is_running():
+                    continue
+                output = getattr(getattr(job, "stats", None), "output_file", "") or ""
+                if output:
+                    paths.add(str(Path(str(output)).expanduser().resolve()))
+            except Exception:
+                continue
+        return paths
+
+    @staticmethod
+    def _recording_age(path: Path, recording: dict, sidecar) -> float:
+        """Prefer sidecar ``recorded_at``; fall back to file mtime."""
+        if isinstance(sidecar, dict):
+            try:
+                recorded_at = float(sidecar.get("recorded_at"))
+                if recorded_at > 0:
+                    return recorded_at
+            except (TypeError, ValueError):
+                pass
+        try:
+            return float(recording.get("mtime") or path.stat().st_mtime)
+        except (OSError, TypeError, ValueError):
+            return 0.0
+
     def cleanup_retention(self) -> int:
-        days = int(self.settings.get("retention_days") or 0)
+        days = _integer(self.settings.get("retention_days"), 0)
         if days <= 0:
             return 0
         cutoff = time.time() - days * 86400
+        active = self.active_recording_paths()
         deleted = 0
         for recording in self.recordings():
-            if recording["mtime"] >= cutoff:
+            raw_path = recording.get("path")
+            if not isinstance(raw_path, str):
                 continue
-            path = self.safe_recording_path(recording["path"], must_exist=True)
-            if path and path.suffix.lower() == ".mp4":
-                path.unlink()
-                unlink_recording_sidecars(path)
+            path = self.safe_recording_path(raw_path, must_exist=True)
+            if not path or path.suffix.lower() != ".mp4":
+                continue
+            if path.name.endswith(".tmp.mp4") or str(path) in active:
+                continue
+            sidecar = self._read_sidecar(path.with_suffix(".json"))
+            age = self._recording_age(path, recording, sidecar)
+            if age <= 0 or age >= cutoff:
+                continue  # unknown age: never guess and delete user media
+            valid_sidecar = isinstance(sidecar, dict) and (
+                str(sidecar.get("file") or "") == path.name
+            )
+            # Re-check ownership immediately before unlink: a recording may
+            # have started while this scan was in progress (TOCTOU).
+            if str(path) in self.active_recording_paths():
+                continue
+            try:
+                path.unlink(missing_ok=True)
+                # Only remove sidecars that provably belong to this recording.
+                unlink_recording_sidecars(path, sidecar if valid_sidecar else {})
                 deleted += 1
+            except OSError as exc:
+                _LOG.warning("Could not remove expired recording %s: %s", path, exc)
         if deleted:
             self.log("info", f"Retention cleanup removed {deleted} recording(s).")
             self.broadcast("recordings", {})
         return deleted
 
     # ---------------------------------------------------------------- watcher
+    def start(self) -> bool:
+        """Start the background watcher exactly once (called by the launcher)."""
+        with self.lock:
+            if self._watcher is not None and self._watcher.is_alive():
+                return False
+            self._stop_watcher.clear()
+            self._start_watcher()
+            return True
+
     def _start_watcher(self):
         def loop():
             started = time.time()
             last_cleanup_cycle = 0
+            last_stats_flush = 0.0
             while not self._stop_watcher.is_set():
                 self._ensure_initial_phases()
                 interval = self._poll_interval()
@@ -1909,6 +2319,10 @@ class AppState:
                         last_cleanup_cycle = cycle
                         self.cleanup_retention()
                     self._check_all_cycle(automatic=True, cycle=cycle)
+                    # Poll results/stats must not vanish on an abrupt exit.
+                    if time.time() - last_stats_flush >= _STATS_FLUSH_INTERVAL_S:
+                        last_stats_flush = time.time()
+                        self.save()
                 except Exception as e:
                     self.log("warn", f"Watcher error: {e}")
             self.save()

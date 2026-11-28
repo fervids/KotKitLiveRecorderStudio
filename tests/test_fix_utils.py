@@ -1,6 +1,7 @@
 """Regression tests for fixes in the utils/ and upload/ modules."""
 import io
 import logging
+import os
 import subprocess
 import sys
 import tempfile
@@ -175,12 +176,13 @@ class VideoManagementTests(unittest.TestCase):
             self.assertTrue(source.exists())
             self.assertFalse(output.exists())
 
-    def test_convert_keeps_source_when_output_is_empty(self):
+    def test_convert_discards_empty_output_and_keeps_source(self):
+        # An empty MP4 is not a usable conversion and must never be presented
+        # to the library as a completed recording (audit bug H2).
         with tempfile.TemporaryDirectory() as folder:
             source, output, _run, _captured = self._convert(folder, size=0)
             self.assertTrue(source.exists())
-            self.assertTrue(output.is_file())
-            self.assertEqual(output.stat().st_size, 0)
+            self.assertFalse(output.exists())
 
     def test_convert_keeps_source_on_timeout(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -241,6 +243,35 @@ class LoggerManagerTests(unittest.TestCase):
 
     def test_logger_does_not_propagate_to_root(self):
         self.assertFalse(logger_manager_mod.logger.propagate)
+
+    def test_log_filename_is_per_process(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(logger_manager_mod, "_log_dir", return_value=Path(folder)):
+                path = logger_manager_mod._log_path()
+        self.assertEqual(path.name, f"tiktok-recorder-{os.getpid()}.log")
+
+    def test_file_handler_can_be_disabled_by_environment(self):
+        with patch.dict(os.environ, {"TIKTOK_RECORDER_LOG_FILE": "0"}):
+            self.assertIsNone(logger_manager_mod._make_file_handler())
+
+    def test_unwritable_log_directory_keeps_stream_only_logging(self):
+        with patch.object(logger_manager_mod, "_log_dir", return_value=None):
+            self.assertIsNone(logger_manager_mod._make_file_handler())
+
+    def test_rollover_failure_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as folder:
+            handler = logger_manager_mod.SafeRotatingFileHandler(
+                Path(folder) / "tiktok-recorder-test.log", encoding="utf-8"
+            )
+            try:
+                with patch.object(
+                    logging.handlers.RotatingFileHandler, "doRollover",
+                    side_effect=OSError("locked by another process"),
+                ), patch.object(logger_manager_mod.os, "replace", side_effect=OSError("locked")):
+                    handler.doRollover()
+                self.assertIsNotNone(handler.stream)
+            finally:
+                handler.close()
 
 
 class RequestMetricsPenaltyTests(unittest.TestCase):

@@ -28,34 +28,56 @@ if errorlevel 1 (
   exit /b 1
 )
 
-rem --- first run: create a local environment and install dependencies ---
-if exist ".venv\Scripts\python.exe" (
-  ".venv\Scripts\python.exe" -c "import sys" >nul 2>nul
-  if errorlevel 1 rmdir /s /q .venv
-)
+rem --- create or validate the local environment (all hard deps must import) ---
+set "NEEDS_SETUP="
 if not exist ".venv\Scripts\python.exe" (
-  echo First run: setting up the local environment...
+  set "NEEDS_SETUP=1"
+) else (
+  ".venv\Scripts\python.exe" -c "import sys, requests, curl_cffi, telethon, distro, ffmpeg; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul
+  if errorlevel 1 (
+    echo Existing local environment is incomplete; recreating it...
+    rmdir /s /q .venv
+    set "NEEDS_SETUP=1"
+  )
+)
+if defined NEEDS_SETUP (
+  echo Setting up the local environment...
   %PY% -m venv .venv
   if errorlevel 1 goto :failed
   ".venv\Scripts\python.exe" -m pip install --upgrade pip --quiet
+  if errorlevel 1 goto :failed
   ".venv\Scripts\python.exe" -m pip install -r requirements.txt --quiet
   if errorlevel 1 goto :failed
 )
 
 if /I "%~1"=="--setup" exit /b 0
 
+rem --- ffmpeg: honour both PATH and the configured ffmpeg_path setting ---
+set "FFMPEG_CFG="
+for /f "usebackq delims=" %%F in (`".venv\Scripts\python.exe" -c "import os,sqlite3; roots=[p for p in [os.getcwd(), os.environ.get('TIKTOK_RECORDER_DATA_DIR',''), os.path.join(os.environ.get('LOCALAPPDATA',''),'TikTokLiveRecorder')] if p]; dbs=[os.path.join(r,'gui_state.sqlite3') for r in roots if os.path.isfile(os.path.join(r,'gui_state.sqlite3'))]; vals=[str(row[0]) for p in dbs[:1] for row in [sqlite3.connect(p).execute('select value from settings where key=?',('ffmpeg_path',)).fetchone()] if row and row[0]]; print(vals[0] if vals else '')" 2^>nul`) do set "FFMPEG_CFG=%%F"
+set "FFMPEG_OK="
 where ffmpeg >nul 2>nul
-if errorlevel 1 (
+if not errorlevel 1 set "FFMPEG_OK=1"
+if defined FFMPEG_CFG (
+  where "%FFMPEG_CFG%" >nul 2>nul
+  if not errorlevel 1 set "FFMPEG_OK=1"
+)
+if not defined FFMPEG_OK (
   echo.
-  echo [!] ffmpeg was not found on PATH.
+  echo [!] ffmpeg was not found on PATH or at the configured ffmpeg_path.
   echo     Preview works, but recordings will not be converted to MP4.
-  echo     Install it from https://ffmpeg.org/download.html
+  echo     Install it from https://ffmpeg.org/download.html or set it in Settings.
   echo.
 )
 
 ".venv\Scripts\python.exe" gui.py
-if errorlevel 1 pause
-exit /b 0
+set "APP_RC=%errorlevel%"
+if not "%APP_RC%"=="0" (
+  echo.
+  echo [!] Application exited with code %APP_RC%.
+  pause
+)
+exit /b %APP_RC%
 
 :failed
 echo.

@@ -1,16 +1,23 @@
 """Local HTTP API + static file server for the web UI."""
 from __future__ import annotations
 
-import json
+import copy
 import csv
+import ipaddress
 import io
+import json
 import math
 import mimetypes
 import os
+import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -28,6 +35,11 @@ from gui.webapp.state import (
 from gui.webapp import stream as stream_mod
 from utils.enums import Info
 from utils.request_metrics import snapshot as request_snapshot, reset as reset_request_metrics
+
+try:
+    from utils.notifier import validate_webhook_url
+except ImportError:  # provided by the notifier work stream
+    validate_webhook_url = None
 
 # The in-app video editor is an optional companion module. Keep the import
 # tolerant so the API module still loads if that file is not installed yet;
@@ -55,6 +67,42 @@ VERSION = str(Info.VERSION)
 MAX_BODY_BYTES = 1024 * 1024
 _EXPORT_KINDS = ("summary", "sessions", "samples")
 
+# ---- Hardening limits ------------------------------------------------------
+# Non-streaming requests must not hold a worker forever. Long-lived SSE / FLV
+# / HLS responses opt out in _chunk_start() and enforce their own heartbeat.
+REQUEST_TIMEOUT_S = 12
+SSE_HEARTBEAT_S = 10
+SSE_MAX_CONNECTIONS = 16
+HEAVY_WORKERS = 3
+HEAVY_SLOT_TIMEOUT_S = 30
+TRIM_START_WAIT_S = 4
+TRIM_MAX_WAIT_S = 7200
+
+_STRING_SETTINGS = {
+    "output_dir", "bitrate", "ffmpeg_path", "theme", "preview_quality",
+    "proxy", "webhook_url", "encoder", "fingerprint_profile", "locale",
+    "tls_version", "jitter_profile",
+}
+_ENCODER_CHOICES = {
+    "auto", "libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf",
+}
+_BINARY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+_SENSITIVE_DIRS = {
+    r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)",
+    "/etc", "/usr", "/bin", "/sbin", "/sys", "/proc", "/boot",
+}
+
+_SSE_LOCK = threading.Lock()
+_SSE_CONNECTIONS = 0
+
+# One bounded executor + one semaphore caps every expensive operation
+# (optimise, repair, trim) instead of spawning an unbounded thread per request.
+_HEAVY_POOL = ThreadPoolExecutor(max_workers=HEAVY_WORKERS, thread_name_prefix="heavy")
+_HEAVY_SLOTS = threading.BoundedSemaphore(HEAVY_WORKERS)
+_HEAVY_LOCK = threading.Lock()
+_HEAVY_INFLIGHT: dict[str, str] = {}
+_HEAVY_STATUS: dict[str, dict] = {}
+
 
 class _RequestError(Exception):
     """A client error that must be returned verbatim (no internal details)."""
@@ -63,6 +111,174 @@ class _RequestError(Exception):
         super().__init__(message)
         self.message = message
         self.code = code
+
+
+def _state_api(name: str, *args):
+    """Call an optional AppState helper provided by the state work stream."""
+    fn = getattr(STATE, name, None)
+    if not callable(fn):
+        raise _RequestError(f"{name} is unavailable", 503)
+    return fn(*args)
+
+
+def _normalize_username(value) -> str:
+    """Use the state layer's username sanitizer when it is available."""
+    text = str(value or "")
+    fn = getattr(STATE, "sanitize_username", None)
+    if callable(fn):
+        try:
+            cleaned = fn(text)
+            if isinstance(cleaned, str) and cleaned:
+                return cleaned
+        except Exception:
+            pass
+    return text
+
+
+def _active_recording_paths() -> set[Path]:
+    fn = getattr(STATE, "active_recording_paths", None)
+    if not callable(fn):
+        return set()
+    try:
+        return {Path(str(p)).expanduser().resolve() for p in fn()}
+    except Exception:
+        return set()
+
+
+def _is_active(path: Path) -> bool:
+    return path.resolve() in _active_recording_paths()
+
+
+def _valid_ffmpeg_path(value) -> bool:
+    """Accept a PATH lookup name or an existing app-local binary only."""
+    if not isinstance(value, str):
+        return False
+    raw = value.strip()
+    if not raw or "\x00" in raw or "\r" in raw or "\n" in raw:
+        return False
+    if _BINARY_NAME_RE.fullmatch(raw):
+        return True
+    # Absolute or app-relative executable: stay under the repository root.
+    try:
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = Path(__file__).resolve().parents[3] / candidate
+        resolved = candidate.expanduser().resolve()
+        root = Path(__file__).resolve().parents[3]
+        return resolved.is_relative_to(root) and resolved.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _valid_output_dir(value) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    if "\x00" in value or "\r" in value or "\n" in value:
+        return False
+    try:
+        folder = Path(value).expanduser().resolve()
+    except (OSError, ValueError):
+        return False
+    if folder.exists() and not folder.is_dir():
+        return False
+    for sensitive in _SENSITIVE_DIRS:
+        try:
+            if folder.is_relative_to(Path(sensitive)):
+                return False
+        except (OSError, ValueError):
+            continue
+    return True
+
+
+def _safe_sidecar(value: str, suffix: str, must_exist: bool = True):
+    """Resolve a recording and its sibling sidecar, rejecting symlinks.
+
+    ``safe_recording_path()`` resolves the recording itself; this helper also
+    resolves the derived sidecar and verifies it stays inside the output
+    folder, so a symlink/hardlink plant cannot expose an unrelated file.
+    """
+    try:
+        raw = Path(value).expanduser()
+    except (OSError, ValueError, TypeError):
+        return None, None
+    if raw.is_symlink():
+        return None, None
+    recording = STATE.safe_recording_path(str(raw), must_exist=True)
+    if not recording or recording.suffix.lower() != ".mp4":
+        return None, None
+    sidecar_raw = recording.with_suffix(suffix)
+    if sidecar_raw.is_symlink():
+        return None, None
+    sidecar = sidecar_raw.resolve()
+    if not sidecar.is_relative_to(STATE.output_folder()):
+        return None, None
+    if must_exist and not sidecar.is_file():
+        return None, None
+    return recording, sidecar
+
+
+def _heavy_submit(key: str, work):
+    """Queue one heavy operation; return (status snapshot, token, created)."""
+    token = uuid.uuid4().hex
+    with _HEAVY_LOCK:
+        existing = _HEAVY_INFLIGHT.get(key)
+        if existing is not None and existing in _HEAVY_STATUS:
+            return dict(_HEAVY_STATUS[existing]), existing, False
+        # Bound the pollable history; finished jobs are kept briefly so a UI
+        # can still observe the terminal status after completion.
+        if len(_HEAVY_STATUS) >= 200:
+            finished = [
+                key for key, item in _HEAVY_STATUS.items()
+                if item.get("finished") is not None
+            ]
+            finished.sort(key=lambda key: _HEAVY_STATUS[key]["finished"])
+            for key in finished[: len(finished) - 150]:
+                _HEAVY_STATUS.pop(key, None)
+        _HEAVY_STATUS[token] = {
+            "status": "queued", "kind": key, "token": token,
+            "created": time.time(),
+        }
+        _HEAVY_INFLIGHT[key] = token
+
+    def runner():
+        acquired = _HEAVY_SLOTS.acquire(timeout=HEAVY_SLOT_TIMEOUT_S)
+        if not acquired:
+            with _HEAVY_LOCK:
+                state = _HEAVY_STATUS.get(token)
+                if state is not None:
+                    state.update(status="error", error="All job slots are busy",
+                                 finished=time.time())
+                _HEAVY_INFLIGHT.pop(key, None)
+            return
+        try:
+            result = work()
+            with _HEAVY_LOCK:
+                state = _HEAVY_STATUS.get(token)
+                if state is not None:
+                    if isinstance(result, dict):
+                        state.update(result)
+                    state.setdefault("status", "done")
+        except Exception as exc:
+            with _HEAVY_LOCK:
+                state = _HEAVY_STATUS.get(token)
+                if state is not None:
+                    state.update(status="error", error=" ".join(str(exc).split())[:200])
+        finally:
+            with _HEAVY_LOCK:
+                state = _HEAVY_STATUS.get(token)
+                if state is not None:
+                    state["finished"] = time.time()
+                _HEAVY_INFLIGHT.pop(key, None)
+            _HEAVY_SLOTS.release()
+
+    _HEAVY_POOL.submit(runner)
+    with _HEAVY_LOCK:
+        return dict(_HEAVY_STATUS[token]), token, True
+
+
+def _heavy_snapshot(token: str) -> dict:
+    with _HEAVY_LOCK:
+        return copy.deepcopy(_HEAVY_STATUS.get(token, {}))
 
 
 def _coerce_setting_number(data: dict, current: dict, key: str, default,
@@ -95,9 +311,6 @@ def _json_bytes(obj) -> bytes:
 
 
 # ---- Human-like request settings -------------------------------------------
-# Validation rules for the settings exposed by the "Human-like requests" card.
-# All of these have sane defaults registered in state.DEFAULT_SETTINGS, so
-# existing users see no behaviour change unless they explicitly opt in.
 _HUMAN_KEYS = (
     "fingerprint_profile", "locale", "http2_enabled", "tls_version",
     "request_timeout_s", "min_request_gap_ms", "gap_jitter_ms",
@@ -111,7 +324,6 @@ _HUMAN_CHOICES = {
     "jitter_profile": ("lognormal", "uniform"),
 }
 _HUMAN_NUMBERS = {
-    # key: (minimum, maximum, must be an integer)
     "request_timeout_s": (1, 120, False),
     "min_request_gap_ms": (0, 5000, True),
     "gap_jitter_ms": (0, 5000, True),
@@ -129,13 +341,7 @@ _LOCALE_RE = re.compile(r"^[A-Za-z]{2}-[A-Za-z]{2}$")
 
 
 def _validate_human_settings(data: dict, settings: dict) -> str | None:
-    """Validate/normalise new request settings found in an incoming payload.
-
-    Returns an error message when a value is invalid, otherwise ``None``.
-    Numeric values are coerced in place on ``data`` so the normal settings
-    loop stores canonical ints/floats. Only keys actually supplied are
-    checked; cross-field checks fall back to the current (defaulted) values.
-    """
+    """Validate/normalise new request settings found in an incoming payload."""
     for key, value in list(data.items()):
         if key in _HUMAN_CHOICES:
             choices = _HUMAN_CHOICES[key]
@@ -173,8 +379,6 @@ _VIDEO_MAX_NAME = 80
 _VIDEO_MIN_CLIP = 0.1
 _VIDEO_DURATION_TOLERANCE = 1.0
 _VIDEO_MAX_COLLISIONS = 99
-# Only recognised video extensions are replaced; dots inside names (dates,
-# session timestamps) are part of the stem and must be preserved.
 _VIDEO_STRIPPED_EXTENSIONS = (
     ".mov", ".avi", ".mkv", ".webm", ".flv", ".m4v", ".wmv",
     ".mpg", ".mpeg", ".ts", ".3gp",
@@ -182,7 +386,6 @@ _VIDEO_STRIPPED_EXTENSIONS = (
 
 
 def _video_number(value, field: str) -> float:
-    """Accept a finite real number only (JSON booleans are not numbers)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _RequestError(f"{field} must be a number")
     number = float(value)
@@ -192,7 +395,6 @@ def _video_number(value, field: str) -> float:
 
 
 def _video_duration(raw) -> float | None:
-    """Read seconds from probe_video's result, whatever shape it returns."""
     if isinstance(raw, dict):
         raw = raw.get("duration")
         if isinstance(raw, dict):
@@ -204,7 +406,6 @@ def _video_duration(raw) -> float | None:
 
 
 def _video_output_name(raw, source: Path) -> str:
-    """Build a safe output basename, defaulting to ``<source stem>_trim``."""
     if raw is None:
         stem = f"{source.stem}_trim"
     else:
@@ -221,7 +422,6 @@ def _video_output_name(raw, source: Path) -> str:
             )
         if stem.startswith("."):
             raise _RequestError("name must not start with a dot")
-        # Replace a known video extension; other dots belong to the name.
         if not stem.lower().endswith(".mp4"):
             lower = stem.lower()
             if any(lower.endswith(ext) for ext in _VIDEO_STRIPPED_EXTENSIONS):
@@ -238,7 +438,6 @@ def _video_output_name(raw, source: Path) -> str:
 
 
 def _video_output_path(folder: Path, name: str) -> tuple[Path, str]:
-    """Pick a free output name, appending -2, -3, … on collision."""
     stem = name[:-4]
     for index in range(1, _VIDEO_MAX_COLLISIONS + 1):
         candidate = f"{stem}.mp4" if index == 1 else f"{stem}-{index}.mp4"
@@ -251,29 +450,28 @@ def _video_output_path(folder: Path, name: str) -> tuple[Path, str]:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "TikTokRecorderUI"
+    timeout = REQUEST_TIMEOUT_S
 
     # ------------------------------------------------------------- utilities
     def log_message(self, fmt, *args):  # silence noisy request logs
         return
 
-    def _send(self, code: int, body: bytes, ctype="application/json", extra=None):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        for k, v in (extra or {}).items():
-            self.send_header(k, v)
-        self.end_headers()
+    def _check_host(self):
+        """Every method must target the exact loopback origin (DNS rebinding)."""
+        if getattr(self, "request_version", "HTTP/1.1") == "HTTP/1.0":
+            return  # HTTP/1.0 clients cannot send a Host header
+        host = self.headers.get("Host")
+        if not host or "@" in host:
+            raise _RequestError("Missing or invalid Host", 400)
         try:
-            self.wfile.write(body)
-        except Exception:
-            pass
-
-    def _json(self, obj, code=200):
-        self._send(code, _json_bytes(obj))
-
-    def _error(self, message: str, code=400):
-        self._json({"error": message}, code)
+            parsed = urlparse("//" + host.strip())
+            hostname = (parsed.hostname or "").lower()
+            port = parsed.port
+        except (TypeError, ValueError):
+            raise _RequestError("Invalid Host", 400)
+        server_port = self.server.server_address[1]
+        if hostname not in ("127.0.0.1", "localhost", "::1") or port != server_port:
+            raise _RequestError("Forbidden Host", 403)
 
     def _origin_allowed(self, origin: str) -> bool:
         """Only the page served by this very server may mutate state."""
@@ -284,7 +482,6 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
                 return False
             host = (parsed.hostname or "").lower()
-            # A server bound on ::1 is still reached through loopback names.
             if host not in ("127.0.0.1", "localhost", "::1"):
                 return False
             if parsed.port != self.server.server_address[1]:
@@ -292,6 +489,41 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             return False
         return True
+
+    def _origin_headers(self) -> dict:
+        """CORS is never wildcard: only an explicitly allowed loopback Origin."""
+        origin = self.headers.get("Origin")
+        if not origin:
+            return {}
+        headers = {"Vary": "Origin"}
+        if self._origin_allowed(origin):
+            headers["Access-Control-Allow-Origin"] = origin
+        return headers
+
+    def _send(self, code: int, body: bytes, ctype="application/json", extra=None):
+        headers = {
+            "Content-Type": ctype,
+            "Content-Length": str(len(body)),
+            "Cache-Control": "no-store",
+        }
+        headers.update(self._origin_headers())
+        headers.update(extra or {})
+        self.send_response(code)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        try:
+            self.wfile.write(body)
+        except Exception:
+            self.close_connection = True
+
+    def _json(self, obj, code=200):
+        self._send(code, _json_bytes(obj))
+
+    def _error(self, message: str, code=400):
+        self._json({"error": message}, code)
 
     def _read_body_bytes(self) -> bytes:
         """Read a validated body once (also used by handlers that ignore it)."""
@@ -319,9 +551,9 @@ class Handler(BaseHTTPRequestHandler):
     def _guard(self):
         """Reject cross-origin and malformed mutating requests before handling."""
         # Drain the declared body *before* rejecting the request. Closing a
-        # connection with unread bytes makes Windows abort the client socket
-        # (WinError 10053) while it is still reading the error response.
+        # connection with unread bytes makes Windows abort the client socket.
         self._read_body_bytes()
+        self._check_host()
         origin = self.headers.get("Origin")
         if origin is not None and not self._origin_allowed(origin):
             raise _RequestError("Forbidden origin", 403)
@@ -330,101 +562,132 @@ class Handler(BaseHTTPRequestHandler):
             raise _RequestError("Unsupported Media Type", 415)
 
     def _body(self) -> dict:
-        try:
-            raw = self._read_body_bytes()
-            if not raw:
-                return {}
-            return json.loads(raw.decode("utf-8") or "{}")
-        except _RequestError:
-            raise
-        except Exception:
+        raw = self._read_body_bytes()
+        if not raw:
             return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise _RequestError("Malformed JSON body")
+        if not isinstance(data, dict):
+            raise _RequestError("JSON body must be an object")
+        return data
 
     def _chunk_start(self, ctype: str, extra=None):
+        headers = {
+            "Content-Type": ctype,
+            "Transfer-Encoding": "chunked",
+            "Cache-Control": "no-store",
+        }
+        headers.update(self._origin_headers())
+        headers.update(extra or {})
         self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Transfer-Encoding", "chunked")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        for k, v in (extra or {}).items():
-            self.send_header(k, v)
+        for key, value in headers.items():
+            self.send_header(key, value)
         self.end_headers()
+        # Long-lived responses are exempt from the request timeout; their own
+        # heartbeat / disconnect detection governs them.
+        try:
+            self.connection.settimeout(None)
+        except Exception:
+            pass
 
     def _chunk(self, data: bytes):
         if not data:
             return
-        self.wfile.write(f"{len(data):X}\r\n".encode("ascii"))
-        self.wfile.write(data)
-        self.wfile.write(b"\r\n")
-        self.wfile.flush()
+        try:
+            self.wfile.write(f"{len(data):X}\r\n".encode("ascii"))
+            self.wfile.write(data)
+            self.wfile.write(b"\r\n")
+            self.wfile.flush()
+        except Exception:
+            self.close_connection = True
+            raise
 
     def _chunk_end(self):
         try:
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except Exception:
-            pass
+            self.close_connection = True
 
     # -------------------------------------------------------- file streaming
     def _send_range_error(self, size: int):
         body = _json_bytes({"error": "Invalid Range"})
+        headers = {
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+            "Content-Range": f"bytes */{size}",
+            "Cache-Control": "no-store",
+        }
+        headers.update(self._origin_headers())
         self.send_response(416)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Content-Range", f"bytes */{size}")
-        self.send_header("Cache-Control", "no-store")
+        for key, value in headers.items():
+            self.send_header(key, value)
         self.end_headers()
+        if self.command == "HEAD":
+            return
         try:
             self.wfile.write(body)
         except Exception:
-            pass
+            self.close_connection = True
 
     def _serve_file_range(self, path: Path, size: int, ctype: str):
         """Serve a recording with real Range support, without loading it into RAM."""
         header = (self.headers.get("Range") or "").strip()
+        # Unknown units and multi-range requests are ignored (RFC 9110 allows
+        # a server to disregard a Range it does not implement) rather than
+        # forcing a 416 on otherwise valid clients.
+        if header:
+            if not header.lower().startswith("bytes=") or "," in header:
+                header = ""
+        headers = {
+            "Content-Type": ctype,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+        }
+        headers.update(self._origin_headers())
         if size == 0:
-            # An empty file is a complete, zero-length response. The generic
-            # path below would advertise Content-Length: 1 and hang the client.
             if header:
                 return self._send_range_error(size)
+            headers["Content-Length"] = "0"
             self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", "0")
-            self.send_header("Cache-Control", "no-store")
+            for key, value in headers.items():
+                self.send_header(key, value)
             self.end_headers()
             return
         start, end = 0, max(0, size - 1)
         partial = False
         if header:
             match = re.fullmatch(r"bytes=(\d*)-(\d*)", header)
-            if not match or (not match.group(1) and not match.group(2)):
-                return self._send_range_error(size)
-            first, last = match.group(1), match.group(2)
-            if first:
-                start = int(first)
-                end = int(last) if last else size - 1
-            else:
-                # suffix range: bytes=-N means "last N bytes"
-                count = int(last)
-                if count <= 0:
+            if match and (match.group(1) or match.group(2)):
+                first, last = match.group(1), match.group(2)
+                if first:
+                    start = int(first)
+                    end = int(last) if last else size - 1
+                else:
+                    count = int(last)
+                    if count <= 0:
+                        return self._send_range_error(size)
+                    start = max(0, size - count)
+                if start >= size or start > end:
                     return self._send_range_error(size)
-                start = max(0, size - count)
-            if start >= size or start > end:
-                return self._send_range_error(size)
-            end = min(end, size - 1)
-            partial = True
+                end = min(end, size - 1)
+                partial = True
         length = end - start + 1
-        self.send_response(206 if partial else 200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(length))
+        headers["Content-Length"] = str(length)
         if partial:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.send_header("Cache-Control", "no-store")
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        self.send_response(206 if partial else 200)
+        for key, value in headers.items():
+            self.send_header(key, value)
         self.end_headers()
         if self.command == "HEAD":
             return
+        try:
+            self.connection.settimeout(None)
+        except Exception:
+            pass
         try:
             with path.open("rb") as fh:
                 fh.seek(start)
@@ -432,37 +695,53 @@ class Handler(BaseHTTPRequestHandler):
                 while remaining > 0:
                     chunk = fh.read(min(64 * 1024, remaining))
                     if not chunk:
+                        # The file was truncated while streaming: advertise the
+                        # short read by closing instead of holding the socket.
+                        self.close_connection = True
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
             self.wfile.flush()
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
-            pass
+            self.close_connection = True
 
     # ------------------------------------------------------------------ HEAD
     def do_HEAD(self):
-        parsed = urlparse(self.path)
-        if parsed.path != "/api/recordings/file":
-            return self._error("Not found", 404)
-        recording = STATE.safe_recording_path(
-            parse_qs(parsed.query).get("path", [""])[0], must_exist=True
-        )
-        if not recording or recording.suffix.lower() != ".mp4":
-            return self._error("File not found", 404)
         try:
-            size = recording.stat().st_size
-        except OSError:
-            return self._error("Unable to read recording", 500)
-        ctype = mimetypes.guess_type(str(recording))[0] or "video/mp4"
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(size))
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
+            self._check_host()
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/recordings/file":
+                return self._error("Not found", 404)
+            recording = STATE.safe_recording_path(
+                parse_qs(parsed.query).get("path", [""])[0], must_exist=True
+            )
+            if not recording or recording.suffix.lower() != ".mp4":
+                return self._error("File not found", 404)
+            try:
+                size = recording.stat().st_size
+            except OSError:
+                return self._error("Unable to read recording", 500)
+            ctype = mimetypes.guess_type(str(recording))[0] or "video/mp4"
+            return self._serve_file_range(recording, size, ctype)
+        except _RequestError as e:
+            self.close_connection = True
+            return self._error(e.message, e.code)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
+        except Exception as e:
+            STATE.log("error", f"HEAD failed: {e}")
+            try:
+                return self._error("Internal server error", 500)
+            except Exception:
+                return
 
     # --------------------------------------------------------------- OPTIONS
     def do_OPTIONS(self):
+        try:
+            self._check_host()
+        except _RequestError as e:
+            self.close_connection = True
+            return self._error(e.message, e.code)
         # The local UI uses same-origin JSON requests; there is nothing to
         # preflight, so answer explicitly instead of BaseHTTPRequestHandler's
         # 501 (and never advertise CORS to other origins).
@@ -479,6 +758,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = parse_qs(parsed.query)
         try:
+            self._check_host()
             if path == "/" or path == "/index.html":
                 return self._static("index.html")
             if path.startswith("/vendor/") or path in ("/app.js", "/styles.css", "/favicon.svg"):
@@ -492,13 +772,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/recordings":
                 return self._json({"recordings": STATE.recordings()})
             if path == "/api/recordings/thumb":
-                recording = STATE.safe_recording_path(
-                    qs.get("path", [""])[0], must_exist=True
+                recording, thumb = _safe_sidecar(
+                    qs.get("path", [""])[0], ".jpg", must_exist=True
                 )
-                if recording and recording.suffix.lower() != ".mp4":
-                    recording = None
-                thumb = recording.with_suffix(".jpg") if recording else None
-                if not thumb or not thumb.is_file():
+                if not thumb:
                     return self._error("Thumbnail not found", 404)
                 try:
                     body = thumb.read_bytes()
@@ -506,10 +783,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error("Unable to read thumbnail", 500)
                 return self._send(200, body, "image/jpeg")
             if path == "/api/recordings/metadata":
-                recording = STATE.safe_recording_path(
-                    qs.get("path", [""])[0], must_exist=True
+                recording, _sidecar = _safe_sidecar(
+                    qs.get("path", [""])[0], ".json", must_exist=False
                 )
-                if not recording or recording.suffix.lower() != ".mp4":
+                if not recording:
                     return self._error("File not found", 404)
                 return self._json(STATE.recording_metadata(recording))
             if path == "/api/video/job":
@@ -517,7 +794,15 @@ class Handler(BaseHTTPRequestHandler):
                 job = JOBS.get(job_id) if JOBS and job_id else None
                 if not job:
                     return self._error("Job not found", 404)
-                return self._json({"job": job.public()})
+                # public() builds a fresh dict via asdict(); deep-copy it so a
+                # client can never mutate the registry's live TrimJob.
+                return self._json({"job": copy.deepcopy(job.public())})
+            if path == "/api/heavy-job":
+                token = qs.get("id", [""])[0]
+                status = _heavy_snapshot(token) if token else {}
+                if not status:
+                    return self._error("Job not found", 404)
+                return self._json({"job": status})
             if path == "/api/recordings/file":
                 recording = STATE.safe_recording_path(
                     qs.get("path", [""])[0], must_exist=True
@@ -533,8 +818,6 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stats":
                 return self._json(STATE.stats_public())
             if path == "/api/stats/export":
-                # Never interpolate query text into a response header: an
-                # unknown kind (including CRLF payloads) falls back to summary.
                 kind = qs.get("kind", ["summary"])[0]
                 if kind not in _EXPORT_KINDS:
                     kind = "summary"
@@ -603,8 +886,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "version": VERSION, **STATE.health_public()})
             if path == "/api/request-stats":
                 counts = request_snapshot()
-                # "Saved" means requests that were avoided, not work that was
-                # performed. Full checks are reported separately below.
                 saved = (
                     counts.get("batch_skipped", 0)
                     + counts.get("batch_skipped_recording", 0)
@@ -616,9 +897,6 @@ class Handler(BaseHTTPRequestHandler):
                         "full_checks": counts.get("checks_full", 0),
                         "skipped_checks": saved,
                         "estimated_saved": saved,
-                        # Human-like request derived values (sourced from
-                        # request_metrics.snapshot(), which keeps its existing
-                        # counter keys intact).
                         "rate_limit_hits": counts.get("rate_limit_hits", 0),
                         "p95_latency_ms": counts.get("p95_latency_ms", 0),
                         "adaptive_factor": counts.get("adaptive_factor", 1.0),
@@ -632,16 +910,22 @@ class Handler(BaseHTTPRequestHandler):
                     index = int(path.rsplit("/", 1)[-1])
                 except ValueError:
                     return self._error("Invalid profile index")
-                profiles = read_cookie_profiles()
-                if not 0 <= index < len(profiles):
+                public = cookie_profiles_public()
+                entry = next((p for p in public if p.get("index") == index), None)
+                if entry is None:
                     return self._error("Profile not found", 404)
+                # Metadata only: cookie values, sessionid and device_id are
+                # secrets and are exposed solely by the guarded reveal route.
+                # Deliberately exclude "keys" as well: even cookie *names*
+                # (sessionid, sessionid_ss) are treated as sensitive here.
                 return self._json(
                     {
                         "profile": {
                             "index": index,
-                            "name": profiles[index]["name"],
-                            "cookies": profiles[index]["cookies"],
-                            "device_id": profiles[index]["device_id"],
+                            "name": entry.get("name"),
+                            "source": entry.get("source"),
+                            "has_session": bool(entry.get("has_session")),
+                            "accounts": list(entry.get("accounts") or []),
                         }
                     }
                 )
@@ -660,10 +944,12 @@ class Handler(BaseHTTPRequestHandler):
                     {"Content-Disposition": 'attachment; filename="recordings.csv"'},
                 )
             return self._error("Not found", 404)
+        except _RequestError as e:
+            self.close_connection = True
+            return self._error(e.message, e.code)
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             return
         except Exception as e:
-            # Don't expose filesystem paths or internal details to the client.
             STATE.log("error", f"Request failed: {e}")
             try:
                 return self._error("Internal server error", 500)
@@ -678,14 +964,17 @@ class Handler(BaseHTTPRequestHandler):
             self._guard()
             if path == "/api/accounts":
                 data = self._body()
-                acc = STATE.add_account(data.get("username", ""))
+                raw_name = str(data.get("username") or "")
+                name = (
+                    _normalize_username(raw_name)
+                    if "://" not in raw_name else raw_name
+                )
+                acc = STATE.add_account(name)
                 if not acc:
                     return self._error("Invalid username")
                 threading.Thread(target=STATE.check_account, args=(acc["username"],), daemon=True).start()
                 return self._json({"account": acc})
             if path == "/api/accounts/quick-add":
-                # Must be matched before the generic /api/accounts/<name>/<action>
-                # routes at the bottom of this method.
                 data = self._body()
                 username = data.get("username")
                 if not isinstance(username, str) or not username.strip():
@@ -731,12 +1020,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/recordings/delete":
                 data = self._body()
                 p = STATE.safe_recording_path(data.get("path", ""), must_exist=True)
-                if p and p.suffix.lower() == ".mp4":
-                    p.unlink()
-                    unlink_recording_sidecars(p)
-                    STATE.log("info", f"Deleted {p.name}")
-                    return self._json({"ok": True})
-                return self._error("File not found", 404)
+                if not p or p.suffix.lower() != ".mp4":
+                    return self._error("File not found", 404)
+                if _is_active(p):
+                    return self._error("Recording is currently in progress", 409)
+                p.unlink()
+                unlink_recording_sidecars(p)
+                STATE.log("info", f"Deleted {p.name}")
+                return self._json({"ok": True})
             if path == "/api/recordings/reveal":
                 data = self._body()
                 p = STATE.safe_recording_path(data.get("path", ""), must_exist=True)
@@ -762,7 +1053,7 @@ class Handler(BaseHTTPRequestHandler):
                     subprocess.Popen(["xdg-open", str(p)])
                 return self._json({"ok": True})
             if path == "/api/open-folder":
-                folder = Path(STATE.settings.get("output_dir") or ".")
+                folder = Path(STATE.settings.get("output_dir") or ".").expanduser().resolve()
                 folder.mkdir(parents=True, exist_ok=True)
                 if sys.platform.startswith("win"):
                     os.startfile(str(folder))  # noqa: S606
@@ -775,37 +1066,57 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"deleted": STATE.cleanup_retention()})
             if path == "/api/recordings/optimize":
                 data = self._body()
-                if not STATE.optimize_recording(data.get("path", "")):
-                    return self._error("Could not optimize recording", 500)
-                return self._json({"ok": True})
+                p = STATE.safe_recording_path(data.get("path", ""), must_exist=True)
+                if not p or p.suffix.lower() != ".mp4":
+                    return self._error("File not found", 404)
+                if _is_active(p):
+                    return self._error("Recording is currently in progress", 409)
+
+                def _work():
+                    return {"ok": bool(STATE.optimize_recording(str(p))), "status": "done"}
+
+                status, token, created = _heavy_submit(f"optimize:{p}", _work)
+                return self._json(
+                    {"ok": True, "status": status["status"], "job": token}, 202
+                )
             if path == "/api/recordings/optimize-all":
-                threading.Thread(
-                    target=STATE.optimize_all_recordings,
-                    daemon=True,
-                    name="optimize-all",
-                ).start()
-                return self._json({"ok": True})
+                def _work_all():
+                    fixed = STATE.optimize_all_recordings()
+                    return {"ok": True, "deleted": 0, "fixed": fixed, "status": "done"}
+
+                status, token, created = _heavy_submit("optimize-all", _work_all)
+                return self._json(
+                    {"ok": True, "status": status["status"], "job": token}, 202
+                )
             if path == "/api/recordings/repair":
                 data = self._body()
-                threading.Thread(
-                    target=STATE.repair_timestamps,
-                    args=(data.get("path", ""),),
-                    daemon=True,
-                    name="repair-timestamps",
-                ).start()
-                return self._json({"ok": True})
+                p = STATE.safe_recording_path(data.get("path", ""), must_exist=True)
+                if not p or p.suffix.lower() != ".mp4":
+                    return self._error("File not found", 404)
+                if _is_active(p):
+                    return self._error("Recording is currently in progress", 409)
+
+                def _work_repair():
+                    return {
+                        "ok": bool(STATE.repair_timestamps(str(p))), "status": "done"
+                    }
+
+                status, token, created = _heavy_submit(f"repair:{p}", _work_repair)
+                return self._json(
+                    {"ok": True, "status": status["status"], "job": token}, 202
+                )
             if path == "/api/video/trim":
                 if JOBS is None:
                     return self._error("Video editor is unavailable", 503)
                 data = self._body()
-                if not isinstance(data, dict):
-                    data = {}
                 raw_path = data.get("path")
                 if not isinstance(raw_path, str):
                     return self._error("File not found", 404)
                 source = STATE.safe_recording_path(raw_path, must_exist=True)
                 if not source or source.suffix.lower() != ".mp4":
                     return self._error("File not found", 404)
+                if _is_active(source):
+                    return self._error("Recording is currently in progress", 409)
                 start = _video_number(data.get("start"), "start")
                 end = _video_number(data.get("end"), "end")
                 if start < 0 or end <= start:
@@ -819,7 +1130,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     duration = _video_duration(probe_video(source, ffmpeg_path))
                 except Exception:
-                    duration = None  # probing is best-effort; validation still applies
+                    duration = None
                 if duration is not None:
                     if start >= duration:
                         return self._error("start is beyond the end of the recording")
@@ -833,43 +1144,97 @@ class Handler(BaseHTTPRequestHandler):
                 folder = STATE.output_folder()
                 folder.mkdir(parents=True, exist_ok=True)
                 output_path, output_name = _video_output_path(folder, name)
-
-                def _trim_done(job):
-                    # Runs on the editor's background thread: never let a
-                    # logging/broadcast failure affect the job itself.
-                    try:
-                        finished = getattr(job, "status", None) == "done"
-                        label = getattr(job, "output_name", None) or "clip"
-                        message = getattr(job, "message", None) or ""
-                        STATE.log(
-                            "success" if finished else "error",
-                            f"Trim {label}: {message}",
-                        )
-                        STATE.broadcast("recordings", {})
-                    except Exception as exc:  # pragma: no cover - defensive
-                        STATE.log("error", f"Trim completion callback failed: {exc}")
-
-                try:
-                    job = JOBS.start(
-                        source,
-                        output_path,
-                        start,
-                        end,
-                        output_name=output_name,
-                        ffmpeg_path=ffmpeg_path,
-                        encoder=encoder,
-                        mode=mode,
-                        on_complete=_trim_done,
-                    )
-                except TrimError as e:
-                    return self._error(str(e), 400)
                 STATE.log(
                     "info",
                     f"Trimming {source.name} [{start:.2f}s → {end:.2f}s] to "
                     f"{output_name} ({mode} mode).",
                 )
+
+                # Trims run on the same bounded pool as the other heavy jobs.
+                # The worker stays occupied until the editor calls back, which
+                # keeps the number of concurrent ffmpeg processes capped.
+                def _run_trim():
+                    done_event = threading.Event()
+
+                    def _complete(job):
+                        try:
+                            finished = getattr(job, "status", None) == "done"
+                            label = getattr(job, "output_name", None) or "clip"
+                            message = getattr(job, "message", None) or ""
+                            STATE.log(
+                                "success" if finished else "error",
+                                f"Trim {label}: {message}",
+                            )
+                            STATE.broadcast("recordings", {})
+                        except Exception as exc:
+                            STATE.log("error", f"Trim completion callback failed: {exc}")
+                        finally:
+                            done_event.set()
+
+                    try:
+                        job = JOBS.start(
+                            source, output_path, start, end,
+                            output_name=output_name,
+                            ffmpeg_path=ffmpeg_path,
+                            encoder=encoder,
+                            mode=mode,
+                            on_complete=_complete,
+                        )
+                    except TrimError as exc:
+                        return {"status": "error", "error": str(exc)}
+                    result = {
+                        "status": "running",
+                        "job": copy.deepcopy(job.public()),
+                        "path": str(output_path),
+                        "name": output_name,
+                    }
+                    done_event.wait(TRIM_MAX_WAIT_S)
+                    return result
+
+                status, token, created = _heavy_submit(f"trim:{source}", _run_trim)
+                # The UI needs the immediate job id. Give the pool a short
+                # window to publish it; fall back to a pollable 202 if busy.
+                deadline = time.monotonic() + TRIM_START_WAIT_S
+                while created and time.monotonic() < deadline:
+                    snapshot = _heavy_snapshot(token)
+                    if snapshot.get("job") or snapshot.get("status") == "error":
+                        break
+                    time.sleep(0.02)
+                snapshot = _heavy_snapshot(token)
+                if snapshot.get("job"):
+                    return self._json(
+                        {
+                            "job": snapshot["job"],
+                            "path": snapshot.get("path") or str(output_path),
+                            "name": snapshot.get("name") or output_name,
+                            "status": "accepted",
+                            "token": token,
+                        },
+                        202,
+                    )
+                if snapshot.get("status") == "error":
+                    return self._error(snapshot.get("error") or "Trim failed", 400)
+                return self._json({"status": "queued", "token": token}, 202)
+            if path.startswith("/api/cookie-profiles/") and path.endswith("/reveal"):
+                self._body()  # enforce the same strict JSON contract as other POSTs
+                raw_index = path[len("/api/cookie-profiles/"):-len("/reveal")].strip("/")
+                try:
+                    index = int(raw_index)
+                except ValueError:
+                    return self._error("Invalid profile index")
+                try:
+                    secrets = _state_api("cookie_profile_secrets", index)
+                except _RequestError as e:
+                    return self._error(e.message, e.code)
+                if not secrets:
+                    return self._error("Profile not found", 404)
                 return self._json(
-                    {"job": job.public(), "path": str(output_path), "name": output_name}
+                    {
+                        "profile": {
+                            "cookies": secrets.get("cookies") or {},
+                            "device_id": secrets.get("device_id"),
+                        }
+                    }
                 )
             if path == "/api/cookie-profiles":
                 data = self._body()
@@ -883,16 +1248,23 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/backup":
                 backup = STATE.output_folder() / "tiktok-recorder-backup.json"
                 backup.parent.mkdir(parents=True, exist_ok=True)
-                # The database may be empty on a fresh install; export the
-                # live state as JSON so a backup always has a valid payload.
-                backup.write_text(STATE.export_json(), encoding="utf-8")
-                return self._json({"path": str(backup)})
+                try:
+                    metadata = _state_api("atomic_backup", backup)
+                except _RequestError as e:
+                    return self._error(e.message, e.code)
+                except Exception as e:
+                    STATE.log("error", f"Backup failed: {e}")
+                    return self._error("Backup failed", 500)
+                result = {"path": str(backup)}
+                if isinstance(metadata, dict):
+                    result.update(metadata)
+                return self._json(result)
 
             # /api/accounts/<name>/<action>
             if path.startswith("/api/accounts/"):
                 parts = [p for p in path.split("/") if p]
                 if len(parts) == 4:
-                    name = unquote(parts[2])
+                    name = _normalize_username(unquote(parts[2]))
                     action = parts[3]
                     if action == "check":
                         info = STATE.check_account(name)
@@ -910,7 +1282,6 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             return
         except Exception as e:
-            # Don't expose filesystem paths or internal details to the client.
             STATE.log("error", f"Request failed: {e}")
             try:
                 return self._error("Internal server error", 500)
@@ -924,8 +1295,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._guard()
             if path.startswith("/api/cookie-profiles/"):
+                raw_index = path[len("/api/cookie-profiles/"):]
                 try:
-                    index = int(path.rsplit("/", 1)[-1])
+                    index = int(raw_index)
                 except ValueError:
                     return self._error("Invalid profile index")
                 try:
@@ -937,8 +1309,13 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.log("info", f"Updated cookie profile {index}.")
                 return self._json({"profiles": profiles})
             if path.startswith("/api/accounts/"):
-                name = unquote(path[len("/api/accounts/"):])
-                data = self._body()
+                name = _normalize_username(unquote(path[len("/api/accounts/"):]))
+                data = dict(self._body())
+                if "priority" in data:
+                    try:
+                        data["priority"] = int(data["priority"])
+                    except (TypeError, ValueError):
+                        raise _RequestError("priority must be an integer")
                 if "auto_record" in data:
                     STATE.set_auto_record(name, bool(data["auto_record"]))
                 account = STATE.update_account(name, data)
@@ -963,8 +1340,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._guard()
             if path.startswith("/api/cookie-profiles/"):
+                raw_index = path[len("/api/cookie-profiles/"):]
                 try:
-                    index = int(path.rsplit("/", 1)[-1])
+                    index = int(raw_index)
                 except ValueError:
                     return self._error("Invalid profile index")
                 profiles = delete_cookie_profile(index)
@@ -973,7 +1351,7 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.log("info", f"Deleted cookie profile {index}.")
                 return self._json({"profiles": profiles})
             if path.startswith("/api/accounts/"):
-                name = unquote(path[len("/api/accounts/"):])
+                name = _normalize_username(unquote(path[len("/api/accounts/"):]))
                 STATE.remove_account(name)
                 return self._json({"ok": True})
             return self._error("Not found", 404)
@@ -997,6 +1375,30 @@ class Handler(BaseHTTPRequestHandler):
             self._guard()
             if path == "/api/settings":
                 data = self._body()
+                # Every known string setting must really be a string; reject
+                # malformed payloads instead of silently coercing them.
+                for key, value in data.items():
+                    if key in _STRING_SETTINGS and not isinstance(value, str):
+                        raise _RequestError(f"{key} must be a string")
+                    if isinstance(value, str) and any(
+                        ch in value for ch in ("\x00", "\r", "\n")
+                    ):
+                        raise _RequestError(f"{key} contains invalid characters")
+                if "webhook_url" in data and data["webhook_url"]:
+                    if validate_webhook_url is None:
+                        raise _RequestError("Webhook validation unavailable", 503)
+                    try:
+                        valid = bool(validate_webhook_url(data["webhook_url"]))
+                    except (ValueError, TypeError):
+                        valid = False
+                    if not valid:
+                        raise _RequestError("Invalid webhook_url")
+                if "ffmpeg_path" in data and not _valid_ffmpeg_path(data["ffmpeg_path"]):
+                    raise _RequestError("ffmpeg_path must be a PATH name or app-local binary")
+                if "encoder" in data and data["encoder"] not in _ENCODER_CHOICES:
+                    raise _RequestError("encoder must be a supported encoder name")
+                if "output_dir" in data and not _valid_output_dir(data["output_dir"]):
+                    raise _RequestError("output_dir is not an acceptable directory")
                 error = _validate_human_settings(data, STATE.settings)
                 if error:
                     return self._error(error)
@@ -1013,15 +1415,12 @@ class Handler(BaseHTTPRequestHandler):
                     ("min_free_gb", 0, 0, None, False),
                     ("retention_days", 0, 0, None, True),
                     ("max_recording_seconds", 0, 0, None, True),
-                    # A zero here would block every future recording forever.
                     ("max_concurrent", 9, 1, None, True),
                 ):
                     numeric[key] = _coerce_setting_number(
                         data, STATE.settings, key, default, minimum, maximum, integer
                     )
 
-                # Build the whole update before touching live settings: a bad
-                # value must not leave STATE.settings half-written.
                 updates = {}
                 for k, v in data.items():
                     if k in STATE.settings or k in _HUMAN_KEYS:
@@ -1059,8 +1458,6 @@ class Handler(BaseHTTPRequestHandler):
             "settings": STATE.settings,
             "stats": STATE.stats_public(),
             "recordings": recordings[:60],
-            # The UI only receives the first 60 recordings, so give it the
-            # true total here instead of undercounting storage usage.
             "storage_bytes": sum(r.get("size") or 0 for r in recordings),
             "logs": list(STATE.logs)[-150:],
         }
@@ -1079,10 +1476,14 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, body, ctype)
 
     def _events(self):
-        q = STATE.subscribe()
+        global _SSE_CONNECTIONS
+        with _SSE_LOCK:
+            if _SSE_CONNECTIONS >= SSE_MAX_CONNECTIONS:
+                return self._error("Too many event subscribers", 429)
+            _SSE_CONNECTIONS += 1
+        q = None
         try:
-            # subscribe() must always be paired with unsubscribe(), even when
-            # starting the response itself fails.
+            q = STATE.subscribe()
             self._chunk_start("text/event-stream", {"Connection": "keep-alive"})
             self._chunk(b"retry: 2000\n\n")
             self._chunk(
@@ -1092,14 +1493,23 @@ class Handler(BaseHTTPRequestHandler):
             )
             while True:
                 try:
-                    msg = q.get(timeout=15)
+                    if hasattr(q, "full") and q.full():
+                        self._chunk(
+                            b'event: overflow\ndata: {"error":"event queue full"}\n\n'
+                        )
+                        break
+                    msg = q.get(timeout=SSE_HEARTBEAT_S)
                     self._chunk(b"data: " + _json_bytes(msg) + b"\n\n")
-                except Exception:
+                except queue.Empty:
                     self._chunk(b": ping\n\n")
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
             pass
         finally:
-            STATE.unsubscribe(q)
+            with _SSE_LOCK:
+                _SSE_CONNECTIONS = max(0, _SSE_CONNECTIONS - 1)
+            if q is not None:
+                STATE.unsubscribe(q)
+            self.close_connection = True
             self._chunk_end()
 
     def _preview(self, name: str, qs: dict):
@@ -1108,13 +1518,10 @@ class Handler(BaseHTTPRequestHandler):
         if not acc:
             return self._error("Unknown account", 404)
         streams = acc.get("streams") or []
+        # GET must never trigger a network check. Clients call the guarded
+        # POST /api/accounts/<name>/check explicitly to refresh live state.
         if not streams:
-            # try to refresh once
-            STATE.check_account(key)
-            acc = STATE.accounts.get(key) or acc
-            streams = acc.get("streams") or []
-        if not streams:
-            return self._error("No stream available", 409)
+            return self._error("No stream available — check the account first", 409)
         try:
             idx = int((qs.get("q") or ["0"])[0])
         except Exception:
@@ -1180,18 +1587,15 @@ class Handler(BaseHTTPRequestHandler):
                     "info",
                     f"Preview: repaired {n} timestamp jump(s) — live picture stays continuous.",
                 ),
-                # A CDN connection ends on its own every few minutes. Reconnect
-                # upstream on the same HTTP response so the player never sees
-                # an EOF, instead of freezing until the user clicks again.
                 reconnect=True,
             )
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             pass
         finally:
             self._chunk_end()
+            self.close_connection = True
 
     def _hls(self, path: str, qs: dict):
-        # /hls/<name>/playlist.m3u8  or  /hls/<name>/asset?u=...
         parts = [p for p in path.split("/") if p]
         if len(parts) < 3:
             return self._error("Bad HLS path", 400)
@@ -1222,7 +1626,8 @@ class Handler(BaseHTTPRequestHandler):
                     proxy=STATE.settings.get("proxy") or None,
                 )
             except Exception as e:
-                return self._error(f"Playlist error: {e}", 502)
+                STATE.log("error", f"Playlist fetch failed for {name}: {e}")
+                return self._error("Playlist unavailable", 502)
             return self._send(200, text.encode("utf-8"), "application/vnd.apple.mpegurl")
 
         if kind == "asset":
@@ -1230,19 +1635,30 @@ class Handler(BaseHTTPRequestHandler):
             if not target:
                 return self._error("Missing url", 400)
             self._chunk_start("video/mp2t")
+            profile = _cookie_profile(acc.get("cookie_profile"))
+            gone = threading.Event()
+
+            def write_chunk(data: bytes):
+                try:
+                    self._chunk(data)
+                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                    gone.set()
+                    raise
+
             try:
-                profile = _cookie_profile(acc.get("cookie_profile"))
                 stream_mod.pipe_asset(
                     target,
-                    write=self._chunk,
+                    write=write_chunk,
                     cookies=profile["cookies"],
                     device_id=profile["device_id"],
                     proxy=STATE.settings.get("proxy") or None,
+                    should_stop=gone.is_set,
                 )
             except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                 pass
             finally:
                 self._chunk_end()
+                self.close_connection = True
             return
         return self._error("Not found", 404)
 
@@ -1251,6 +1667,7 @@ class _QuietServer(ThreadingHTTPServer):
     """Preview streams get aborted all the time; that is not an error worth logging."""
 
     daemon_threads = True
+    request_queue_size = 128
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
@@ -1260,6 +1677,16 @@ class _QuietServer(ThreadingHTTPServer):
 
 
 def create_server(host="127.0.0.1", port=0):
+    """Bind only to loopback addresses; never expose the unauthenticated API."""
+    try:
+        if host.lower() == "localhost":
+            is_loopback = True
+        else:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+    except (ValueError, AttributeError):
+        is_loopback = False
+    if not is_loopback:
+        raise ValueError("Refusing to bind the web UI to a non-loopback address")
     httpd = _QuietServer((host, port), Handler)
     return httpd
 

@@ -1,10 +1,13 @@
 """Tests for the consolidated live-resolution path in core.tiktok_api."""
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests._path import *  # noqa: F401,F403  (adds src/ to sys.path)
+from core import tiktok_api as api_mod
 from core.tiktok_api import TikTokAPI
+from utils import request_metrics
 
 
 class FakeResponse:
@@ -153,6 +156,78 @@ class TikrecOptionalTests(unittest.TestCase):
             room = api.get_room_id_from_user("creator")
         self.assertEqual(room, "42")
         signer.assert_called_once_with("creator")
+
+
+class _StubStream:
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, chunk_size):
+        return iter([b"chunk"])
+
+    def close(self):
+        pass
+
+
+class CapturingHttpClient:
+    """Offline HttpClient double that records constructor kwargs and GETs."""
+
+    instances = []
+
+    def __init__(self, *args, **kwargs):
+        self.kwargs = kwargs
+        self.req = SimpleNamespace()
+        self.req_stream = self
+        self.req_third_party = SimpleNamespace()
+        self.headers = {}
+        self.profile = None
+        self.pacer = None
+        self.calls = []
+        self.__class__.instances.append(self)
+
+    def get(self, url, **kwargs):
+        self.calls.append(kwargs)
+        return _StubStream()
+
+    def close(self):
+        pass
+
+
+class ConfigurableTimeoutTests(unittest.TestCase):
+    def setUp(self):
+        CapturingHttpClient.instances.clear()
+        request_metrics.reset()
+        self.addCleanup(request_metrics.reset)
+
+    def _api(self, timeout):
+        with patch.object(api_mod, "HttpClient", CapturingHttpClient):
+            api = TikTokAPI(
+                proxy=None, cookies=None, use_tikrec=False, default_timeout=timeout
+            )
+        return api, CapturingHttpClient.instances[-1]
+
+    def test_configured_timeout_reaches_http_client(self):
+        api, client = self._api((2.0, 7.0))
+        self.assertEqual(client.kwargs["default_timeout"], (2.0, 7.0))
+        self.assertEqual(api.default_timeout, (2.0, 7.0))
+
+    def test_download_keeps_generous_streaming_timeout_floors(self):
+        api, client = self._api((2.0, 7.0))
+        self.assertEqual(api.stream_timeout, (10.0, 30.0))
+        self.assertEqual(list(api.download_live_stream("https://cdn.example/flv")), [b"chunk"])
+        self.assertEqual(client.calls[0]["timeout"], (10.0, 30.0))
+
+    def test_larger_configured_timeout_is_used_for_streaming(self):
+        api, client = self._api(45)
+        self.assertEqual(api.default_timeout, (45.0, 45.0))
+        self.assertEqual(api.stream_timeout, (45.0, 45.0))
+        list(api.download_live_stream("https://cdn.example/flv"))
+        self.assertEqual(client.calls[0]["timeout"], (45.0, 45.0))
+
+    def test_invalid_timeout_falls_back_to_safe_defaults(self):
+        api, client = self._api((0, -5))
+        self.assertEqual(client.kwargs["default_timeout"], (10.0, 30.0))
+        self.assertEqual(api.stream_timeout, (10.0, 30.0))
 
 
 if __name__ == "__main__":

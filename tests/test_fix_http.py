@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import random
+import socket
 import threading
 import unittest
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ import requests
 from http_utils import fingerprint as fp
 from http_utils import http_client as hc
 from http_utils import pacing as pc
+from utils import notifier as notifier_mod
 
 
 class FakeClock:
@@ -58,6 +60,14 @@ def make_client(**kwargs):
 
 
 class TimedSessionTests(unittest.TestCase):
+    def test_timeout_none_is_rejected(self):
+        with self.assertRaises(ValueError):
+            hc._TimedSession()
+        with self.assertRaises(ValueError):
+            hc._TimedSession(timeout=None)
+        # A finite per-call value still works.
+        self.assertEqual(hc._TimedSession(timeout=0.5)._timeout, 0.5)
+
     def test_default_timeout_is_injected_and_per_call_value_wins(self):
         session = hc._TimedSession(timeout=(10, 30))
         self.assertEqual(session._timeout, (10, 30))
@@ -300,6 +310,141 @@ class ProxyCacheTests(unittest.TestCase):
             hc.reset_proxy_cache()
             make_client(proxy="http://proxy.local:8080")
             self.assertEqual(len(probes), 3, "reset did not clear the cache")
+
+    def test_concurrent_clients_share_one_proxy_probe(self):
+        hc.reset_proxy_cache()
+        self.addCleanup(hc.reset_proxy_cache)
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def blocking_get(_url, **_kwargs):
+            calls.append(1)
+            started.set()
+            release.wait(3)
+            return SimpleNamespace(status_code=200)
+
+        clients = []
+        try:
+            with patch.object(hc.requests, "get", blocking_get), patch.object(
+                hc, "is_termux", lambda: True, create=True
+            ):
+                def build():
+                    clients.append(make_client(proxy="http://proxy.local:8080"))
+
+                threads = [threading.Thread(target=build) for _ in range(3)]
+                for thread in threads:
+                    thread.start()
+                self.assertTrue(started.wait(2))
+        finally:
+            release.set()
+        for thread in threads:
+            thread.join(3)
+
+        self.assertEqual(len(calls), 1, "proxy probe was not single-flight")
+        for client in clients:
+            self.assertTrue(client.check_proxy())
+
+    def test_proxy_credentials_are_never_logged(self):
+        hc.reset_proxy_cache()
+        self.addCleanup(hc.reset_proxy_cache)
+        proxy = "http://user:hunter2@proxy.local:8080"
+
+        def failing_get(_url, **_kwargs):
+            raise RuntimeError(f"cannot reach {proxy}")
+
+        with patch.object(hc.requests, "get", failing_get), patch.object(
+            hc, "is_termux", lambda: True, create=True
+        ), self.assertLogs(hc.logger, level="INFO") as captured:
+            client = make_client(proxy=proxy)
+
+        text = "\n".join(captured.output)
+        self.assertFalse(client.check_proxy())
+        self.assertNotIn("hunter2", text)
+        self.assertNotIn("user:hunter2", text)
+        self.assertIn("***@", text)
+
+    def test_cookie_values_are_never_logged(self):
+        class MinimalJar:
+            def set(self, *_args, **_kwargs):
+                raise TypeError("no domain support")
+
+        session = SimpleNamespace(cookies=MinimalJar())
+        with self.assertLogs(hc.logger, level="DEBUG") as captured:
+            hc.HttpClient._set_scoped_cookies(
+                session, {"sessionid": "TOPSECRET", "pass": "ANOTHERSECRET"}
+            )
+        text = "\n".join(captured.output)
+        self.assertNotIn("TOPSECRET", text)
+        self.assertNotIn("ANOTHERSECRET", text)
+
+
+class WebhookSecurityTests(unittest.TestCase):
+    @staticmethod
+    def _dns(*addresses):
+        def lookup(host, port, **_kwargs):
+            ips = addresses if host != "discord.com" else ("93.184.216.34",)
+            return [(None, None, None, None, (ip, port)) for ip in ips]
+        return lookup
+
+    def test_validator_requires_public_https(self):
+        with patch.object(notifier_mod.socket, "getaddrinfo", self._dns("127.0.0.1")):
+            url = "https://discord.com/api/webhooks/1/abc"
+            self.assertEqual(notifier_mod.validate_webhook_url(url), url)
+            for bad in (
+                "http://discord.com/hook",
+                "https://127.0.0.1/hook",
+                "https://169.254.169.254/latest/meta-data",
+                "https://10.0.0.5/hook",
+                "https://user:secret@discord.com/hook",
+                "file:///etc/passwd",
+                "",
+            ):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        notifier_mod.validate_webhook_url(bad)
+
+    def test_local_dev_url_is_opt_in(self):
+        with self.assertRaises(ValueError):
+            notifier_mod.validate_webhook_url("http://localhost:8080/hook")
+        self.assertEqual(
+            notifier_mod.validate_webhook_url(
+                "http://localhost:8080/hook", allow_localhost=True
+            ),
+            "http://localhost:8080/hook",
+        )
+
+    def test_reserved_test_names_are_offline_safe(self):
+        # No DNS lookup is attempted for RFC-reserved documentation names.
+        with patch.object(
+            notifier_mod.socket, "getaddrinfo",
+            side_effect=AssertionError("must not resolve"),
+        ):
+            self.assertEqual(
+                notifier_mod.validate_webhook_url("https://example.test/hook"),
+                "https://example.test/hook",
+            )
+
+    def test_send_webhook_refuses_private_urls_without_posting(self):
+        with patch.object(notifier_mod, "requests") as fake_requests, \
+             patch.object(notifier_mod.socket, "getaddrinfo", self._dns("127.0.0.1")):
+            self.assertFalse(
+                notifier_mod.send_webhook(
+                    "https://honeypot.internal/hook", "title", "body"
+                )
+            )
+            fake_requests.post.assert_not_called()
+
+    def test_send_webhook_never_follows_redirects_or_reads_the_body(self):
+        with patch.object(notifier_mod, "requests") as fake_requests:
+            fake_requests.post.return_value.status_code = 204
+            self.assertTrue(
+                notifier_mod.send_webhook("https://example.test/hook", "t", "m")
+            )
+            kwargs = fake_requests.post.call_args.kwargs
+            self.assertFalse(kwargs["allow_redirects"])
+            self.assertTrue(kwargs["stream"])
+            fake_requests.post.return_value.close.assert_called_once()
 
 
 class CloseTests(unittest.TestCase):

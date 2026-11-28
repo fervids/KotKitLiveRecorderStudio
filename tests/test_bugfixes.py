@@ -1,4 +1,16 @@
 """Regression tests for bugs found during the bug hunt."""
+import atexit
+import os
+import shutil
+import tempfile
+
+# Keep every live path (DB, cookies, recordings) inside a temp dir before the
+# app modules are imported.
+if not os.environ.get("TIKTOK_RECORDER_DATA_DIR"):
+    _TEST_DATA_DIR = tempfile.mkdtemp(prefix="agent7-tests-bugfixes-")
+    os.environ["TIKTOK_RECORDER_DATA_DIR"] = _TEST_DATA_DIR
+    atexit.register(shutil.rmtree, _TEST_DATA_DIR, ignore_errors=True)
+
 import http.client
 import json
 import tempfile
@@ -215,6 +227,28 @@ class StateBugTests(unittest.TestCase):
     def test_safe_path_rejects_non_video_in_project_root(self):
         secret = state_mod.ROOT / "gui_state.json"
         self.assertIsNone(self.app.safe_recording_path(str(secret)))
+
+    def test_module_import_does_not_start_watcher(self):
+        # Importing state/server must not spawn a background thread; the
+        # launcher calls STATE.start() explicitly.
+        self.assertIsNone(state_mod.STATE._watcher)
+
+    def test_cookie_profile_secrets_helper_returns_caller_only_data(self):
+        cookies = Path(self.tmp.name) / "cookies.json"
+        with patch.object(state_mod, "COOKIES_PATH", cookies):
+            state_mod.invalidate_cookie_cache()
+            state_mod.add_cookie_profile("alice", {"sessionid": "secret-value"})
+            profiles = state_mod.read_cookie_profiles()
+            self.assertEqual(len(profiles), 1)
+            secrets = state_mod.cookie_profile_secrets(0)
+            self.assertEqual(secrets["cookies"]["sessionid"], "secret-value")
+            self.assertIsNone(state_mod.cookie_profile_secrets(404))
+            # HTTP layer reaches these through the AppState instance.
+            self.assertEqual(
+                self.app.cookie_profile_secrets(0)["cookies"]["sessionid"],
+                "secret-value",
+            )
+            self.assertEqual(self.app.sanitize_username("@Creator.01"), "Creator.01")
 
     def test_output_dir_with_tilde_is_resolved(self):
         with tempfile.TemporaryDirectory() as folder:
