@@ -23,11 +23,13 @@ from gui.live_info import LiveInfoFetcher
 from gui.recorder_service import RecordingJob
 from utils.notifier import notify_async
 from utils.encoder import resolve_encoder, encoder_args
+from utils.ffmpeg import is_ffmpeg_available, resolve_ffmpeg
 from utils.request_metrics import bump
 from gui.webapp.storage import StateStorage, default_payload
 from gui.webapp.paths import (
     DATA_DIR_ENV,
     ROOT as _ROOT,
+    bundled_binary,
     cookies_path,
     legacy_state_db_path,
     legacy_state_path,
@@ -100,7 +102,8 @@ DEFAULT_SETTINGS = {
     "notify_all_live": False,
     "max_concurrent": 9,
     "bitrate": "",
-    "ffmpeg_path": "ffmpeg",
+    # Frozen builds bundle ffmpeg.exe in _internal; point fresh installs at it.
+    "ffmpeg_path": str(bundled_binary("ffmpeg.exe") or "ffmpeg"),
     "telegram": False,
     "preview_quality": "best",
     "strip_limit": 9,
@@ -2199,12 +2202,12 @@ class AppState:
             free, total = usage.free, usage.total
         except OSError:
             free = total = 0
-        ffmpeg = str(self.settings.get("ffmpeg_path") or "ffmpeg")
+        ffmpeg = resolve_ffmpeg(str(self.settings.get("ffmpeg_path") or "ffmpeg"))
         return {
             "free_bytes": free,
             "total_bytes": total,
             "free_gb": round(free / (1024 ** 3), 2),
-            "ffmpeg_available": shutil.which(ffmpeg) is not None,
+            "ffmpeg_available": is_ffmpeg_available(ffmpeg),
             "encoder": resolve_encoder(str(self.settings.get("encoder") or "auto"), ffmpeg),
             "recording_jobs": sum(1 for job in self.jobs.values() if job.is_running()),
             "accounts": len(self.accounts),

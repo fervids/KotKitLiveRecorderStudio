@@ -86,6 +86,8 @@ _STRING_SETTINGS = {
 _ENCODER_CHOICES = {
     "auto", "libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_mf",
 }
+# Bare PATH names may carry a Windows extension (``ffmpeg.exe``). Dots are
+# allowed but path separators are not, so this pattern cannot traverse dirs.
 _BINARY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 _SENSITIVE_DIRS = {
     r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)",
@@ -150,12 +152,18 @@ def _is_active(path: Path) -> bool:
 
 
 def _valid_ffmpeg_path(value) -> bool:
-    """Accept a PATH lookup name or an existing app-local binary only."""
+    """Accept a PATH name (incl. ``ffmpeg.exe``) or an app-local binary only.
+
+    The value is used as a subprocess command, so external absolute paths are
+    deliberately rejected even when the file exists.
+    """
     if not isinstance(value, str):
         return False
     raw = value.strip()
     if not raw or "\x00" in raw or "\r" in raw or "\n" in raw:
         return False
+    # ``ffmpeg`` and ``ffmpeg.exe`` are both bare PATH names: no separators,
+    # so this branch cannot escape the PATH lookup or traverse directories.
     if _BINARY_NAME_RE.fullmatch(raw):
         return True
     # Absolute or app-relative executable: stay under the repository root.
@@ -1394,7 +1402,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not valid:
                         raise _RequestError("Invalid webhook_url")
                 if "ffmpeg_path" in data and not _valid_ffmpeg_path(data["ffmpeg_path"]):
-                    raise _RequestError("ffmpeg_path must be a PATH name or app-local binary")
+                    raise _RequestError(
+                        "ffmpeg_path must be a PATH name such as ffmpeg.exe "
+                        "or a binary inside the app folder"
+                    )
                 if "encoder" in data and data["encoder"] not in _ENCODER_CHOICES:
                     raise _RequestError("encoder must be a supported encoder name")
                 if "output_dir" in data and not _valid_output_dir(data["output_dir"]):

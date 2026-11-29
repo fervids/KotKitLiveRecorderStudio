@@ -19,7 +19,12 @@ dependencies = [
     "distro>=1.9.0,<2",          # Termux detection (unused on Windows, harmless)
     "curl_cffi>=0.12.0,<0.18",
     "requests>=2.32.0,<3",
+    "pywebview>=6,<7",          # native WebView2 app window (no browser window)
 ]
+
+# Optional extra for building the Windows one-folder executable (scripts/build.bat).
+[project.optional-dependencies]
+build = ["pyinstaller>=6.22,<7", "Pillow>=10"]
 
 [project.scripts]
 tiktok-live-recorder = "gui.webapp.launcher:launch"

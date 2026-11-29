@@ -19,11 +19,13 @@ only runs when the live DB is at its default app-data location.
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 __all__ = [
     "APP_DATA_DIR",
     "ROOT",
+    "bundled_binary",
     "cookies_path",
     "ensure_app_data_dir",
     "legacy_state_db_path",
@@ -50,6 +52,31 @@ def _default_app_data_dir() -> Path:
 
 
 APP_DATA_DIR = _default_app_data_dir()
+
+
+def bundled_binary(name: str) -> Path | None:
+    """Return the path to a bundled binary, but only in a frozen build.
+
+    PyInstaller's onedir layout extracts bundled data into a contents directory
+    exposed as ``sys._MEIPASS`` (typically ``<bundle>/_internal``); onefile
+    builds use the same attribute for their temporary extraction directory.
+    Check that directory first, then the executable's own folder and its
+    ``_internal`` sibling, which covers launchers that place binaries beside
+    the executable.  Source checkouts return None and are unaffected.
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    bases: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bases.append(Path(meipass))
+    exe_dir = Path(sys.executable).resolve().parent
+    bases.extend((exe_dir, exe_dir / "_internal"))
+    for base in bases:
+        candidate = base / name
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def ensure_app_data_dir() -> Path:

@@ -1,5 +1,0 @@
-ffmpeg-python<0.3,>=0.2.0
-telethon<2,>=1.42.0
-distro<2,>=1.9.0
-curl_cffi<0.18,>=0.12.0
-requests<3,>=2.32.0

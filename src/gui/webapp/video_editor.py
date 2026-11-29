@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Callable
 
 from utils.encoder import encoder_args, resolve_encoder
+from utils.ffmpeg import resolve_ffmpeg, resolve_ffprobe
 
 LOG = logging.getLogger(__name__)
 
@@ -211,21 +212,18 @@ def _parse_progress(line: str, duration: float) -> float | None:
 
 
 def _ffprobe_path(ffmpeg_path: str) -> str:
-    """Derive the ffprobe executable next to a custom ffmpeg build.
+    """Return ffprobe for *ffmpeg_path* (kept for backwards compatibility).
 
-    Users often configure an absolute path such as ``C:\\bin\\ffmpeg.exe``; the
-    matching probe lives in the same directory (``C:\\bin\\ffprobe.exe``).
-    Bare ``ffmpeg`` resolves to bare ``ffprobe``, and any inability to derive a
-    path falls back to ``ffprobe`` on PATH.
+    The shared resolver preserves explicit sibling paths verbatim and handles
+    discovered binaries/PATH lookups.  Bare defaults keep the historical
+    ``ffprobe`` command name so callers that stub it by name still work;
+    :func:`probe_video` resolves the ffmpeg binary first and passes the result
+    here so real preview runs benefit from discovery.
     """
     raw = str(ffmpeg_path or "")
-    try:
-        binary = Path(raw)
-        if "ffprobe" in binary.name.lower():
-            return str(binary)
-        return str(binary.with_name(f"ffprobe{binary.suffix}"))
-    except (ValueError, OSError, TypeError):
+    if raw in ("", "ffmpeg", "ffprobe"):
         return "ffprobe"
+    return resolve_ffprobe(raw)
 
 
 def probe_video(path: str | Path, ffmpeg_path: str = "ffmpeg") -> dict:
@@ -244,9 +242,10 @@ def probe_video(path: str | Path, ffmpeg_path: str = "ffmpeg") -> dict:
         "codec": "",
     }
     try:
+        ffprobe = _ffprobe_path(resolve_ffmpeg(ffmpeg_path))
         proc = subprocess.run(
             [
-                _ffprobe_path(ffmpeg_path),
+                ffprobe,
                 "-v", "error",
                 "-show_entries",
                 "stream=codec_name,codec_type,width,height,r_frame_rate,avg_frame_rate,duration",
@@ -474,7 +473,9 @@ def trim_clip(
         source, output_path, start, end, mode
     )
     duration = end_value - start_value
-    ffmpeg = str(ffmpeg_path or "ffmpeg")
+    # Resolve once: every subprocess below (trim, thumbnail and probe) and the
+    # encoder probe must use the same binary.  Explicit paths stay verbatim.
+    ffmpeg = resolve_ffmpeg(str(ffmpeg_path or "ffmpeg"))
     common = [
         ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
         "-ss", _fmt(start_value), "-i", str(src), "-t", _fmt(duration),

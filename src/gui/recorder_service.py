@@ -1223,8 +1223,9 @@ class RecordingJob:
             "non-existing pps", "out of range",
         )
         try:
+            from utils.ffmpeg import resolve_ffmpeg
             proc = subprocess.run(
-                [self.ffmpeg_path or "ffmpeg", "-v", "error", "-i", path,
+                [resolve_ffmpeg(self.ffmpeg_path), "-v", "error", "-i", path,
                  "-f", "null", "-"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 timeout=900, text=True, errors="replace",
@@ -1254,10 +1255,12 @@ class RecordingJob:
         """
         out_mp4 = _renamed(output, ".mp4")
         try:
+            from utils.ffmpeg import MISSING_FFMPEG_MESSAGE, resolve_ffmpeg
+            ffmpeg = resolve_ffmpeg(self.ffmpeg_path)
             video_args = ["-c", "copy"]
             if self.bitrate or force_reencode:
                 from utils.encoder import resolve_encoder, encoder_args
-                enc = resolve_encoder(self.encoder, self.ffmpeg_path)
+                enc = resolve_encoder(self.encoder, ffmpeg)
                 video_args = [
                     *encoder_args(enc, bitrate=self.bitrate), "-c:a", "copy"
                 ]
@@ -1268,13 +1271,22 @@ class RecordingJob:
                     )
             # +faststart moves the moov index to the front so browsers can seek
             # without downloading the entire recording first.
-            cmd = [self.ffmpeg_path or "ffmpeg", "-hide_banner", "-loglevel", "error",
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error",
                    "-y", "-i", output,
                    "-fflags", "+genpts", "-avoid_negative_ts", "make_zero",
                    *video_args, "-movflags", "+faststart", out_mp4]
-            proc = subprocess.run(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600
-            )
+            try:
+                proc = subprocess.run(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600
+                )
+            except OSError as exc:
+                # WinError 2 on Windows is also raised as a plain OSError in
+                # some launches; FileNotFoundError is its POSIX/Python form.
+                if isinstance(exc, FileNotFoundError) or getattr(exc, "winerror", None) == 2:
+                    raise RuntimeError(
+                        f"ffmpeg could not be launched: {MISSING_FFMPEG_MESSAGE}"
+                    ) from exc
+                raise
             if (
                 proc.returncode != 0
                 or not Path(out_mp4).exists()

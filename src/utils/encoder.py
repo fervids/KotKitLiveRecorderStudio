@@ -9,17 +9,23 @@ from __future__ import annotations
 import subprocess
 from functools import lru_cache
 
+from utils.ffmpeg import resolve_ffmpeg
+
 _CANDIDATES = ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264")
 
 
 @lru_cache(maxsize=8)
 def detect_encoder(ffmpeg_path: str = "ffmpeg") -> str:
     """Return the first working encoder; "auto" resolves to GPU when possible."""
+    # Probe the binary the caller would actually run: a bare "ffmpeg" may be a
+    # bundled binary discovered outside PATH.  The cache key stays the original
+    # argument so equivalent configurations share one probe result.
+    binary = resolve_ffmpeg(ffmpeg_path)
     for encoder in _CANDIDATES:
         try:
             proc = subprocess.run(
                 [
-                    ffmpeg_path or "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    binary or "ffmpeg", "-hide_banner", "-loglevel", "error",
                     # NVENC rejects frames below ~128px, so use a realistic size.
                     "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30", "-t", "1",
                     "-c:v", encoder, "-f", "null", "-",

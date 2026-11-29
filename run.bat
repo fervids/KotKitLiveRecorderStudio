@@ -52,21 +52,38 @@ if defined NEEDS_SETUP (
 
 if /I "%~1"=="--setup" exit /b 0
 
-rem --- ffmpeg: honour both PATH and the configured ffmpeg_path setting ---
+rem --- ffmpeg: honour PATH, the configured ffmpeg_path, and auto-discovery ---
 set "FFMPEG_CFG="
 for /f "usebackq delims=" %%F in (`".venv\Scripts\python.exe" -c "import os,sqlite3; roots=[p for p in [os.getcwd(), os.environ.get('TIKTOK_RECORDER_DATA_DIR',''), os.path.join(os.environ.get('LOCALAPPDATA',''),'TikTokLiveRecorder')] if p]; dbs=[os.path.join(r,'gui_state.sqlite3') for r in roots if os.path.isfile(os.path.join(r,'gui_state.sqlite3'))]; vals=[str(row[0]) for p in dbs[:1] for row in [sqlite3.connect(p).execute('select value from settings where key=?',('ffmpeg_path',)).fetchone()] if row and row[0]]; print(vals[0] if vals else '')" 2^>nul`) do set "FFMPEG_CFG=%%F"
 set "FFMPEG_OK="
 where ffmpeg >nul 2>nul
 if not errorlevel 1 set "FFMPEG_OK=1"
+rem A configured value is either a bare command name or a path (spaces allowed):
+rem WHERE resolves bare names on PATH, IF EXIST checks paths verbatim.
+set "FFMPEG_IS_PATH="
+set "FFMPEG_STRIPPED=%FFMPEG_CFG:\=%"
+if not "%FFMPEG_STRIPPED%"=="%FFMPEG_CFG%" set "FFMPEG_IS_PATH=1"
+set "FFMPEG_STRIPPED=%FFMPEG_CFG:/=%"
+if not "%FFMPEG_STRIPPED%"=="%FFMPEG_CFG%" set "FFMPEG_IS_PATH=1"
 if defined FFMPEG_CFG (
-  where "%FFMPEG_CFG%" >nul 2>nul
+  if defined FFMPEG_IS_PATH (
+    if exist "%FFMPEG_CFG%" set "FFMPEG_OK=1"
+  ) else (
+    where "%FFMPEG_CFG%" >nul 2>nul
+    if not errorlevel 1 set "FFMPEG_OK=1"
+  )
+)
+if not defined FFMPEG_OK (
+  rem The shared helper also finds bundled/standard installs with no PATH entry.
+  ".venv\Scripts\python.exe" -c "import sys; sys.path.insert(0, r'src'); from utils.ffmpeg import is_ffmpeg_available; raise SystemExit(0 if is_ffmpeg_available(sys.argv[1]) else 1)" "%FFMPEG_CFG%" >nul 2>nul
   if not errorlevel 1 set "FFMPEG_OK=1"
 )
 if not defined FFMPEG_OK (
   echo.
-  echo [!] ffmpeg was not found on PATH or at the configured ffmpeg_path.
-  echo     Preview works, but recordings will not be converted to MP4.
-  echo     Install it from https://ffmpeg.org/download.html or set it in Settings.
+  echo [!] ffmpeg was not found on PATH, at ffmpeg_path, or in a bundled location.
+  echo     Preview works, but recordings will stay as raw .flv until ffmpeg is available.
+  echo     Install FFmpeg from https://ffmpeg.org/download.html and add its bin folder to PATH,
+  echo     or set ffmpeg_path in Settings to the full path of ffmpeg.exe, then restart.
   echo.
 )
 

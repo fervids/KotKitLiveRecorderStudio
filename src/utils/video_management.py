@@ -5,6 +5,7 @@ from pathlib import Path
 
 import ffmpeg
 
+from utils.ffmpeg import resolve_ffmpeg
 from utils.logger_manager import logger
 
 # A malformed/stalled FLV must never hang the recorder thread forever; mirror
@@ -109,7 +110,7 @@ class VideoManagement:
             # Compile the ffmpeg-python stream into an argument list, then run
             # it ourselves so we can bound the wait and check the exit status.
             cmd = [
-                ffmpeg_path or "ffmpeg",
+                resolve_ffmpeg(ffmpeg_path),
                 *ffmpeg.input(file).output(output_file, **output_args).get_args(),
             ]
             subprocess.run(

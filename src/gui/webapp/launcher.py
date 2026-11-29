@@ -1,9 +1,10 @@
-"""Launcher: start the local API server and open a native Edge/Chrome app window."""
+"""Launcher: start the local API server and open a native WebView2 window."""
 from __future__ import annotations
 
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import webbrowser
@@ -11,6 +12,16 @@ from pathlib import Path
 
 from gui.webapp.server import serve_background
 from utils.logger_manager import logger
+
+WINDOW_TITLE = "TikTok Live Recorder — Studio"
+BROWSER_FALLBACK_ENV = "TLR_ALLOW_BROWSER_FALLBACK"
+
+
+def _browser_fallback_enabled() -> bool:
+    """True only when the user explicitly allows an Edge/Chrome window."""
+    return os.environ.get(BROWSER_FALLBACK_ENV, "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
 
 
 def _edge_path() -> str | None:
@@ -97,8 +108,108 @@ def _shutdown(httpd, proc, profile: Path | None) -> None:
         logger.warning("Browser profile cleanup failed: %s", exc)
 
 
+def _app_icon() -> str | None:
+    """Return the logo .ico path in either a source checkout or a bundle."""
+    bases: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bases.append(Path(meipass))
+        bases.append(Path(sys.executable).resolve().parent / "_internal")
+    bases.append(Path(__file__).resolve().parents[3])  # source checkout root
+    for base in bases:
+        candidate = base / "assets" / "app.ico"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _open_native_window(url: str) -> bool:
+    """Open a chromeless WebView2 window; block until it is closed.
+
+    pywebview's Windows backend hosts Microsoft's WebView2 control in a plain
+    Win32 window: no browser toolbar, tabs, or Edge/Chrome app window. The
+    WebView2 Runtime is required and is preinstalled on most Windows 10/11
+    systems. ``gui='edgechromium'`` prevents a silent MSHTML (IE) fallback,
+    which cannot run the app's JavaScript.
+    """
+    try:
+        import webview
+    except Exception as exc:
+        logger.warning("pywebview could not be imported: %s", exc)
+        return False
+    try:
+        webview.create_window(
+            WINDOW_TITLE,
+            url,
+            width=1480,
+            height=940,
+            min_size=(900, 600),
+            background_color="#101827",
+            resizable=True,
+        )
+        webview.start(gui="edgechromium", icon=_app_icon())
+        return True
+    except Exception as exc:
+        logger.warning("Native WebView2 window failed: %s", exc)
+        return False
+
+
+def _open_browser_window(url: str) -> tuple[bool, subprocess.Popen | None, Path | None]:
+    """Opt-in legacy fallback: open an Edge/Chrome app window and wait on it."""
+    proc: subprocess.Popen | None = None
+    profile: Path | None = None
+    opened = False
+    try:
+        try:
+            profile = Path(tempfile.mkdtemp(prefix="tiktok-live-recorder-ui-"))
+            _cleanup_old_profiles(profile.parent, profile)
+        except OSError as exc:
+            logger.warning("Could not create browser profile (%s).", exc)
+
+        browser = _edge_path() or _chrome_path()
+        if browser and profile is not None:
+            args = [
+                browser,
+                f"--app={url}",
+                "--window-size=1480,940",
+                f"--user-data-dir={profile}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--autoplay-policy=no-user-gesture-required",
+            ]
+            try:
+                proc = subprocess.Popen(args)
+                opened = True
+            except Exception as exc:
+                logger.warning("Could not open app window (%s); using default browser.", exc)
+                opened = _open_default_browser(url)
+        else:
+            print("[!] Edge/Chrome not found; opening in your default browser.")
+            opened = _open_default_browser(url)
+
+        if not opened:
+            print(f"[!] Could not open a browser window. Open this URL manually: {url}")
+            return False, proc, profile
+
+        try:
+            if proc is not None:
+                proc.wait()
+            else:
+                while True:
+                    time.sleep(1)
+        except KeyboardInterrupt:
+            print("\n[*] Shutting down…")
+        return True, proc, profile
+    except Exception as exc:
+        logger.warning("Browser fallback failed: %s", exc)
+        return False, proc, profile
+
+
 def launch() -> int:
-    """Start state + server, open the window, and block until it closes.
+    """Start state + server, open the native window, and block until it closes.
 
     Returns 0 on normal shutdown. A nonzero ``SystemExit`` is raised when the
     UI cannot be opened, so both ``gui.py`` and the console-script entry point
@@ -131,52 +242,14 @@ def launch() -> int:
     opened = False
 
     try:
-        # A unique profile per launch guarantees a fresh browser process that
-        # stays alive for this window. A shared profile makes Edge/Chrome hand
-        # the URL to an existing instance and exit immediately, which would
-        # stop the server.
-        try:
-            profile = Path(tempfile.mkdtemp(prefix="tiktok-live-recorder-ui-"))
-            _cleanup_old_profiles(profile.parent, profile)
-        except OSError as exc:
-            logger.warning("Could not create browser profile (%s).", exc)
-
-        browser = _edge_path() or _chrome_path()
-        if browser and profile is not None:
-            args = [
-                browser,
-                f"--app={url}",
-                "--window-size=1480,940",
-                f"--user-data-dir={profile}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--autoplay-policy=no-user-gesture-required",
-            ]
-            try:
-                proc = subprocess.Popen(args)
-                opened = True
-            except Exception as exc:
-                logger.warning("Could not open app window (%s); using default browser.", exc)
-                opened = _open_default_browser(url)
-        else:
-            print("[!] Edge/Chrome not found; opening in your default browser.")
-            opened = _open_default_browser(url)
-
+        opened = _open_native_window(url)
+        if not opened and _browser_fallback_enabled():
+            opened, proc, profile = _open_browser_window(url)
         if not opened:
-            # Never sit in an infinite loop with no UI to close.
-            print(f"[!] Could not open a browser window. Open this URL manually: {url}")
+            print("[!] Could not open a native WebView2 window (WebView2 Runtime required).")
+            if not _browser_fallback_enabled():
+                print(f"    Set {BROWSER_FALLBACK_ENV}=1 to allow an Edge/Chrome fallback window.")
             exit_code = 1
-        else:
-            try:
-                if proc is not None:
-                    proc.wait()
-                else:
-                    while True:
-                        time.sleep(1)
-            except KeyboardInterrupt:
-                print("\n[*] Shutting down…")
     finally:
         _shutdown(httpd, proc, profile)
 

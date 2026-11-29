@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/live-recorder-studio-logo.png" alt="Live Recorder Studio" width="140">
+
 # TikTok Live Recorder — Studio
 
 **A local, privacy-first desktop app for previewing and recording TikTok live streams — with a fast, modern web UI that behaves like a native program.**
@@ -33,6 +35,7 @@
   - [Timestamp normalization](#timestamp-normalization)
   - [CDN reconnects](#cdn-reconnects)
   - [Conversion to MP4](#conversion-to-mp4)
+  - [FFmpeg discovery](#ffmpeg-discovery)
   - [Live preview pipeline](#live-preview-pipeline)
 - [Rate-limit saver](#rate-limit-saver)
 - [Hardware encoder detection](#hardware-encoder-detection)
@@ -46,6 +49,7 @@
 - [Troubleshooting](#troubleshooting)
 - [Tests](#tests)
 - [Development](#development)
+- [Building a Windows app](#building-a-windows-app)
 - [Version history](#version-history)
 - [Credits and license](#credits-and-license)
 
@@ -60,7 +64,7 @@
 3. **Records** one or many streams at once, directly from TikTok's CDN.
 4. **Produces clean MP4 files** with a continuous timeline, ready to play, seek, archive, or upload.
 
-The app is a small Python server (`http.server`, standard library only) that serves a polished web UI and opens it in a native **Edge/Chrome app window** (`msedge.exe --app=` / `chrome.exe --app=`). It does **not** use WebView2, Electron, Node, or a cloud service. Everything runs on your machine, and the server only binds to `127.0.0.1`.
+The app is a small Python server (`http.server`, standard library only) that serves a polished web UI and opens it in a **native WebView2 window** (via pywebview) — no browser toolbar, tabs, or Edge/Chrome app window. It does **not** use Electron, Node, or a cloud service. Everything runs on your machine, and the server only binds to `127.0.0.1`.
 
 > **In one sentence:** it turns "I want to watch and save this livestream" into a single click, without freezing videos or hammering TikTok's APIs.
 
@@ -151,12 +155,12 @@ The result is recordings whose **duration matches the footage**, with no frozen 
 ### Windows (recommended)
 
 1. Install [Python 3.11+](https://www.python.org/downloads/) and tick **"Add python.exe to PATH"**.
-2. Install [FFmpeg](https://ffmpeg.org/download.html) and add it to `PATH` (needed for FLV → MP4 conversion).
+2. Install [FFmpeg](https://ffmpeg.org/download.html) (needed for FLV → MP4 conversion). Adding its `bin` folder to `PATH` is optional: the app also auto-discovers bundled and standard install locations (see [FFmpeg discovery](#ffmpeg-discovery)).
 3. Double-click **`run.bat`**.
 
 On the first run, `run.bat` creates a local `.venv` and installs dependencies. Subsequent runs start immediately. It deliberately ignores the Microsoft Store Python stub and checks the actual version.
 
-If FFmpeg is not found, the app still starts — preview works — but it warns that recordings will not be converted to MP4.
+If FFmpeg is not found, the app still starts and preview works, but it warns that recordings will stay as raw `.flv` until FFmpeg is available.
 
 ### Manual / development setup
 
@@ -183,10 +187,10 @@ tiktok-live-recorder
 
 | Requirement | Notes |
 |---|---|
-| Windows 10/11 | The native window is an Edge/Chrome `--app` window |
+| Windows 10/11 | The native window is a WebView2 window (no browser window) |
 | Python 3.11+ | Enforced by `run.bat`; the package metadata requires `>=3.11` |
-| FFmpeg on `PATH` | Used for conversion, thumbnails, metadata probing, `+faststart`, and repair; an absolute path in Settings is honoured too |
-| Edge or Chrome | Provides the app window; any modern browser can also open the local URL manually |
+| FFmpeg | Used for conversion, thumbnails, metadata probing, `+faststart`, and repair; auto-discovered from `PATH`, bundled/standard locations, or `ffmpeg_path` in Settings |
+| WebView2 Runtime | Provides the native app window; preinstalled on most Windows 10/11 installs (and shipped with Edge). An Edge/Chrome fallback can be opted into with `TLR_ALLOW_BROWSER_FALLBACK=1` |
 | Optional: `tikrec` | Third-party signer for restricted streams; can be disabled in Settings |
 
 Python dependencies (from `requirements.txt` / `pyproject.toml`; `requirements.txt` mirrors the package metadata):
@@ -197,9 +201,10 @@ telethon>=1.42.0,<2
 distro>=1.9.0,<2
 curl_cffi>=0.12.0,<0.18
 requests>=2.32.0,<3
+pywebview>=6,<7
 ```
 
-`requests` and `curl_cffi` are core HTTP/transport dependencies; `telethon` is loaded lazily for the optional Telegram upload. `ffmpeg-python` is retained for the legacy recorder core's conversion helper (the web UI builds ffmpeg arguments directly), and `distro` is used by Termux detection in the shared HTTP client; both are intentionally kept for compatibility for now.
+`pywebview` provides the native WebView2 window; `requests` and `curl_cffi` are core HTTP/transport dependencies; `telethon` is loaded lazily for the optional Telegram upload. `ffmpeg-python` is retained for the legacy recorder core's conversion helper (the web UI builds ffmpeg arguments directly), and `distro` is used by Termux detection in the shared HTTP client; both are intentionally kept for compatibility for now.
 
 ---
 
@@ -363,6 +368,17 @@ The raw capture is remuxed with:
 
 If conversion fails, the raw capture is kept under an honest `.flv` name and the failure is logged — an FLV is never served or reported as a completed MP4.
 
+### FFmpeg discovery
+
+Every conversion, thumbnail, probe and repair uses the same shared locator (`src/utils/ffmpeg.py`). It picks a binary in this order:
+
+1. **`ffmpeg_path` in Settings** — used verbatim: a bare name (e.g. `ffmpeg.exe`) is looked up on `PATH`, an explicit path is used as given.
+2. **`ffmpeg` on `PATH`**.
+3. **Bundled or standard locations** — source/app root, current folder, data directory, `%LOCALAPPDATA%\TikTokLiveRecorder`, the local `.venv`, WinGet, scoop, Chocolatey and `Program Files`.
+4. **`imageio-ffmpeg`** — its vendored binary, when that optional package is installed.
+
+Set **Settings → ffmpeg_path** to `ffmpeg.exe` (a PATH name) or to the full path of your `ffmpeg.exe` (paths with spaces work). Leave it at the default `ffmpeg` to use auto-discovery. When no binary is found, the app reports the missing-binary guidance instead of a cryptic `WinError 2`, and keeps the raw `.flv` capture.
+
 ### Live preview pipeline
 
 Browsers cannot play TikTok FLV directly (CORS + no native FLV support), so the server:
@@ -439,7 +455,7 @@ All settings live in the embedded `gui_state.sqlite3` database and are editable 
 | `notify_all_live` | `false` | Alert when any tracked account goes live |
 | `max_concurrent` | `9` | Cap on simultaneous recordings |
 | `bitrate` | `""` | Optional target bitrate; empty means stream copy |
-| `ffmpeg_path` | `ffmpeg` | Path or command for the FFmpeg binary |
+| `ffmpeg_path` | `ffmpeg` | Bare command name or explicit path to the FFmpeg binary; the default enables auto-discovery |
 | `telegram` | `false` | Enable Telegram upload |
 | `preview_quality` | `best` | Preferred preview rendition |
 | `strip_limit` | `9` | Maximum tiles in the live strip / multiview |
@@ -604,7 +620,7 @@ The UI and the Python backend talk over a small JSON API on localhost. Everythin
 
 ```text
 jargon/
-├── gui.py                         # Starts the local server + Edge/Chrome app window
+├── gui.py                         # Starts the local server + native WebView2 window
 ├── run.bat                        # Windows bootstrap (venv + deps + launch)
 ├── pyproject.toml                 # Package metadata and console script
 ├── requirements.txt               # Runtime dependencies (mirrors pyproject.toml)
@@ -623,7 +639,7 @@ jargon/
 │   │       ├── storage.py         # Embedded SQLite state store (thread-safe, atomic)
 │   │       ├── paths.py           # App-data directory / state and cookie paths
 │   │       ├── stream.py          # FLV/HLS same-origin proxying
-│   │       ├── launcher.py        # Edge/Chrome app window + server startup
+│   │       ├── launcher.py        # Native WebView2 window + server startup
 │   │       └── web/
 │   │           ├── index.html     # App shell and all page markup
 │   │           ├── app.js         # UI logic, players, shortcuts
@@ -631,6 +647,7 @@ jargon/
 │   │           └── vendor/        # Bundled hls.js and mpegts.js
 │   ├── utils/
 │   │   ├── encoder.py             # GPU encoder detection and args
+│   │   ├── ffmpeg.py              # Shared ffmpeg/ffprobe discovery + guidance
 │   │   ├── video_management.py    # Legacy FLV->MP4 helper
 │   │   ├── logger_manager.py      # Console + per-process rotating file log
 │   │   ├── notifier.py            # Webhook delivery
@@ -650,9 +667,12 @@ jargon/
 ## Troubleshooting
 
 <details>
-<summary><b>"ffmpeg was not found on PATH"</b></summary>
+<summary><b>"WinError 2" / "ffmpeg was not found"</b></summary>
 
-Preview still works. Install FFmpeg from [ffmpeg.org](https://ffmpeg.org/download.html), add its `bin` folder to `PATH`, and restart the app. You can also set an explicit path in **Settings → ffmpeg_path**.
+`WinError 2` only means Windows could not launch `ffmpeg` by name; preview still works and recordings stay as raw `.flv` until a binary is found. The app checks `ffmpeg_path`, `PATH`, bundled/standard install folders and `imageio-ffmpeg` automatically (see [FFmpeg discovery](#ffmpeg-discovery)). If none has a binary:
+
+- Install FFmpeg from [ffmpeg.org](https://ffmpeg.org/download.html), add its `bin` folder to `PATH`, and restart the app; or
+- Set **Settings → ffmpeg_path** to the full path of `ffmpeg.exe` (paths with spaces are fine).
 
 </details>
 
@@ -762,6 +782,56 @@ Architecture notes:
 - All time-sensitive repairs happen in `FlvTimestampNormalizer`, which is shared by the recorder and the preview proxy.
 
 Contributions should keep new behavior covered by a `unittest` case in `tests/` and avoid adding secrets or local state to version control.
+
+---
+
+## Building a Windows app
+
+A one-folder (`onedir`) Windows build with FFmpeg bundled, so the target PC needs no Python installation.
+
+### Prerequisites
+
+| Requirement | Notes |
+|---|---|
+| Windows 10/11 | The native window is a WebView2 window (no browser window) |
+| Python 3.11+ | PyInstaller 6.22.3 supports Python 3.11 through 3.15 |
+| PyInstaller | Via the `build` extra, or `pip install pyinstaller` |
+| FFmpeg binaries | `ffmpeg.exe` + `ffprobe.exe` for bundling; see [FFmpeg bundling](#ffmpeg-bundling) |
+
+### Build
+
+```powershell
+.venv\Scripts\python.exe -m pip install -e ".[build]"
+scripts\build.bat
+```
+
+`pip install pyinstaller` is an alternative to the first command. The build script runs the unit tests first (set `SKIP_TESTS=1` to skip), builds with `build.spec`, and produces `dist\TikTokLiveRecorder-v7.7.1-win64\` plus a zip of the same name. If a packaged build fails to start silently, rebuild with `TLR_DEBUG_CONSOLE=1` to include a console with the traceback.
+
+> **Important:** this is a one-folder (**onedir**) build — distribute the **whole folder or the zip**, not just the `.exe`. No Python install is needed on the target PC. State and cookies stay in `%LOCALAPPDATA%\TikTokLiveRecorder` as usual. The app opens a native WebView2 window, so the WebView2 Runtime must be available on the target PC (preinstalled on most Windows 10/11 systems). An Edge/Chrome app window is only used if `TLR_ALLOW_BROWSER_FALLBACK=1` is set.
+
+### GitHub release build
+
+`.github/workflows/build.yml` builds the same zip on a `windows-latest` runner and publishes it to the repository's **Releases** tab. Push a tag like `v7.7.1` (the filename version comes from `pyproject.toml`) or run the **Build Windows app** workflow manually from the Actions tab. Manual runs upload the zip as a workflow artifact; tagged runs also create/update the matching GitHub Release with the zip attached. CI downloads a pinned Gyan FFmpeg essentials build and bundles it, so the published zip is self-contained.
+
+### Logo
+
+`assets/live-recorder-studio-logo.svg` is used for the web favicon, the Windows exe, and the native app window. After changing the SVG, regenerate `assets/app.ico` and `assets/live-recorder-studio-logo.png` with `python scripts/make_icon.py` (needs Pillow and an installed Edge/Chrome browser), then rebuild.
+
+### FFmpeg bundling
+
+The build reads `TIKTOK_BUILD_FFMPEG_DIR` — a folder containing `ffmpeg.exe` and `ffprobe.exe`. If unset, it uses a locally installed WinGet FFmpeg when present; set `SKIP_FFMPEG=1` to build without bundled binaries.
+
+Bundled FFmpeg builds are commonly GPL-licensed: the build copies the FFmpeg license into the release folder, and you must comply with its terms. If you prefer not to redistribute FFmpeg, build with `SKIP_FFMPEG=1` and install FFmpeg on the target machine (or set `ffmpeg_path` in Settings) instead.
+
+### Task Manager and SmartScreen
+
+| What you see | Why |
+|---|---|
+| `TikTokLiveRecorder.exe` | The process name in Task Manager |
+| "TikTok Live Recorder — Studio" | The app window title |
+| `msedgewebview2.exe` processes | The native WebView2 control behind the app window |
+
+Unsigned builds may trigger Windows SmartScreen warnings.
 
 ---
 
