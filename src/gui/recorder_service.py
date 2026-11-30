@@ -32,6 +32,8 @@ def _ensure_src_path():
 
 _ensure_src_path()
 
+from utils.no_window import kwargs as _no_window_kwargs  # noqa: E402
+
 
 def _renamed(path: str, extension: str) -> str:
     """Return ``path`` with only its *filename* changed to ``extension``.
@@ -1229,6 +1231,7 @@ class RecordingJob:
                  "-f", "null", "-"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 timeout=900, text=True, errors="replace",
+                **_no_window_kwargs(),
             )
         except Exception:
             # Validation is a safety net; inability to run it must not turn a
@@ -1277,7 +1280,8 @@ class RecordingJob:
                    *video_args, "-movflags", "+faststart", out_mp4]
             try:
                 proc = subprocess.run(
-                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600,
+                    **_no_window_kwargs(),
                 )
             except OSError as exc:
                 # WinError 2 on Windows is also raised as a plain OSError in

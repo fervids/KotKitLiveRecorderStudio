@@ -6,6 +6,7 @@ from pathlib import Path
 import ffmpeg
 
 from utils.ffmpeg import resolve_ffmpeg
+from utils.no_window import kwargs as _no_window_kwargs
 from utils.logger_manager import logger
 
 # A malformed/stalled FLV must never hang the recorder thread forever; mirror
@@ -119,6 +120,7 @@ class VideoManagement:
                 stderr=subprocess.PIPE,
                 check=True,
                 timeout=_FFMPEG_TIMEOUT_S,
+                **_no_window_kwargs(),
             )
 
         except subprocess.TimeoutExpired:

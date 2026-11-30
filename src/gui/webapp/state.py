@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from gui.live_info import LiveInfoFetcher
+from utils.no_window import kwargs as _no_window_kwargs
 from gui.recorder_service import RecordingJob
 from utils.notifier import notify_async
 from utils.encoder import resolve_encoder, encoder_args
@@ -1940,6 +1941,7 @@ class AppState:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 timeout=30,
+                **_no_window_kwargs(),
             )
             data = json.loads(proc.stdout.decode("utf-8", "replace") or "{}")
             stream = (data.get("streams") or [{}])[0]
@@ -2012,6 +2014,7 @@ class AppState:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=120,
+                **_no_window_kwargs(),
             )
             self.log("info", f"Saved metadata and thumbnail for {path.name}.")
             self.broadcast("recordings", {})
@@ -2068,7 +2071,8 @@ class AppState:
                 "-c", "copy", "-movflags", "+faststart", str(tmp),
             ]
             proc = subprocess.run(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800,
+                **_no_window_kwargs(),
             )
             if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 1024:
                 detail = (proc.stderr or b"").decode("utf-8", "replace")[-400:]
@@ -2106,7 +2110,8 @@ class AppState:
             ]
             self.log("info", f"Repairing {path.name} with {encoder} (GPU when available).")
             proc = subprocess.run(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=7200
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=7200,
+                **_no_window_kwargs(),
             )
             if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size < 1024:
                 detail = (proc.stderr or b"").decode("utf-8", "replace")[-500:]

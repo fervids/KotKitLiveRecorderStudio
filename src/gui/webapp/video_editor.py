@@ -36,6 +36,7 @@ from typing import Callable
 
 from utils.encoder import encoder_args, resolve_encoder
 from utils.ffmpeg import resolve_ffmpeg, resolve_ffprobe
+from utils.no_window import kwargs as _no_window_kwargs
 
 LOG = logging.getLogger(__name__)
 
@@ -256,6 +257,7 @@ def probe_video(path: str | Path, ffmpeg_path: str = "ffmpeg") -> dict:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=PROBE_TIMEOUT,
+            **_no_window_kwargs(),
         )
         stdout = proc.stdout
         payload = stdout.decode("utf-8", "replace") if isinstance(stdout, bytes) else str(stdout or "")
@@ -356,6 +358,7 @@ def _finalize(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=THUMB_TIMEOUT,
+            **_no_window_kwargs(),
         )
         if getattr(proc, "returncode", 1) != 0:
             thumb.unlink(missing_ok=True)
@@ -386,6 +389,7 @@ def _run_ffmpeg(cmd: list[str], duration: float, progress: _Progress) -> None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        **_no_window_kwargs(),
     )
     lines: queue.Queue[tuple[str, object]] = queue.Queue()
 

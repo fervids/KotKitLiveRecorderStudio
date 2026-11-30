@@ -6,7 +6,7 @@
 
 *A desktop app for recording TikTok live streams.*
 
-[![Python](https://img.shields.io/badge/PYTHON-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/) [![License](https://img.shields.io/badge/LICENSE-MIT-4cb782?style=flat)](LICENSE) [![Release](https://img.shields.io/badge/RELEASE-v7.7.2-0078D4?style=flat)](https://github.com/fervids/TikTokLiveRecorderStudio/releases) [![Tests](https://img.shields.io/badge/TESTS-524-4cb782?style=flat)](tests/) [![Windows](https://img.shields.io/badge/WINDOWS-10%2F11-0078D4?style=flat&logo=windows&logoColor=white)](https://www.microsoft.com/) [![Local only](https://img.shields.io/badge/NETWORK-localhost%20only-5e6ad2?style=flat)](#privacy-and-your-files)
+[![Python](https://img.shields.io/badge/PYTHON-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/) [![License](https://img.shields.io/badge/LICENSE-MIT-4cb782?style=flat)](LICENSE) [![Release](https://img.shields.io/badge/RELEASE-v7.7.3-0078D4?style=flat)](https://github.com/fervids/TikTokLiveRecorderStudio/releases) [![Tests](https://img.shields.io/badge/TESTS-539-4cb782?style=flat)](tests/) [![Windows](https://img.shields.io/badge/WINDOWS-10%2F11-0078D4?style=flat&logo=windows&logoColor=white)](https://www.microsoft.com/) [![Local only](https://img.shields.io/badge/NETWORK-localhost%20only-5e6ad2?style=flat)](#privacy-and-your-files)
 
 <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20release-2ea043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest release"></a>
 
@@ -334,7 +334,7 @@ Raise the poll interval, keep the rate-limit saver on, and lower the number of c
 This is the short version. The source has the full notes.
 
 - **Run from source:** create a Python 3.11+ venv, install `requirements.txt`, then run `python gui.py`.
-- **Tests:** `.venv\Scripts\python.exe -m unittest discover -s tests -t .` runs all 524 tests, and they all pass.
+- **Tests:** `.venv\Scripts\python.exe -m unittest discover -s tests -t .` runs all 539 tests, and they all pass.
 - **Build:** `scripts\build.bat` produces `dist\TikTokLiveRecorder-vX.Y.Z-win64\`, a matching zip, and a `.zip.sha256` checksum file. It's a one-folder PyInstaller build, so distribute the whole folder.
 - **Sign releases (optional):** add the base64 PFX and its password as the `SIGNING_CERTIFICATE_BASE64` and `SIGNING_CERT_PASSWORD` repository secrets. CI will then Authenticode-sign the executable, which removes the "Unknown publisher" SmartScreen warning. If you have the GitHub CLI installed and signed in, `scripts\set-signing-secrets.ps1` sets the secrets from a local PFX without printing them. Without a certificate, builds stay unsigned, but CI still attaches free Sigstore build-provenance attestations that users can check with `gh attestation verify`.
 - **Publish:** bump the version in `pyproject.toml`, `version_info.txt` and `src/utils/enums.py`, commit, then push the tag `vX.Y.Z`. CI verifies the checksum and attaches both the zip and its checksum to the GitHub release. The in-app updater only installs verified packages. You can also set the `FFMPEG_SHA256` repository variable to pin the FFmpeg bundle CI uses.
@@ -353,7 +353,12 @@ The preview plays the rendition straight from the CDN in WebView2 using HLS/mpeg
 
 ## Version history
 
-### 7.7.2 (current)
+### 7.7.3 (current)
+
+- Fixed the brief console/terminal window that flashed whenever FFmpeg or FFprobe ran; all helper processes now launch without a console in the windowed app.
+- Added a browser-window fallback for machines where the native WebView2 window cannot open.
+
+### 7.7.2
 
 - Added one-click automatic updates from GitHub Releases, with a startup-check toggle and a button to check on demand.
 - Updates now need a published SHA-256 checksum, and every download is verified before it's installed. Releases ship a `.zip.sha256` file.

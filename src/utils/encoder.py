@@ -10,6 +10,7 @@ import subprocess
 from functools import lru_cache
 
 from utils.ffmpeg import resolve_ffmpeg
+from utils.no_window import kwargs as _no_window_kwargs
 
 _CANDIDATES = ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264")
 
@@ -33,6 +34,7 @@ def detect_encoder(ffmpeg_path: str = "ffmpeg") -> str:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=20,
+                **_no_window_kwargs(),
             )
             if proc.returncode == 0:
                 return encoder

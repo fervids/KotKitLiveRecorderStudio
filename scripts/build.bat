@@ -34,7 +34,7 @@ if exist "%VERSION_FILE%" del /q "%VERSION_FILE%" >nul 2>nul
 %PY% -c "import tomllib,pathlib;pathlib.Path(r'%VERSION_FILE%').write_text(tomllib.load(open('pyproject.toml','rb'))['project']['version'])" >nul 2>nul
 if exist "%VERSION_FILE%" set /p APP_VERSION=<"%VERSION_FILE%"
 if exist "%VERSION_FILE%" del /q "%VERSION_FILE%" >nul 2>nul
-if not defined APP_VERSION set "APP_VERSION=7.7.2"
+if not defined APP_VERSION set "APP_VERSION=7.7.3"
 
 rem --- PyInstaller is an optional dependency, not a runtime requirement ---
 %PY% -c "import PyInstaller" >nul 2>nul

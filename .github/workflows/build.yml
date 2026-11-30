@@ -119,10 +119,21 @@ jobs:
           if ($actual -ne $expected.ToLowerInvariant()) {
             throw 'Release checksum does not match the archive; refusing to publish'
           }
+          # Curated, user-friendly notes live in docs/releases/<tag>.md.
+          # Fall back to GitHub's generated notes when a tag has no file.
+          $notesFile = Join-Path (Get-Location) "docs/releases/$tag.md"
+          $hasNotes = Test-Path -LiteralPath $notesFile
           $existing = gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $asset $checksum $attestation --clobber
+            if ($LASTEXITCODE -eq 0 -and $hasNotes) {
+              gh release edit $tag --notes-file $notesFile
+            }
           } else {
-            gh release create $tag $asset $checksum $attestation --generate-notes --title "TikTok Live Recorder $tag"
+            if ($hasNotes) {
+              gh release create $tag $asset $checksum $attestation --notes-file $notesFile --title "TikTok Live Recorder $tag"
+            } else {
+              gh release create $tag $asset $checksum $attestation --generate-notes --title "TikTok Live Recorder $tag"
+            }
           }
           if ($LASTEXITCODE -ne 0) { throw 'GitHub release upload failed' }
