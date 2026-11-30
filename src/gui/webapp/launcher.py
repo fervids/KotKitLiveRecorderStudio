@@ -18,10 +18,16 @@ WINDOW_TITLE = "TikTok Live Recorder — Studio"
 BROWSER_FALLBACK_ENV = "TLR_ALLOW_BROWSER_FALLBACK"
 
 
-def _browser_fallback_enabled() -> bool:
-    """True only when the user explicitly allows an Edge/Chrome window."""
+def _browser_fallback_disabled() -> bool:
+    """True only when the user explicitly opts out of an Edge/Chrome window.
+
+    A downloaded zip can carry Windows Mark-of-the-Web onto DLLs such as
+    pythonnet's Python.Runtime.dll, which stops the native WebView2 window from
+    starting. Falling back automatically keeps the app usable without asking
+    people to unblock files they downloaded from the internet.
+    """
     return os.environ.get(BROWSER_FALLBACK_ENV, "").strip().lower() in {
-        "1", "true", "yes", "on",
+        "0", "false", "no", "off",
     }
 
 
@@ -157,7 +163,7 @@ def _open_native_window(url: str) -> bool:
 
 
 def _open_browser_window(url: str) -> tuple[bool, subprocess.Popen | None, Path | None]:
-    """Opt-in legacy fallback: open an Edge/Chrome app window and wait on it."""
+    """Automatic fallback: open an Edge/Chrome app window and wait on it."""
     proc: subprocess.Popen | None = None
     profile: Path | None = None
     opened = False
@@ -248,12 +254,13 @@ def launch() -> int:
 
     try:
         opened = _open_native_window(url)
-        if not opened and _browser_fallback_enabled():
+        if not opened and not _browser_fallback_disabled():
+            print("[i] Native window unavailable; opening an Edge/Chrome app window instead.")
             opened, proc, profile = _open_browser_window(url)
         if not opened:
-            print("[!] Could not open a native WebView2 window (WebView2 Runtime required).")
-            if not _browser_fallback_enabled():
-                print(f"    Set {BROWSER_FALLBACK_ENV}=1 to allow an Edge/Chrome fallback window.")
+            print("[!] Could not open the Studio window.")
+            print("    Install the WebView2 Runtime, or check Edge/Chrome is installed.")
+            print(f"    Set {BROWSER_FALLBACK_ENV}=0 to disable the automatic fallback.")
             exit_code = 1
     finally:
         _shutdown(httpd, proc, profile)
