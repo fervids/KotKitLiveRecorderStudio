@@ -11,7 +11,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/)
 [![License](https://img.shields.io/badge/License-MIT-4cb782)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-288%20passing-4cb782)](tests/)
+[![Tests](https://img.shields.io/badge/tests-504%20passing-4cb782)](tests/)
 [![Local only](https://img.shields.io/badge/network-localhost%20only-5e6ad2)](#security-and-privacy)
 
 </div>
@@ -624,7 +624,6 @@ jargon/
 ├── run.bat                        # Windows bootstrap (venv + deps + launch)
 ├── pyproject.toml                 # Package metadata and console script
 ├── requirements.txt               # Runtime dependencies (mirrors pyproject.toml)
-├── efficiency.html                # Request-engine efficiency report
 ├── src/
 │   ├── core/
 │   │   ├── tiktok_api.py          # Room resolution, stream URLs, download, batch gate
@@ -657,9 +656,7 @@ jargon/
 │   │   ├── fingerprint.py         # One coherent browser identity + headers
 │   │   └── pacing.py              # Request spacing and jitter
 │   └── upload/telegram.py         # Optional Telegram upload
-├── tests/                         # 288 standard-library unittest cases
-├── gui_state.sqlite3              # Legacy/local state DB (git-ignored)
-└── gui_state.json                 # Legacy state / migration source (git-ignored)
+└── tests/                         # 504 standard-library unittest cases
 ```
 
 ---
@@ -735,7 +732,7 @@ The suite uses only the Python standard library (`unittest`) — no pytest requi
 .venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-**288 tests pass.** Coverage:
+**504 tests pass.** Coverage:
 
 | File | Area |
 |---|---|

@@ -14,8 +14,10 @@ build/
 # Tool caches
 .pytest_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 
-# Local data
+# Local data (runtime state and credentials — never commit these)
 gui_state.json
 gui_state.sqlite3
 gui_state.sqlite3-*
@@ -38,3 +40,5 @@ baseline_tests.txt
 .idea/
 .vscode/
 .DS_Store
+Thumbs.db
+desktop.ini
