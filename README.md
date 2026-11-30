@@ -6,13 +6,28 @@
 
 *A desktop app for recording TikTok live streams.*
 
-[![Python](https://img.shields.io/badge/PYTHON-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/) [![License](https://img.shields.io/badge/LICENSE-MIT-4cb782?style=flat)](LICENSE) [![Release](https://img.shields.io/badge/RELEASE-v7.7.5-0078D4?style=flat)](https://github.com/fervids/TikTokLiveRecorderStudio/releases) [![Tests](https://img.shields.io/badge/TESTS-543-4cb782?style=flat)](tests/) [![Windows](https://img.shields.io/badge/WINDOWS-10%2F11-0078D4?style=flat&logo=windows&logoColor=white)](https://www.microsoft.com/) [![Local only](https://img.shields.io/badge/NETWORK-localhost%20only-5e6ad2?style=flat)](#privacy-and-your-files)
+[![Python](https://img.shields.io/badge/PYTHON-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/) [![License](https://img.shields.io/badge/LICENSE-MIT-4cb782?style=flat)](LICENSE) [![Release](https://img.shields.io/badge/RELEASE-v7.7.6-0078D4?style=flat)](https://github.com/fervids/TikTokLiveRecorderStudio/releases) [![Tests](https://img.shields.io/badge/TESTS-522-4cb782?style=flat)](tests/) [![Windows](https://img.shields.io/badge/WINDOWS-10%2F11-0078D4?style=flat&logo=windows&logoColor=white)](https://www.microsoft.com/) [![Local only](https://img.shields.io/badge/NETWORK-localhost%20only-5e6ad2?style=flat)](#privacy-and-your-files)
 
 <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20release-2ea043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest release"></a>
 
-**It runs on your own PC. No cloud, no Electron, no browser toolbar.**
+**It all runs on your own PC. No cloud, no Electron, no browser toolbar.**
 
 </div>
+
+### Build status
+
+<table>
+<tr>
+<td align="center" width="50%">
+  <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/WINDOWS-PRODUCTION%20READY-2ea043?style=for-the-badge&logo=windows&logoColor=white" alt="Windows: Production ready"></a><br>
+  <sub>🪟 Portable app · Windows 10/11 · update notifications</sub>
+</td>
+<td align="center" width="50%">
+  <img src="https://img.shields.io/badge/ANDROID-UNDERWAY-f2c94c?style=for-the-badge&logo=android&logoColor=white" alt="Android: Underway"><br>
+  <sub>🤖 An Android build is in progress. Watch this repo to follow along.</sub>
+</td>
+</tr>
+</table>
 
 ---
 
@@ -27,7 +42,7 @@
 - [Playback and trimming](#playback-and-trimming)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Settings worth knowing](#settings-worth-knowing)
-- [Automatic updates](#automatic-updates)
+- [Update notifications](#update-notifications)
 - [Privacy and your files](#privacy-and-your-files)
 - [Troubleshooting](#troubleshooting)
 - [For developers](#for-developers)
@@ -38,17 +53,17 @@
 
 ## What it does
 
-TikTok Live Recorder Studio keeps an eye on a list of creators, lets you watch their streams in a portrait-style player, and saves the recordings as MP4 files you can play, seek, trim and archive.
+Add the creators you care about, and the app checks whether they're live. When one is, you can watch the stream in a portrait-style player and save it as an ordinary MP4 file. Afterwards you can play it back, scrub through it, trim it, or just keep it.
 
-- **Watch before you record.** The low-latency preview lets you check a stream first.
-- **Record several streams at once**, up to a limit you set.
-- **Get MP4s that play properly.** Reconnects and timestamp jumps get fixed while recording, so files don't freeze or claim to run for hours.
-- **Trim clips** inside the app. The original recording is never touched.
-- **Keep track of stats** like viewers, sessions and recording time.
-- **Stay private.** Everything runs on your PC, and the app's server only listens on `127.0.0.1`.
-- **Update from inside the app.** Published releases can be downloaded and installed with one click.
+- **Look before you record.** The preview has low latency, so you can see what's happening before you commit.
+- **Record more than one stream at a time**, up to whatever limit you pick.
+- **Get files that actually play.** Reconnects and timestamp jumps are fixed while recording, so you don't end up with a frozen video that claims to be six hours long.
+- **Trim clips without worry.** Your original recording is never touched.
+- **See your numbers.** Viewers, sessions and recording time are all tracked.
+- **Keep it private.** Everything stays on your PC, and the app's server only listens on `127.0.0.1`.
+- **Update alerts.** Get a "New update" notice with a direct link to the latest release page.
 
-There's no signup and no cloud service. The app opens in its own native window, not in a browser tab.
+You don't need an account, and nothing runs in the cloud. The app opens in its own window instead of a browser tab.
 
 ---
 
@@ -58,7 +73,7 @@ There's no signup and no cloud service. The app opens in its own native window, 
 <p align="center"><sub>Studio: live preview, watchlist and recording controls</sub></p>
 
 <p align="center"><img src="assets/screenshots/02-accounts.png" alt="Accounts page" width="720"></p>
-<p align="center"><sub>Accounts: track creators, add tags, and choose who records automatically</sub></p>
+<p align="center"><sub>Accounts: track creators, add tags, and pick who records automatically</sub></p>
 
 <p align="center"><img src="assets/screenshots/03-recordings.png" alt="Recordings page" width="720"></p>
 <p align="center"><sub>Recordings: play, trim, optimize, repair and export finished MP4s</sub></p>
@@ -76,17 +91,17 @@ There's no signup and no cloud service. The app opens in its own native window, 
 ### Windows 10/11 (recommended)
 
 1. Click the green **Download Latest release** button above and grab `TikTokLiveRecorder-vX.Y.Z-win64.zip` from GitHub Releases.
-2. Extract the zip wherever you like, for example `C:\Tools\TikTokLiveRecorder`. You don't need to install Python.
-3. Double-click **`TikTokLiveRecorder.exe`** to start the app.
-4. Keep the whole folder together, because the `.exe` needs the `_internal` folder next to it. To uninstall, delete the folder.
+2. Unzip it anywhere you like, for example `C:\Tools\TikTokLiveRecorder`. You don't need to install Python.
+3. Double-click **`TikTokLiveRecorder.exe`** and you're in.
+4. Leave the folder as it is. The `.exe` needs the `_internal` folder sitting next to it. To uninstall, just delete the folder.
 
 > [!WARNING]
-> Only download from the official **GitHub Releases** page linked above. Don't
-> trust mirrors, ads, or "Download" buttons on other sites. Lookalike pages are
-> a common way to spread malware. Read [Verifying downloads](#verifying-downloads)
-> before you run the file.
+> Only download from the official **GitHub Releases** page linked above. Skip
+> mirrors, ads, and "Download" buttons on other sites, because lookalike pages
+> are a common way to spread malware. Take a minute to read
+> [Verifying downloads](#verifying-downloads) before you run the file.
 
-**You'll need:** Windows 10/11 and the WebView2 Runtime. Most Windows systems already have it, and it ships with Edge. Release zips include FFmpeg for conversion, so adding its `bin` folder to `path` is optional. If your build doesn't include it, install [FFmpeg](https://ffmpeg.org/download.html) or set the path to the executable under **Settings → ffmpeg_path**. Paths with spaces are fine.
+**What you need:** Windows 10/11 and the WebView2 Runtime. Most Windows systems already have it, since it comes with Edge. Release zips include FFmpeg for conversion, so adding its `bin` folder to `PATH` is optional. If your build doesn't have it, install [FFmpeg](https://ffmpeg.org/download.html) or point the app at it under **Settings → ffmpeg_path**. Paths with spaces are fine.
 
 ### Optional: run from source
 
@@ -98,18 +113,18 @@ python -m venv .venv
 .venv\Scripts\python.exe gui.py
 ```
 
-This needs Python 3.11 or newer and starts the same desktop app. A source checkout can check for updates, but automatic installation only works in the packaged Windows build.
+You'll need Python 3.11 or newer. It starts the same desktop app. A source checkout can check for updates too — the banner links to the release page.
 
 ---
 
 ## Verifying downloads
 
-Fake download buttons and mirror sites are a common way to hand out malware. These checks take a few seconds and confirm that the file you're about to run is the one we published.
+Fake download buttons and mirror sites are a common way to hand out malware. The checks below take a few seconds and confirm that the file you're about to run is the one that was actually published.
 
-1. **Check the source.** The URL in your browser should be
+1. **Check where you are.** The URL in your browser should be
    `github.com/fervids/TikTokLiveRecorderStudio/releases`. If you got here from
-   a search ad, a forum link, or a site calling itself an official mirror, go to
-   the repository directly instead.
+   a search ad, a forum link, or a site that calls itself an official mirror,
+   go to the repository directly instead.
 2. **Check the SHA-256 hash.** Every release zip comes with a `.sha256` file that
    has the same name plus that extension. In PowerShell, from the folder that
    holds both files:
@@ -120,12 +135,12 @@ Fake download buttons and mirror sites are a common way to hand out malware. The
    Get-Content "$zip.sha256"
    ```
 
-   The two values must match exactly. If they don't, the file was changed or
+   The two values have to match exactly. If they don't, the file was changed or
    corrupted. Delete it and download it again from the official release page.
-3. **Verify the signed build provenance.** This is free and needs no certificate.
-   Every release is attested by GitHub Actions with a Sigstore signature, which
-   shows which repository, commit and workflow produced the zip. Install the
-   [GitHub CLI](https://cli.github.com/) and run:
+3. **Verify the signed build provenance.** This one's free and needs no
+   certificate. Every release is attested by GitHub Actions with a Sigstore
+   signature, which shows which repository, commit and workflow produced the
+   zip. Install the [GitHub CLI](https://cli.github.com/) and run:
 
    ```powershell
    gh attestation verify TikTokLiveRecorder-vX.Y.Z-win64.zip --repo fervids/TikTokLiveRecorderStudio
@@ -136,35 +151,33 @@ Fake download buttons and mirror sites are a common way to hand out malware. The
    `release-attestation.sigstore.json`. If verification fails, don't run the file.
 4. **Check the publisher, if you have an Authenticode-signed build.**
    Right-click the `.exe` and open **Properties → Digital Signatures**. Signed
-   builds show `TikTok Live Recorder` as the signer with a valid signature. An
-   invalid or unexpected signature means you should stop. Unsigned builds don't
-   have this tab, so the provenance check above is your substitute.
-5. **Read the SmartScreen warning carefully.** An unsigned executable triggers
+   builds show `TikTok Live Recorder` as the signer with a valid signature. If
+   the signature is invalid or the name is unexpected, stop. Unsigned builds
+   don't have this tab, so the provenance check above is your substitute.
+5. **Take the SmartScreen warning seriously.** An unsigned executable triggers
    **"Windows protected your PC: Unknown publisher"**. That only means the file
    has no code signature. It isn't proof of malware, but it isn't proof of
-   safety either. Getting rid of it takes a paid code-signing certificate, and
-   this project doesn't ship one. Don't click **Run anyway** unless the URL, the
+   safety either. Making it go away takes a paid code-signing certificate, and
+   this project doesn't have one. Don't click **Run anyway** unless the URL, the
    checksum and the attestation all check out. If you can't verify the file,
    delete it and [run from source](#optional-run-from-source) instead.
 
-Automatic updates follow the same rules. The app only fetches HTTPS assets from
-the official GitHub release, requires a published `.sha256` checksum, and hashes
-the download as it arrives. If the checksum is missing, names a different asset,
-or doesn't match, the app won't stage or install anything. A release without a
-checksum is never installed automatically.
+The in-app update check only reads GitHub's public release info over HTTPS. It
+never downloads or installs anything by itself — the notice just opens the
+release page in your browser so you can verify and install it yourself.
 
 ---
 
 ## Your first recording
 
 1. **Start the app.** Studio opens with an empty player and a "Live now" strip.
-2. **Add a creator.** Type `@username` or paste a TikTok profile or live URL into the box at the top, then press Enter. Short links work too.
-3. **Click the creator's tile** (or **Check live**). If they're live, the preview starts on its own.
-4. **Click Record.** The Activity page shows progress as it happens.
-5. **Click Stop** when you're done. The file gets converted to MP4, gets a thumbnail, and shows up under **Recordings**.
-6. Open **Settings** to change where files are saved, turn on automatic recording, or adjust quality.
+2. **Add a creator.** Type `@username`, or paste a TikTok profile or live URL, into the box at the top and press Enter. Short links work too.
+3. **Click the creator's tile** (or **Check live**). If they're live, the preview starts by itself.
+4. **Click Record.** The Activity page shows what's happening as it happens.
+5. **Click Stop** when you've got what you need. The file is converted to MP4, gets a thumbnail, and appears under **Recordings**.
+6. Open **Settings** to change where files are saved, turn on automatic recording, or adjust the quality.
 
-> To add a lot of creators at once, paste one per line (or one URL per line) and use **Add account**. You can also manage them on the **Accounts** page, where you can add notes, tags and a priority.
+> Adding a lot of creators? Paste one per line (or one URL per line) and use **Add account**. You can also manage them on the **Accounts** page, where you can add notes, tags and a priority.
 
 ---
 
@@ -184,20 +197,20 @@ checksum is never installed automatically.
 
 ## Playback and trimming
 
-The built-in player has a filmstrip timeline with hover previews, and it steps frame by frame at the recording's real frame rate. Scroll to zoom (100–800%), double-click to toggle 200%, and drag to pan.
+The built-in player has a filmstrip timeline with hover previews, and it steps frame by frame at the recording's real frame rate. Scroll to zoom (100–800%), double-click to jump to 200% and back, and drag to pan around.
 
 To cut a clip, open **Recordings** (`Alt+4`) and choose **Edit**:
 
-- Drag the in and out handles, or play to a point and use **Mark in** / **Mark out**. The range has to be at least 0.1 seconds.
-- **Precise** re-encodes for frame-accurate cuts. **Fast** copies the stream and snaps to the nearest keyframe.
+- Drag the in and out handles, or play to a spot and use **Mark in** / **Mark out**. The range has to be at least 0.1 seconds.
+- **Precise** re-encodes, which gives you frame-accurate cuts. **Fast** copies the stream instead and snaps to the nearest keyframe.
 - The new clip is saved next to your recordings as `<name>_trim.mp4`. Your original file is never changed.
 
-A few other recording tools:
+A few other tools live on the same page:
 
 - **Optimize** makes an MP4 seekable right away.
 - **Repair** fixes old frozen files with timestamp jumps.
 - **Retention** deletes recordings older than a number of days you choose.
-- **Export CSV** creates an inventory of your recordings.
+- **Export CSV** gives you an inventory of your recordings.
 
 ---
 
@@ -220,7 +233,7 @@ A few other recording tools:
 
 ## Settings worth knowing
 
-You can change everything on the **Settings** page. These are the options you're most likely to care about:
+Everything is on the **Settings** page. These are the options most people end up touching:
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -228,43 +241,42 @@ You can change everything on the **Settings** page. These are the options you're
 | Poll interval | 90 s | How often creators are checked for going live |
 | Auto-record | Off | Records automatically when a tracked account goes live |
 | Max concurrent | 9 | How many streams can record at once |
-| Quality / encoder | Best / Auto | Preview rendition and video encoder (GPU is detected automatically) |
+| Quality / encoder | Best / Auto | Preview rendition and video encoder (your GPU is detected automatically) |
 | Min free disk space | 5 GB | Stops recording before the disk fills up |
 | Retention | Off | Deletes recordings older than N days |
 | Notifications | On for go-live/finish/error | Desktop alerts, with optional sound and a Discord-compatible webhook |
 | Theme | Dark | Dark or light |
-| Check for updates on startup | On | Alerts you when a newer version is published |
+| Check for updates on startup | On | Lets you know when a newer version is out |
 
-The **Settings → Backup** button exports your settings as a JSON file. Treat that file as sensitive, since it can contain proxy or webhook URLs.
+**Settings → Backup** exports your settings as a JSON file. Be careful with it, since it can contain proxy or webhook URLs.
 
 ---
 
-## Automatic updates
+## Update notifications
 
-Installed Windows builds check GitHub Releases once at startup. When a new version is out, a banner appears at the top of the app:
+The app checks GitHub Releases once at startup. If a newer version exists, a banner appears at the top:
 
-- **Update now** downloads the release, installs it after the app closes, and reopens the app for you.
+> **New update: vX.Y.Z** — [Open release]
+
+- **Open release** takes you straight to the newest release page in your browser. Download and install from there — the app never changes its own files.
 - **Later** hides the banner until the next launch.
-- **Check for updates** in Settings runs a check whenever you want. The checkbox next to it turns startup checks off.
-
-Updates never replace files while the app is running, and a recording in progress blocks installation until it finishes. Every update package needs a matching SHA-256 checksum on the release. If verification fails, nothing is extracted or installed. If you're running from source, the banner links to the release page instead.
+- **Check for updates** in Settings runs a check on demand; the checkbox next to it turns startup checks off.
 
 ---
 
 ## Privacy and your files
 
-Everything happens on your PC. The local server only listens on `127.0.0.1`, and closing the window stops it. Nothing gets uploaded unless you set it up yourself (webhook, Telegram).
+Everything happens on your PC. The local server only listens on `127.0.0.1`, and closing the window shuts it down. Nothing is uploaded unless you set it up yourself (a webhook or Telegram, for example).
 
-Your data lives here:
+Here's where your data lives:
 
 | Location | Contents |
 |---|---|
 | `%LOCALAPPDATA%\TikTokLiveRecorder\gui_state.sqlite3` | Accounts, settings and session history |
 | `%LOCALAPPDATA%\TikTokLiveRecorder\cookies*.json` | Optional cookie profiles for restricted streams |
-| `%LOCALAPPDATA%\TikTokLiveRecorder\updates\` | Downloaded update packages |
 | `Videos\TikTokRecorder\` | Recordings, thumbnails and sidecars |
 
-Cookie profiles contain login secrets, so keep them private and never share them. The app never displays their values, and state backups leave cookie values out on purpose.
+Cookie profiles contain login secrets, so keep them to yourself. The app never shows their values, and backups leave them out on purpose.
 
 ---
 
@@ -273,50 +285,50 @@ Cookie profiles contain login secrets, so keep them private and never share them
 <details>
 <summary><b>"WinError 2" / "ffmpeg was not found"</b></summary>
 
-Preview still works, but recordings stay as raw `.flv` files until FFmpeg is available. Install FFmpeg and add its `bin` folder to your `PATH`, or set the full path to `ffmpeg.exe` under **Settings → ffmpeg_path**. Then restart the app.
+Preview still works, but recordings stay as raw `.flv` files until FFmpeg is available. Install FFmpeg and add its `bin` folder to your `PATH`, or put the full path to `ffmpeg.exe` under **Settings → ffmpeg_path**. Then restart the app.
 
 </details>
 
 <details>
 <summary><b>The app window won't open</b></summary>
 
-The native window needs the WebView2 Runtime. Most Windows 10/11 systems already have it. If yours doesn't, install it from Microsoft. If the native window still cannot open, the app automatically opens an Edge/Chrome app window instead; set `TLR_ALLOW_BROWSER_FALLBACK=0` to opt out.
+The native window needs the WebView2 Runtime. Most Windows 10/11 systems have it already. If yours doesn't, install it from Microsoft. If the native window still can't open, the app falls back to an Edge/Chrome app window on its own. If you'd rather it didn't, set `TLR_ALLOW_BROWSER_FALLBACK=0`.
 
-If the app appears to do nothing after extracting a downloaded zip, Windows may have marked the extracted DLLs as blocked. This usually shows up as `Failed to resolve Python.Runtime.Loader.Initialize` in the log. After verifying the zip with the steps in [Verifying downloads](#verifying-downloads), you can remove the block:
+If the app seems to do nothing after you extract a downloaded zip, Windows may have blocked the extracted DLLs. You'll usually see `Failed to resolve Python.Runtime.Loader.Initialize` in the log when that happens. Once you've verified the zip using [Verifying downloads](#verifying-downloads), you can lift the block like this:
 
 ```powershell
 Get-ChildItem "C:\Path\To\TikTokLiveRecorder-vX.Y.Z-win64" -Recurse -File | Unblock-File
 ```
 
-The automatic browser fallback means this unblocking step is optional.
+Thanks to the browser fallback, this step is optional.
 
 </details>
 
 <details>
 <summary><b>A recording froze or ran for hours</b></summary>
 
-That's the old timestamp-jump problem. Open **Recordings → Repair** on the file to re-encode it onto a continuous timeline. New recordings are fixed as they come in, so it shouldn't happen again.
+That's the old timestamp-jump bug. Open **Recordings → Repair** on the file to re-encode it onto a continuous timeline. New recordings are fixed as they come in, so it shouldn't happen again.
 
 </details>
 
 <details>
 <summary><b>A recording is shorter than the stream</b></summary>
 
-Look at **Activity** for reconnects or timestamp jumps. Dead time from a disconnect gets removed, so the video can be shorter than the actual stream. Footage that was sent during a hard disconnect can't be recovered.
+Check **Activity** for reconnects or timestamp jumps. Dead time from a disconnect is cut out, so the video can come out shorter than the real stream. Anything sent during a hard disconnect can't be recovered.
 
 </details>
 
 <details>
 <summary><b>Live preview freezes</b></summary>
 
-Switch the quality (FLV ↔ HLS) and check **Activity** for network errors. If the CDN connection stalls, the player reconnects after about 2.5 seconds.
+Try switching the quality (FLV ↔ HLS) and look at **Activity** for network errors. If the CDN connection stalls, the player reconnects after about 2.5 seconds.
 
 </details>
 
 <details>
 <summary><b>"Captcha required" / country blocked / private stream</b></summary>
 
-Try a VPN, a room ID, or a cookie profile from an account that can see the stream. Add cookies on the **Cookies** page. The Activity log tells you the specific reason.
+Try a VPN, a room ID, or a cookie profile from an account that can see the stream. You can add cookies on the **Cookies** page. The Activity log will tell you the exact reason.
 
 </details>
 
@@ -331,19 +343,19 @@ Raise the poll interval, keep the rate-limit saver on, and lower the number of c
 
 ## For developers
 
-This is the short version. The source has the full notes.
+Here's the short version. The source has the details.
 
 - **Run from source:** create a Python 3.11+ venv, install `requirements.txt`, then run `python gui.py`.
-- **Tests:** `.venv\Scripts\python.exe -m unittest discover -s tests -t .` runs all 543 tests, and they all pass.
+- **Tests:** `.venv\Scripts\python.exe -m unittest discover -s tests -t .` runs all 522 tests, and they all pass.
 - **Build:** `scripts\build.bat` produces `dist\TikTokLiveRecorder-vX.Y.Z-win64\`, a matching zip, and a `.zip.sha256` checksum file. It's a one-folder PyInstaller build, so distribute the whole folder.
-- **Sign releases (optional):** add the base64 PFX and its password as the `SIGNING_CERTIFICATE_BASE64` and `SIGNING_CERT_PASSWORD` repository secrets. CI will then Authenticode-sign the executable, which removes the "Unknown publisher" SmartScreen warning. If you have the GitHub CLI installed and signed in, `scripts\set-signing-secrets.ps1` sets the secrets from a local PFX without printing them. Without a certificate, builds stay unsigned, but CI still attaches free Sigstore build-provenance attestations that users can check with `gh attestation verify`.
-- **Publish:** bump the version in `pyproject.toml`, `version_info.txt` and `src/utils/enums.py`, commit, then push the tag `vX.Y.Z`. CI verifies the checksum and attaches both the zip and its checksum to the GitHub release. The in-app updater only installs verified packages. You can also set the `FFMPEG_SHA256` repository variable to pin the FFmpeg bundle CI uses.
+- **Sign releases (optional):** add the base64 PFX and its password as the `SIGNING_CERTIFICATE_BASE64` and `SIGNING_CERT_PASSWORD` repository secrets. CI will then Authenticode-sign the executable, which gets rid of the "Unknown publisher" SmartScreen warning. If you have the GitHub CLI installed and signed in, `scripts\set-signing-secrets.ps1` sets the secrets from a local PFX without printing them. Without a certificate, builds stay unsigned, but CI still attaches free Sigstore build-provenance attestations that people can check with `gh attestation verify`.
+- **Publish:** bump the version in `pyproject.toml`, `version_info.txt` and `src/utils/enums.py`, commit, then push the tag `vX.Y.Z`. CI verifies the checksum and attaches both the zip and its checksum to the GitHub release. The in-app checker only links people to that page. You can also set the `FFMPEG_SHA256` repository variable to pin the FFmpeg bundle that CI uses.
 - **Code map:** `src/gui/webapp/` holds the loopback-only API (`server.py`), state (`state.py`/`storage.py`), paths (`paths.py`), the updater (`updater.py`) and the web UI (`web/`). The video trim core is `video_editor.py`.
 - **Dependencies:** `curl_cffi` and `requests` for HTTP, `pywebview` for the native WebView2 window, `telethon` for optional Telegram upload, and `ffmpeg-python` for legacy conversion helpers.
 
 ### FFmpeg discovery
 
-The recorder looks for a usable FFmpeg in this order: `ffmpeg_path` in settings, `ffmpeg` on `path`, then a bundled or standard installation (including `imageio-ffmpeg` if it's present). An explicit setting always wins, which helps when you have several copies installed. Release zips include a bundled copy, so you don't need a system-wide install.
+The recorder looks for a usable FFmpeg in this order: `ffmpeg_path` in settings, `ffmpeg` on `PATH`, then a bundled or standard installation (including `imageio-ffmpeg` if it's there). An explicit setting always wins, which is handy when you have several copies installed. Release zips come with a bundled copy, so you don't need a system-wide install.
 
 ### Live preview pipeline
 
@@ -353,18 +365,22 @@ The preview plays the rendition straight from the CDN in WebView2 using HLS/mpeg
 
 ## Version history
 
-### 7.7.5 (current)
+### 7.7.6 (current)
 
-- Added a branded "Starting Studio…" screen and a server-readiness check, so the app no longer shows a "127.0.0.1 refused to connect" page on a slow first launch.
+- Simplified update checks to a "New update: vX.Y.Z" notice with an **Open release** link. The app no longer downloads, verifies or installs updates by itself.
+
+### 7.7.5
+
+- Added a branded "Starting Studio…" screen and a server-readiness check. On a slow first launch, the app no longer shows a "127.0.0.1 refused to connect" page.
 
 ### 7.7.4
 
-- Fixed automatic updates: GitHub now serves release assets from a different CDN host, which the updater rejected during checksum verification. Updates install again.
+- Fixed automatic updates. GitHub now serves release assets from a different CDN host, and the updater was rejecting it during checksum verification. Updates install again.
 
 ### 7.7.3
 
-- Fixed the brief console/terminal window that flashed whenever FFmpeg or FFprobe ran; all helper processes now launch without a console in the windowed app.
-- Added a browser-window fallback for machines where the native WebView2 window cannot open.
+- Fixed the console window that flashed briefly whenever FFmpeg or FFprobe ran. All helper processes now start without a console in the windowed app.
+- Added a browser-window fallback for machines where the native WebView2 window can't open.
 
 ### 7.7.2
 

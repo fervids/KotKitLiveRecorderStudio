@@ -159,55 +159,22 @@ function toast(msg, kind = "info") {
 
 /* --------------------------------------------------------------- updates */
 let updateDismissed = false;
-let updatePollTimer = 0;
 
 function applyUpdateStatus(update) {
   if (!update) return;
   state.update = update;
   const banner = $("#updateBanner");
   if (!banner) return;
-  const show = !!update.available && !updateDismissed
-    && !["up_to_date", "unavailable"].includes(update.state);
-  if (!show) {
+  if (!update.available || updateDismissed) {
     banner.hidden = true;
     return;
   }
   banner.hidden = false;
-  banner.classList.toggle("is-error", update.state === "error" && !!update.error);
-  const title = $("#updateTitle");
-  const detail = $("#updateDetail");
-  const installBtn = $("#updateInstallBtn");
-  const dismissBtn = $("#updateDismissBtn");
-  const version = update.latest || update.tag || "";
-  const busy = ["downloading", "staging", "ready", "restarting"].includes(update.state);
-
-  if (update.state === "restarting") {
-    title.textContent = "Restarting to finish the update…";
-    detail.textContent = "The app will reopen automatically in a few seconds.";
-  } else if (busy) {
-    title.textContent = `Installing v${version}…`;
-    detail.textContent = update.state === "ready"
-      ? "Update downloaded. Restarting now…"
-      : `Downloading update… ${update.progress || 0}%`;
-  } else if (update.state === "error" && update.error) {
-    title.textContent = "Update could not be completed";
-    detail.textContent = update.error;
-  } else {
-    title.textContent = `Update available — v${version}`;
-    detail.textContent = update.can_install
-      ? "One click downloads, installs and restarts the app."
-      : `Open ${update.url} to download it manually.`;
-  }
-  installBtn.disabled = busy;
-  installBtn.textContent = update.state === "error" ? "Retry" : "Update now";
-  dismissBtn.hidden = busy;
-
-  // The backend broadcasts state transitions, not every download tick, so
-  // poll lightly while a download is in flight to keep the percentage live.
-  clearTimeout(updatePollTimer);
-  if (busy && update.state !== "restarting") {
-    updatePollTimer = setTimeout(refreshUpdateStatus, 1200);
-  }
+  banner.classList.remove("is-error");
+  $("#updateTitle").textContent = `New update: v${update.latest || update.tag || ""}`;
+  $("#updateDetail").textContent = "A newer version is available on GitHub.";
+  $("#updateOpenBtn").href = update.url
+    || "https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest";
 }
 
 async function refreshUpdateStatus() {
@@ -217,18 +184,6 @@ async function refreshUpdateStatus() {
 async function checkForUpdates() {
   try {
     applyUpdateStatus((await api("/api/update/check", { method: "POST" })).update);
-  } catch (e) { toast(e.message, "error"); }
-}
-
-async function installUpdate() {
-  if (state.update && !state.update.can_install) {
-    try { window.open(state.update.url, "_blank", "noopener"); } catch (_) {}
-    return;
-  }
-  try {
-    updateDismissed = false;
-    applyUpdateStatus((await api("/api/update/install", { method: "POST" })).update);
-    toast("Downloading the update in the background…", "info");
   } catch (e) { toast(e.message, "error"); }
 }
 
@@ -3127,10 +3082,7 @@ function handleEvent(msg) {
     case "update_available":
       updateDismissed = false;
       applyUpdateStatus(msg.update);
-      toast(`Update v${msg.update?.latest || msg.update?.tag || ""} is available.`, "success");
-      break;
-    case "update_ready":
-      applyUpdateStatus(msg.update);
+      toast(`New update: v${msg.update?.latest || msg.update?.tag || ""}`, "success");
       break;
     case "log": {
       const log = msg.log;
@@ -3154,7 +3106,7 @@ async function bootstrap() {
     state.recordings = data.recordings || [];
     state.storageBytes = data.storage_bytes;
     state.logs = data.logs || [];
-    $("#version").textContent = data.version || "7.7.5";
+    $("#version").textContent = data.version || "7.7.6";
     applyUpdateStatus(data.update);
     fillSettings();
     renderAll();
@@ -3747,10 +3699,8 @@ $("#resetSettings").addEventListener("click", async () => {
   await saveSettings("Settings reset to defaults");
 });
 $("#checkUpdateBtn").addEventListener("click", checkForUpdates);
-$("#updateInstallBtn").addEventListener("click", installUpdate);
 $("#updateDismissBtn").addEventListener("click", () => {
   updateDismissed = true;
-  clearTimeout(updatePollTimer);
   $("#updateBanner").hidden = true;
 });
 document.addEventListener("keydown", (e) => {
