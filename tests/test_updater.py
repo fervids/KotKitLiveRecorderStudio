@@ -157,6 +157,12 @@ class ChecksumTests(unittest.TestCase):
     def test_only_github_hosts_are_allowed(self):
         self.assertTrue(UpdateManager._allowed_url(RELEASE_URL))
         self.assertTrue(UpdateManager._allowed_url(CHECKSUM_URL))
+        # GitHub currently redirects release assets to this CDN host.
+        self.assertTrue(
+            UpdateManager._allowed_url(
+                "https://release-assets.githubusercontent.com/asset.zip"
+            )
+        )
         self.assertFalse(UpdateManager._allowed_url("http://github.com/pkg.zip"))
         self.assertFalse(UpdateManager._allowed_url("https://evil.example/pkg.zip"))
 

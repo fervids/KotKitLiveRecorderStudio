@@ -80,7 +80,14 @@ MAX_ASSET_BYTES = 300 * 1024 * 1024
 MAX_CHECKSUM_BYTES = 8 * 1024
 CHECK_COOLDOWN_S = 60
 
-_ALLOWED_HOSTS = {"github.com", "objects.githubusercontent.com"}
+# GitHub release assets redirect to one of their own CDN hosts. Both names
+# occur in the wild (the newer releases use release-assets.githubusercontent.com).
+_ALLOWED_HOSTS = {
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+}
 _INACTIVE_STATES = {"idle", "up_to_date", "unavailable", "error", "available"}
 
 
