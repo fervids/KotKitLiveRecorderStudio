@@ -46,7 +46,7 @@
 </head>
 <body>
   <div class="boot" role="status" aria-live="polite">
-    <div class="logo"><img src="/favicon.svg" alt="" /></div>
+    <div class="logo"><img src="favicon.svg" alt="" /></div>
     <h1 id="title">Starting Studio…</h1>
     <p id="status">Preparing local services</p>
     <div class="bar"><i></i></div>
@@ -59,18 +59,39 @@
   const status = document.getElementById("status");
   const title = document.getElementById("title");
 
+  // The launcher opens this page from file:// so it is available before the
+  // local API exists. The API base is passed as ?api=... by the launcher;
+  // when the page is served by the API itself, relative URLs are used instead.
+  const params = new URLSearchParams(location.search);
+  const api = (params.get("api") || "").replace(/\/+$/, "");
+  const fromFile = location.protocol === "file:";
+
+  function healthUrl() {
+    return (api || "") + "/api/health?t=" + Date.now();
+  }
+
+  function studioUrl() {
+    return api ? api + "/" : "/";
+  }
+
   function openStudio() {
     // Keep the screen visible briefly so it never looks like a blank flash.
     const remaining = Math.max(0, 650 - (Date.now() - started));
     title.textContent = "Ready — opening Studio…";
     status.textContent = "Local server is up";
-    setTimeout(function () { location.replace("/"); }, remaining);
+    setTimeout(function () { location.replace(studioUrl()); }, remaining);
   }
 
   async function poll() {
     try {
-      const response = await fetch("/api/health", { cache: "no-store" });
-      if (response.ok) { openStudio(); return; }
+      // no-cors lets the file:// boot page call the loopback API without
+      // needing CORS headers. A rejected fetch means nothing is listening
+      // yet, so keep showing our own screen instead of a browser error page.
+      const response = await fetch(healthUrl(), {
+        cache: "no-store",
+        mode: fromFile ? "no-cors" : "cors"
+      });
+      if (fromFile || response.ok) { openStudio(); return; }
     } catch (_) { /* server still warming up */ }
     setTimeout(poll, 250);
   }

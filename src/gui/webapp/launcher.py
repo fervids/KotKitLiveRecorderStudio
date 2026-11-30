@@ -10,6 +10,7 @@ import time
 import urllib.request
 import webbrowser
 from pathlib import Path
+from urllib.parse import quote
 
 from gui.webapp.server import VERSION, serve_background
 from gui.webapp.updater import UPDATER
@@ -37,6 +38,19 @@ def _wait_for_server(base_url: str, timeout: float = 20.0) -> bool:
             pass
         time.sleep(0.15)
     return False
+
+
+def _boot_url(api_url: str) -> str:
+    """Build a local ``file://`` startup page that polls before navigating.
+
+    A failed top-level navigation makes Chromium render its own
+    ``ERR_CONNECTION_REFUSED`` page, which has no retry and no way back into the
+    app. Loading a local page instead keeps our own startup screen visible
+    until the loopback API answers *from the browser process itself*, closing
+    the gap left by the Python-side readiness probe in :func:`_wait_for_server`.
+    """
+    boot_page = Path(__file__).resolve().parent / "web" / "loading.html"
+    return boot_page.as_uri() + "?api=" + quote(api_url.rstrip("/"), safe="")
 
 
 def _browser_fallback_disabled() -> bool:
@@ -275,8 +289,10 @@ def launch() -> int:
     if STATE.settings.get("update_check_enabled", True):
         UPDATER.start_check(VERSION)
 
-    # The loading page waits for the API, then redirects to the full Studio.
-    start_url = url + "loading"
+    # Boot from a local file so a slow/raced server can never show Chromium's
+    # own "127.0.0.1 refused to connect" page. The page polls the API and only
+    # navigates to the Studio once it really answers in the browser process.
+    start_url = _boot_url(url)
     exit_code = 0
     profile: Path | None = None
     proc = None
