@@ -1,18 +1,14 @@
 <div align="center">
 
-<img src="assets/live-recorder-studio-logo.png" alt="Live Recorder Studio" width="140">
+<img src="assets/live-recorder-studio-logo.png" alt="Live Recorder Studio" width="120">
 
 # TikTok Live Recorder — Studio
 
-**A local, privacy-first desktop app for previewing and recording TikTok live streams — with a fast, modern web UI that behaves like a native program.**
+*TikTok Live Recorder is a tool for recording TikTok live streams.*
 
-`v7.7.1` · Windows 10/11 · Python 3.11+ · MIT License
+[![Python](https://img.shields.io/badge/PYTHON-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/) [![License](https://img.shields.io/badge/LICENSE-MIT-4cb782?style=flat)](LICENSE) [![Release](https://img.shields.io/badge/RELEASE-v7.7.1-0078D4?style=flat)](https://github.com/fervids/TikTokLiveRecorderStudio/releases) [![Tests](https://img.shields.io/badge/TESTS-504-4cb782?style=flat)](tests/) [![Windows](https://img.shields.io/badge/WINDOWS-10%2F11-0078D4?style=flat&logo=windows&logoColor=white)](https://www.microsoft.com/) [![Local only](https://img.shields.io/badge/NETWORK-localhost%20only-5e6ad2?style=flat)](#security-and-privacy)
 
-[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/Platform-Windows-0078D4?logo=windows&logoColor=white)](https://www.microsoft.com/)
-[![License](https://img.shields.io/badge/License-MIT-4cb782)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-504%20passing-4cb782)](tests/)
-[![Local only](https://img.shields.io/badge/network-localhost%20only-5e6ad2)](#security-and-privacy)
+**A local, privacy-first desktop app — no cloud, no Electron, no browser toolbar.**
 
 </div>
 
