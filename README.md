@@ -14,20 +14,13 @@
 
 </div>
 
-### Build status
+<h3 align="center">Build status</h3>
 
-<table>
-<tr>
-<td align="center" width="50%">
-  <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/WINDOWS-PRODUCTION%20READY-2ea043?style=for-the-badge&logo=windows&logoColor=white" alt="Windows: Production ready"></a><br>
-  <sub>🪟 Portable app · Windows 10/11 · update notifications</sub>
-</td>
-<td align="center" width="50%">
-  <img src="https://img.shields.io/badge/ANDROID-UNDERWAY-f2c94c?style=for-the-badge&logo=android&logoColor=white" alt="Android: Underway"><br>
-  <sub>🤖 An Android build is in progress. Watch this repo to follow along.</sub>
-</td>
-</tr>
-</table>
+<p align="center">
+  <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/WINDOWS-PRODUCTION%20READY-2ea043?style=for-the-badge&logo=windows&logoColor=white" alt="Windows: Production ready"></a>
+  <img src="https://img.shields.io/badge/ANDROID-UNDERWAY-f2c94c?style=for-the-badge&logo=android&logoColor=white" alt="Android: Underway">
+</p>
+<p align="center"><sub>🪟 Windows build is production ready · 🤖 Android build is underway</sub></p>
 
 ---
 
