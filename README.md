@@ -20,6 +20,7 @@
 
 - [What you can do](#what-you-can-do)
 - [Download and install](#download-and-install)
+- [Verifying downloads](#verifying-downloads)
 - [Your first recording](#your-first-recording)
 - [A tour of the app](#a-tour-of-the-app)
 - [Playback and trimming](#playback-and-trimming)
@@ -59,9 +60,13 @@ No signup, no cloud service, no browser full of tabs: it opens in its own native
 3. Double-click **`TikTokLiveRecorder.exe`** to start the app.
 4. Keep the whole folder together — the `.exe` needs the `_internal` folder beside it. To uninstall, just delete the folder.
 
-Unsigned builds may show a Windows SmartScreen warning. If you trust the source, choose **More info → Run anyway**.
+> [!WARNING]
+> Only download from the official **GitHub Releases** page linked above. Do not
+> trust mirrors, ads, or "Download" buttons on other sites — lookalike pages are
+> a common way to distribute malware. See [Verifying downloads](#verifying-downloads)
+> before running the file.
 
-**Needs:** Windows 10/11 and the WebView2 Runtime (preinstalled on most Windows systems and shipped with Edge). Release zips include FFmpeg for conversion. If your build doesn't include it, install [FFmpeg](https://ffmpeg.org/download.html) or set its path under **Settings → ffmpeg_path**.
+**Needs:** Windows 10/11 and the WebView2 Runtime (preinstalled on most Windows systems and shipped with Edge). Release zips include FFmpeg for conversion, so adding its `bin` folder to `path` is optional. If your build doesn't include it, install [FFmpeg](https://ffmpeg.org/download.html) or set the executable path under **Settings → ffmpeg_path** (paths with spaces are fine).
 
 ### Optional: run from source
 
@@ -74,6 +79,59 @@ python -m venv .venv
 ```
 
 That uses Python 3.11+ and starts the same desktop app. A source checkout can check for updates, but automatic installation is only available in the packaged Windows build.
+
+---
+
+## Verifying downloads
+
+Fake "download" buttons and mirror sites are a common way to distribute malware.
+A few checks take seconds and make sure the file you run is the one we published:
+
+1. **Check the source.** The URL in your browser must be
+   `github.com/fervids/TikTokLiveRecorderStudio/releases`. If you arrived from a
+   search ad, a forum link, or a site that calls itself an official mirror, go to
+   the repository directly instead.
+2. **Check the SHA-256 hash.** Every release zip ships a `.sha256` file with the
+   same name plus that extension. In PowerShell, from the folder with both files:
+
+   ```powershell
+   $zip = "TikTokLiveRecorder-vX.Y.Z-win64.zip"
+   (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+   Get-Content "$zip.sha256"
+   ```
+
+   The two values must match exactly. A mismatch means the file was changed or
+   corrupted — delete it and download again from the official release page.
+3. **Verify the signed build provenance (free, no certificate needed).** Every
+   release is attested by GitHub Actions with a Sigstore signature that proves
+   which repository, commit and workflow produced the zip. Install the
+   [GitHub CLI](https://cli.github.com/) and run:
+
+   ```powershell
+   gh attestation verify TikTokLiveRecorder-vX.Y.Z-win64.zip --repo fervids/TikTokLiveRecorderStudio
+   ```
+
+   The result must say the attestation was verified and show this repository.
+   A raw copy of the signed bundle is also attached to the release as
+   `release-attestation.sigstore.json`. If verification fails, do not run the file.
+4. **Check the publisher, when an Authenticode-signed build is available.**
+   Right-click the `.exe` → **Properties → Digital Signatures**. Signed builds
+   show `TikTok Live Recorder` as the signer and a valid signature. An *invalid*
+   or unexpected signature is a reason to stop. Unsigned builds have no such tab;
+   the signed-provenance check above is the substitute.
+5. **Read the SmartScreen warning carefully.** An unsigned executable shows
+   **"Windows protected your PC — Unknown publisher"**. That warning means the
+   file has no code signature; it is not proof of malware, but it is not proof of
+   safety either. Removing it requires a paid code-signing certificate, which this
+   project does not ship. Do **not** click **Run anyway** unless the URL, the
+   checksum, and the attestation all check out above. If you cannot verify the
+   file, delete it and [run from source](#optional-run-from-source) instead.
+
+Automatic updates follow the same rules: the app fetches only HTTPS assets from
+the official GitHub release, requires a published `.sha256` checksum, hashes the
+download as it arrives, and refuses to stage or install anything if the checksum
+is missing, names a different asset, or does not match. A release without a
+checksum is never installed automatically.
 
 ---
 
@@ -164,7 +222,7 @@ Installed Windows builds check GitHub Releases once at startup. When a new versi
 - **Later** hides the banner until the next launch.
 - **Check for updates** in Settings runs a check on demand; the checkbox beside it turns startup checks off.
 
-Updates never replace files while the app is running, and a recording in progress blocks installation until it finishes. If you're running from source, the banner links to the release page instead.
+Updates never replace files while the app is running, and a recording in progress blocks installation until it finishes. Every update package must have a matching SHA-256 checksum on the release; if verification fails, nothing is extracted or installed. If you're running from source, the banner links to the release page instead.
 
 ---
 
@@ -188,7 +246,7 @@ Cookie profiles contain authentication secrets: keep them private and never shar
 ## Troubleshooting
 
 <details>
-<summary><b>"WinError 2" / ffmpeg not found</b></summary>
+<summary><b>"WinError 2" / "ffmpeg was not found"</b></summary>
 
 Preview still works, but recordings stay as raw `.flv` until FFmpeg is available. Install FFmpeg and add its `bin` folder to `PATH`, or set the full path to `ffmpeg.exe` under **Settings → ffmpeg_path**, then restart the app.
 
@@ -244,10 +302,26 @@ Short version — full implementation notes live in the source:
 
 - **Run from source:** create a Python 3.11+ venv, install `requirements.txt`, then `python gui.py`.
 - **Tests:** `.venv\Scripts\python.exe -m unittest discover -s tests -t .` — 524 tests, all passing.
-- **Build:** `scripts\build.bat` produces `dist\TikTokLiveRecorder-vX.Y.Z-win64\` and a matching zip (one-folder PyInstaller build; distribute the whole folder).
-- **Publish:** bump `pyproject.toml`, `version_info.txt` and `src/utils/enums.py`, commit, then push tag `vX.Y.Z`. CI attaches the zip to the GitHub release, which users receive through the in-app updater.
+- **Build:** `scripts\build.bat` produces `dist\TikTokLiveRecorder-vX.Y.Z-win64\`, a matching zip, and a `.zip.sha256` checksum file (one-folder PyInstaller build; distribute the whole folder).
+- **Sign releases (optional):** add base64 PFX and password as the `SIGNING_CERTIFICATE_BASE64` / `SIGNING_CERT_PASSWORD` repository secrets. CI then Authenticode-signs the executable, which removes the "Unknown publisher" SmartScreen warning. With GitHub CLI installed and authenticated, `scripts\set-signing-secrets.ps1` sets them from a local PFX without printing the secrets. Without a certificate, builds stay unsigned — but CI still attaches free Sigstore build-provenance attestations, which users can verify with `gh attestation verify`.
+- **Publish:** bump `pyproject.toml`, `version_info.txt` and `src/utils/enums.py`, commit, then push tag `vX.Y.Z`. CI verifies the checksum, attaches both the zip and its checksum to the GitHub release, and the in-app updater installs only verified packages. Optionally set the `FFMPEG_SHA256` repository variable to pin the FFmpeg bundle used by CI.
 - **Code map:** `src/gui/webapp/` holds the loopback-only API (`server.py`), state (`state.py`/`storage.py`), paths (`paths.py`), updater (`updater.py`) and web UI (`web/`). The video trim core is `video_editor.py`.
 - **Dependencies:** `curl_cffi` and `requests` for HTTP, `pywebview` for the native WebView2 window, `telethon` for optional Telegram upload, `ffmpeg-python` for legacy conversion helpers.
+
+### FFmpeg discovery
+
+The recorder looks for a usable FFmpeg in this order: `ffmpeg_path` in settings,
+`ffmpeg` on `path`, then a bundled or standard installation (including
+`imageio-ffmpeg` when present). An explicit setting always wins, which is useful
+when several copies are installed. Release zips contain a bundled copy, so a
+system-wide install is not required.
+
+### Live preview pipeline
+
+Preview plays the rendition straight from the CDN in WebView2 with HLS/mpegts.js;
+recording writes the stream to disk and normalizes timestamps before FFmpeg
+converts it to MP4. A missing encoder only affects conversion — preview keeps
+working.
 
 ---
 
@@ -256,6 +330,9 @@ Short version — full implementation notes live in the source:
 ### 7.7.2 — current
 
 - Added one-click automatic updates from GitHub Releases, with a startup check toggle and on-demand check button.
+- Updates now require a published SHA-256 checksum and verify every download before installing; releases ship a `.zip.sha256` file.
+- CI attaches free Sigstore build-provenance attestations; Authenticode signing is available when a certificate is configured.
+- Replaced the "Run anyway" advice with explicit download-verification guidance.
 
 ### 7.7.1
 

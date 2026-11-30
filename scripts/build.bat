@@ -69,6 +69,30 @@ if not exist "dist\TikTokLiveRecorder\TikTokLiveRecorder.exe" (
   goto :fail
 )
 
+rem --- optional Authenticode signing (set SIGNING_CERTIFICATE + SIGNING_CERT_PASSWORD) ---
+rem A signed exe is what removes the "Unknown publisher" SmartScreen warning and
+rem lets users confirm the publisher in the file's Properties dialog. Unsigned
+rem builds are still produced, but they cannot prove who published them.
+if not defined SIGNING_CERTIFICATE goto :sign_done
+if not exist "%SIGNING_CERTIFICATE%" goto :sign_missing
+where signtool >nul 2>nul
+if errorlevel 1 goto :sign_no_tool
+echo [i] Signing TikTokLiveRecorder.exe with the configured certificate...
+signtool sign /f "%SIGNING_CERTIFICATE%" /p "%SIGNING_CERT_PASSWORD%" /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\TikTokLiveRecorder\TikTokLiveRecorder.exe"
+if errorlevel 1 goto :sign_failed
+echo [i] Executable signed and timestamped.
+goto :sign_done
+:sign_missing
+echo [!] SIGNING_CERTIFICATE was set but the file was not found: %SIGNING_CERTIFICATE%
+goto :fail
+:sign_no_tool
+echo [!] signtool.exe was not found on PATH; cannot sign the executable.
+goto :fail
+:sign_failed
+echo [!] Authenticode signing failed; refusing to publish an unverified build.
+goto :fail
+:sign_done
+
 rem --- stage the release folder ---
 echo [3/3] Staging the release folder...
 set "STAGE=dist\TikTokLiveRecorder-v%APP_VERSION%-win64"
@@ -108,10 +132,21 @@ if errorlevel 1 (
   goto :fail
 )
 
+rem --- publish the SHA-256 checksum the in-app updater requires ---
+rem Format matches `sha256sum`: "<64 hex chars>  <archive file name>".
+echo [i] Writing SHA-256 checksum for the release archive...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$zip = '%STAGE%.zip'; $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant(); $line = $hash + '  ' + (Split-Path -Leaf $zip); Set-Content -LiteralPath ($zip + '.sha256') -Value $line -Encoding ascii -NoNewline"
+if errorlevel 1 goto :fail
+if not exist "%STAGE%.zip.sha256" (
+  echo [!] Failed to create the release checksum file.
+  goto :fail
+)
+
 echo.
 echo [OK] Build complete.
 echo      Folder: %STAGE%\
 echo      Archive: %STAGE%.zip
+echo      Checksum: %STAGE%.zip.sha256
 echo If ffmpeg.exe was not bundled, recording conversion needs an external
 echo ffmpeg on PATH or configured in Settings; preview still works.
 exit /b 0

@@ -3,22 +3,29 @@
 The app is shipped as a portable PyInstaller *onedir* folder. Releases publish a
 single ``TikTokLiveRecorder-vX.Y.Z-win64.zip`` asset, so an update is just:
 
-1. ask ``/releases/latest`` for the newest tag and asset,
-2. stream the zip into the per-user app-data folder,
-3. extract it into a staging directory after validating every entry,
+1. ask ``/releases/latest`` for the newest tag, zip and matching ``.sha256``
+   checksum asset,
+2. stream the zip into the per-user app-data folder while hashing it,
+3. refuse to stage anything unless the digest matches the published checksum,
+   every archive entry passes a containment check, and the host is allow-listed,
 4. hand off to a detached Windows batch helper that waits for this process to
    exit, copies the staged files over the installed folder and relaunches it.
 
 Nothing is written into the installed folder while the app is running, and the
-update source is always HTTPS with the asset host verified. Source checkouts can
-check for updates but cannot replace themselves, so ``can_install`` is false
-outside a frozen build.
+update source is always HTTPS with the asset host verified. A release without a
+checksum file is never installable: an unsigned, unverifiable package is exactly
+how a fake "update" can deliver malware. Source checkouts can check for updates
+but cannot replace themselves, so ``can_install`` is false outside a frozen
+build.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -41,8 +48,24 @@ API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 EXE_NAME = "TikTokLiveRecorder.exe"
 ASSET_RE = re.compile(r"^TikTokLiveRecorder-v\d+\.\d+\.\d+-win64\.zip$", re.I)
+CHECKSUM_ASSET_RE = re.compile(
+    r"^TikTokLiveRecorder-v\d+\.\d+\.\d+-win64\.zip\.sha256$", re.I
+)
 PACKAGE_RE = re.compile(r"^TikTokLiveRecorder-v\d+\.\d+\.\d+-win64$", re.I)
 VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+DIGEST_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
+# Only these entries may appear at the root of a release archive. Everything
+# else must live under the versioned package folder or ``_internal``.
+SAFE_TOP_LEVEL = frozenset({
+    "_internal",
+    EXE_NAME,
+    "LICENSE",
+    "FFMPEG-LICENSE.txt",
+    "FFMPG-LICENSE",
+    "README.md",
+    "live-recorder-studio-logo.png",
+    "live-recorder-studio-logo.svg",
+})
 
 UPDATE_DIR = APP_DATA_DIR / "updates"
 STAGING_DIR = UPDATE_DIR / "staging"
@@ -54,6 +77,7 @@ CHECK_TIMEOUT = (5, 12)
 DOWNLOAD_TIMEOUT = (10, 60)
 CHUNK_BYTES = 64 * 1024
 MAX_ASSET_BYTES = 300 * 1024 * 1024
+MAX_CHECKSUM_BYTES = 8 * 1024
 CHECK_COOLDOWN_S = 60
 
 _ALLOWED_HOSTS = {"github.com", "objects.githubusercontent.com"}
@@ -86,6 +110,8 @@ class UpdateManager:
         self._last_check = 0.0
         self._package: Path | None = None
         self._restarting = False
+        self._private_url = ""
+        self._private_checksum_url = ""
 
     # -------------------------------------------------------------- status
     @staticmethod
@@ -150,6 +176,57 @@ class UpdateManager:
         except Exception:
             return False
 
+    @staticmethod
+    def _allowed_url(url: str) -> bool:
+        """Only HTTPS downloads from GitHub's own hosts are ever requested."""
+        parsed = urlparse(str(url or ""))
+        return parsed.scheme == "https" and parsed.hostname in _ALLOWED_HOSTS
+
+    @classmethod
+    def _find_asset(cls, data: dict, pattern: re.Pattern) -> dict | None:
+        """Pick the single HTTPS release asset matching ``pattern``."""
+        for item in data.get("assets") or []:
+            if (
+                isinstance(item, dict)
+                and pattern.match(str(item.get("name") or ""))
+                and cls._allowed_url(item.get("browser_download_url"))
+            ):
+                return item
+        return None
+
+    @staticmethod
+    def parse_checksum(text: str, asset_name: str) -> str:
+        """Parse a ``sha256sum``-style line and return the expected digest.
+
+        Both ``<hash>  <name>`` (what the build produces) and a bare hash are
+        accepted. The name must match the package we are about to install so a
+        checksum file for a different asset can never authorize this download.
+        """
+        fields = text.strip().split()
+        if not fields:
+            raise ValueError("Checksum file is empty")
+        digest = fields[0]
+        name = asset_name if len(fields) == 1 else fields[-1].lstrip("*")
+        if not DIGEST_RE.fullmatch(digest):
+            raise ValueError("Checksum file does not contain a SHA-256 digest")
+        if name != asset_name:
+            raise ValueError("Checksum file names a different release asset")
+        return digest.lower()
+
+    @staticmethod
+    def _download_checksum(url: str, asset_name: str) -> str:
+        """Fetch and validate the published checksum for ``asset_name``."""
+        if not UpdateManager._allowed_url(url):
+            raise ValueError("Checksum URL is not an allowed HTTPS host")
+        with requests.get(url, timeout=CHECK_TIMEOUT) as response:
+            response.raise_for_status()
+            if urlparse(response.url).hostname not in _ALLOWED_HOSTS:
+                raise ValueError("Checksum came from an unexpected host")
+            raw = response.content
+        if not raw or len(raw) > MAX_CHECKSUM_BYTES:
+            raise ValueError("Checksum file has an unexpected size")
+        return UpdateManager.parse_checksum(raw.decode("ascii"), asset_name)
+
     # --------------------------------------------------------------- check
     def check(self, current=None, force=False) -> dict:
         """Query GitHub once (optionally throttled) and return the new status."""
@@ -181,15 +258,8 @@ class UpdateManager:
             if latest is None:
                 raise ValueError("Release tag is not a version number")
 
-            asset = next(
-                (
-                    item for item in (data.get("assets") or [])
-                    if isinstance(item, dict)
-                    and ASSET_RE.match(str(item.get("name") or ""))
-                    and str(item.get("browser_download_url") or "").startswith("https://")
-                ),
-                None,
-            )
+            asset = self._find_asset(data, ASSET_RE)
+            checksum_asset = self._find_asset(data, CHECKSUM_ASSET_RE)
             newest = is_newer_version(tag, current)
             base = {
                 "latest": ".".join(str(n) for n in latest),
@@ -200,11 +270,17 @@ class UpdateManager:
                 "asset": str(asset.get("name") or "") if asset else "",
                 "size": int(asset.get("size") or 0) if asset else 0,
                 "download_url": str(asset.get("browser_download_url") or "") if asset else "",
+                "checksum_url": (
+                    str(checksum_asset.get("browser_download_url") or "")
+                    if checksum_asset else ""
+                ),
                 "version": current,
             }
-            # ``download_url`` is kept private: the UI only needs the release page.
+            # Direct asset URLs are kept private: the UI only needs the release
+            # page, and nothing unauthenticated should be handed to the browser.
             with self._lock:
                 self._private_url = base.pop("download_url")
+                self._private_checksum_url = base.pop("checksum_url")
             self._save_last_check()
 
             if not newest:
@@ -215,6 +291,18 @@ class UpdateManager:
                     state="unavailable",
                     available=True,
                     error="No Windows package was attached to the release.",
+                    **base,
+                )
+                return self.status()
+            if not checksum_asset:
+                self._set(
+                    state="unavailable",
+                    available=False,
+                    error=(
+                        "The release has no published SHA-256 checksum, so it "
+                        "cannot be installed safely. Download it manually only "
+                        "from the official release page."
+                    ),
                     **base,
                 )
                 return self.status()
@@ -248,8 +336,15 @@ class UpdateManager:
                 state="error",
                 error="Automatic updates work in the installed Windows app only.",
             )
-        if not self._status["available"] or not self._status["asset"]:
-            return self._set(state="error", error="No update is ready to install.")
+        if (
+            not self._status["available"]
+            or not self._status["asset"]
+            or not self._private_checksum_url
+        ):
+            return self._set(
+                state="error",
+                error="No verified update is ready to install.",
+            )
         if self._recordings_active():
             return self._set(
                 state="available",
@@ -262,15 +357,24 @@ class UpdateManager:
 
     def _install_worker(self, current=None) -> None:
         url = getattr(self, "_private_url", "")
+        checksum_url = getattr(self, "_private_checksum_url", "")
+        asset_name = str(self._status.get("asset") or "")
         try:
-            if not url or urlparse(url).scheme != "https":
-                raise ValueError("The release asset URL is not HTTPS")
+            if (
+                not self._allowed_url(url)
+                or not self._allowed_url(checksum_url)
+                or not asset_name
+            ):
+                raise ValueError("Release metadata is incomplete or not HTTPS")
             ensure_app_data_dir()
             UPDATE_DIR.mkdir(parents=True, exist_ok=True)
 
             self._set(state="downloading", progress=0, error="")
+            expected_digest = self._download_checksum(checksum_url, asset_name)
+
             expected = int(self._status.get("size") or 0)
             written = 0
+            digest = hashlib.sha256()
             with requests.get(url, stream=True, timeout=DOWNLOAD_TIMEOUT) as response:
                 response.raise_for_status()
                 if urlparse(response.url).hostname not in _ALLOWED_HOSTS:
@@ -282,11 +386,14 @@ class UpdateManager:
                         written += len(chunk)
                         if written > MAX_ASSET_BYTES:
                             raise ValueError("Update package is too large")
+                        digest.update(chunk)
                         handle.write(chunk)
             if written == 0:
                 raise ValueError("Update package is empty")
-            if expected and written < expected // 2:
-                raise ValueError("Update package is truncated")
+            if expected and written != expected:
+                raise ValueError("Update package size does not match the release")
+            if not hmac.compare_digest(digest.hexdigest(), expected_digest):
+                raise ValueError("Update package failed SHA-256 verification")
 
             self._set(state="staging", progress=92)
             package = self._stage(PART_PATH)
@@ -299,7 +406,13 @@ class UpdateManager:
             threading.Timer(3.0, self.request_restart).start()
         except Exception as exc:
             logger.warning("Update installation failed: %s", exc)
-            self._set(state="error", error="Download or installation failed. Try again.")
+            # Never leave an unverified archive behind where a later run or a
+            # local process could pick it up as trusted.
+            PART_PATH.unlink(missing_ok=True)
+            self._set(
+                state="error",
+                error="Download failed verification. Nothing was installed.",
+            )
 
     @staticmethod
     def _stage(archive: Path) -> Path:
@@ -312,11 +425,20 @@ class UpdateManager:
                 name = info.filename
                 parts = name.replace("\\", "/").split("/")
                 if (
-                    name.startswith(("/", "\\"))
+                    not name
+                    or name.startswith(("/", "\\"))
                     or re.match(r"^[A-Za-z]:", name)
                     or ".." in parts
+                    or "\x00" in name
                 ):
                     raise ValueError("Unsafe path in update archive")
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise ValueError("Update archive contains a symbolic link")
+                top = parts[0]
+                if top not in SAFE_TOP_LEVEL and not PACKAGE_RE.match(top):
+                    raise ValueError("Unexpected entry in update archive")
+                if len(parts) > 1 and top != "_internal" and not PACKAGE_RE.match(top):
+                    raise ValueError("Unexpected nested entry in update archive")
             bundle.extractall(STAGING_DIR)
 
         roots = [

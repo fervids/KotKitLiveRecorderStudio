@@ -18,7 +18,13 @@ RELEASE_URL = (
 )
 
 
-def _release_payload(with_asset=True):
+ZIP_NAME = "TikTokLiveRecorder-v7.7.2-win64.zip"
+CHECKSUM_NAME = ZIP_NAME + ".sha256"
+CHECKSUM_URL = RELEASE_URL + ".sha256"
+DIGEST = "a" * 64
+
+
+def _release_payload(with_asset=True, with_checksum=True):
     payload = {
         "tag_name": "v7.7.2",
         "html_url": "https://github.com/fervids/TikTokLiveRecorderStudio/releases/tag/v7.7.2",
@@ -28,9 +34,15 @@ def _release_payload(with_asset=True):
     }
     if with_asset:
         payload["assets"].append({
-            "name": "TikTokLiveRecorder-v7.7.2-win64.zip",
+            "name": ZIP_NAME,
             "size": 4096,
             "browser_download_url": RELEASE_URL,
+        })
+    if with_checksum:
+        payload["assets"].append({
+            "name": CHECKSUM_NAME,
+            "size": 130,
+            "browser_download_url": CHECKSUM_URL,
         })
     return payload
 
@@ -86,9 +98,11 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(status["state"], "available")
         self.assertTrue(status["available"])
         self.assertEqual(status["latest"], "7.7.2")
-        self.assertEqual(status["asset"], "TikTokLiveRecorder-v7.7.2-win64.zip")
+        self.assertEqual(status["asset"], ZIP_NAME)
         self.assertEqual(self.manager._private_url, RELEASE_URL)
+        self.assertEqual(self.manager._private_checksum_url, CHECKSUM_URL)
         self.assertNotIn("download_url", status)
+        self.assertNotIn("checksum_url", status)
 
     def test_up_to_date(self):
         payload = _release_payload()
@@ -107,6 +121,23 @@ class CheckerTests(unittest.TestCase):
         self.assertTrue(status["available"])
         self.assertEqual(status["asset"], "")
 
+    def test_release_without_checksum_cannot_be_installed(self):
+        payload = _release_payload(with_checksum=False)
+        with patch.object(updater_mod.requests, "get", return_value=_Response(payload)):
+            status = self.manager.check("7.7.1", force=True)
+        self.assertEqual(status["state"], "unavailable")
+        self.assertFalse(status["available"])
+        self.assertIn("checksum", status["error"])
+        self.assertFalse(self.manager._private_checksum_url)
+
+    def test_rejects_asset_hosted_outside_github(self):
+        payload = _release_payload()
+        payload["assets"][0]["browser_download_url"] = "https://evil.example/package.zip"
+        with patch.object(updater_mod.requests, "get", return_value=_Response(payload)):
+            status = self.manager.check("7.7.1", force=True)
+        self.assertEqual(status["state"], "unavailable")
+        self.assertEqual(status["asset"], "")
+
     def test_invalid_tag_is_reported_as_error(self):
         payload = _release_payload()
         payload["tag_name"] = "nightly"
@@ -120,6 +151,140 @@ class CheckerTests(unittest.TestCase):
             self.manager.check("7.7.1", force=True)
             self.manager.check("7.7.1", force=False)
         get.assert_called_once()
+
+
+class ChecksumTests(unittest.TestCase):
+    def test_only_github_hosts_are_allowed(self):
+        self.assertTrue(UpdateManager._allowed_url(RELEASE_URL))
+        self.assertTrue(UpdateManager._allowed_url(CHECKSUM_URL))
+        self.assertFalse(UpdateManager._allowed_url("http://github.com/pkg.zip"))
+        self.assertFalse(UpdateManager._allowed_url("https://evil.example/pkg.zip"))
+
+    def test_parses_sha256sum_line(self):
+        parsed = UpdateManager.parse_checksum(f"{DIGEST}  {ZIP_NAME}\n", ZIP_NAME)
+        self.assertEqual(parsed, DIGEST)
+
+    def test_parses_bare_digest(self):
+        self.assertEqual(UpdateManager.parse_checksum(DIGEST, ZIP_NAME), DIGEST)
+
+    def test_rejects_invalid_digest(self):
+        with self.assertRaises(ValueError):
+            UpdateManager.parse_checksum("not-a-hash  " + ZIP_NAME, ZIP_NAME)
+
+    def test_rejects_checksum_for_another_asset(self):
+        with self.assertRaises(ValueError):
+            UpdateManager.parse_checksum(
+                DIGEST + "  TikTokLiveRecorder-v9.9.9-win64.zip", ZIP_NAME
+            )
+
+    def test_rejects_empty_checksum(self):
+        with self.assertRaises(ValueError):
+            UpdateManager.parse_checksum("   \n", ZIP_NAME)
+
+
+class InstallVerificationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.part = root / "release.zip.part"
+        self.staging = root / "staging"
+        self.patches = [
+            patch.object(updater_mod, "UPDATE_DIR", root / "updates"),
+            patch.object(updater_mod, "PART_PATH", self.part),
+            patch.object(updater_mod, "STAGING_DIR", self.staging),
+            patch.object(updater_mod.threading, "Timer"),
+            patch.object(UpdateManager, "_broadcast"),
+            patch.object(UpdateManager, "_save_last_check"),
+        ]
+        for item in self.patches:
+            item.start()
+        self.addCleanup(self._stop_patches)
+        self.manager = UpdateManager()
+
+    def _stop_patches(self):
+        for item in reversed(self.patches):
+            item.stop()
+
+    def _manager_with_release(self, payload_bytes=b"zip bytes"):
+        import hashlib
+
+        digest = hashlib.sha256(payload_bytes).hexdigest()
+        with self.manager._lock:
+            self.manager._status.update({
+                "state": "available",
+                "available": True,
+                "asset": ZIP_NAME,
+                "size": len(payload_bytes),
+            })
+            self.manager._private_url = RELEASE_URL
+            self.manager._private_checksum_url = CHECKSUM_URL
+        return digest, payload_bytes
+
+    def _responses(self, checksum_text, archive_bytes):
+        checksum = _StreamResponse(checksum_text.encode("ascii"), CHECKSUM_URL)
+        archive = _StreamResponse(archive_bytes, RELEASE_URL, stream=True)
+        return [checksum, archive]
+
+    def test_matching_checksum_stages_package(self):
+        import io
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as bundle:
+            bundle.writestr(ZIP_NAME[:-4] + "/TikTokLiveRecorder.exe", b"exe")
+        payload_bytes = buf.getvalue()
+        digest, _ = self._manager_with_release(payload_bytes)
+        responses = self._responses(f"{digest}  {ZIP_NAME}\n", payload_bytes)
+        with patch.object(updater_mod.requests, "get", side_effect=responses):
+            self.manager._install_worker()
+        self.assertEqual(self.manager._status["state"], "ready")
+        self.assertTrue((self.staging / ZIP_NAME[:-4] / "TikTokLiveRecorder.exe").is_file())
+
+    def test_mismatched_checksum_never_stages(self):
+        _, payload_bytes = self._manager_with_release()
+        responses = self._responses(f"{DIGEST}  {ZIP_NAME}\n", payload_bytes)
+        with patch.object(updater_mod.requests, "get", side_effect=responses):
+            self.manager._install_worker()
+        self.assertEqual(self.manager._status["state"], "error")
+        self.assertIn("verification", self.manager._status["error"])
+        self.assertFalse(self.staging.exists())
+        self.assertFalse(self.part.exists())
+
+    def test_checksum_for_wrong_asset_is_rejected(self):
+        _, payload_bytes = self._manager_with_release()
+        responses = self._responses(
+            DIGEST + "  TikTokLiveRecorder-v9.9.9-win64.zip\n", payload_bytes
+        )
+        with patch.object(updater_mod.requests, "get", side_effect=responses):
+            self.manager._install_worker()
+        self.assertEqual(self.manager._status["state"], "error")
+        self.assertFalse(self.staging.exists())
+
+
+class _StreamResponse:
+    """Minimal requests-shaped response for updater download tests."""
+
+    def __init__(self, payload: bytes, url: str, stream=False):
+        self._payload = payload
+        self.url = url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def raise_for_status(self):
+        return None
+
+    @property
+    def content(self):
+        return self._payload
+
+    def iter_content(self, size):
+        for offset in range(0, len(self._payload), size):
+            yield self._payload[offset:offset + size]
 
 
 class StageTests(unittest.TestCase):
@@ -163,6 +328,15 @@ class StageTests(unittest.TestCase):
 
     def test_rejects_archive_without_executable(self):
         archive = self._archive("empty.zip", {"readme.txt": b"hi"})
+        with self.assertRaises(ValueError):
+            UpdateManager._stage(archive)
+
+    def test_rejects_unexpected_top_level_executable(self):
+        root = "TikTokLiveRecorder-v7.7.2-win64"
+        archive = self._archive("evil.zip", {
+            f"{root}/TikTokLiveRecorder.exe": b"exe",
+            "malware.exe": b"bad",
+        })
         with self.assertRaises(ValueError):
             UpdateManager._stage(archive)
 

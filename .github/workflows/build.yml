@@ -8,6 +8,10 @@ on:
 
 permissions:
   contents: write
+  # Free Sigstore-backed build provenance (public repos on all current plans).
+  id-token: write
+  attestations: write
+  artifact-metadata: write
 
 jobs:
   build:
@@ -32,6 +36,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-essentials.zip'
           Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip
+          $expected = '${{ vars.FFMPEG_SHA256 }}'
+          if ($expected) {
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+            if ($actual -ne $expected.Trim().ToLowerInvariant()) {
+              throw 'FFmpeg download failed SHA-256 verification'
+            }
+          }
           $dest = Join-Path $env:RUNNER_TEMP 'ffmpeg'
           Expand-Archive -Path $zip -DestinationPath $dest
           $bin = Get-ChildItem -Path $dest -Recurse -Filter 'ffmpeg.exe' |
@@ -40,15 +51,49 @@ jobs:
           if (-not (Test-Path (Join-Path $bin 'ffprobe.exe'))) { throw 'ffprobe.exe was not found beside ffmpeg.exe' }
           "TIKTOK_BUILD_FFMPEG_DIR=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Prepare Authenticode signing (optional)
+        shell: pwsh
+        env:
+          SIGNING_PFX_B64: ${{ secrets.SIGNING_CERTIFICATE_BASE64 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # A repository secret holds the base64 PFX. Without it the build is
+          # unsigned and SmartScreen will warn; with it the exe is signed.
+          if (-not $env:SIGNING_PFX_B64) {
+            Write-Host 'No signing certificate configured; building unsigned.'
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'code-signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_B64))
+          "SIGNING_CERTIFICATE=$pfx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Build the portable app
         shell: cmd
+        env:
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
         run: scripts\build.bat
+
+      - name: Attest release archive (free signed provenance)
+        id: attest
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*.zip
+
+      - name: Save attestation bundle for download
+        shell: pwsh
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          Copy-Item -LiteralPath $env:BUNDLE_PATH -Destination 'dist/release-attestation.sigstore.json'
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: TikTokLiveRecorder-win64
-          path: dist\*.zip
+          path: |
+            dist\*.zip
+            dist\*.zip.sha256
+            dist\release-attestation.sigstore.json
           if-no-files-found: error
 
       - name: Publish to Releases
@@ -60,11 +105,24 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = '${{ github.ref_name }}'
           $asset = (Get-ChildItem -Path 'dist' -Filter '*.zip' | Select-Object -First 1).FullName
+          $checksum = "$asset.sha256"
+          $attestation = Join-Path (Get-Location) 'dist\release-attestation.sigstore.json'
           if (-not $asset) { throw 'No release zip was produced' }
+          if (-not (Test-Path -LiteralPath $checksum)) {
+            throw 'No checksum was produced; refusing to publish an unverifiable release'
+          }
+          if (-not (Test-Path -LiteralPath $attestation)) {
+            throw 'No signed attestation was produced; refusing to publish'
+          }
+          $expected = (Get-Content -LiteralPath $checksum -Raw).Trim().Split()[0]
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset).Hash.ToLowerInvariant()
+          if ($actual -ne $expected.ToLowerInvariant()) {
+            throw 'Release checksum does not match the archive; refusing to publish'
+          }
           $existing = gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $asset --clobber
+            gh release upload $tag $asset $checksum $attestation --clobber
           } else {
-            gh release create $tag $asset --generate-notes --title "TikTok Live Recorder $tag"
+            gh release create $tag $asset $checksum $attestation --generate-notes --title "TikTok Live Recorder $tag"
           }
           if ($LASTEXITCODE -ne 0) { throw 'GitHub release upload failed' }
