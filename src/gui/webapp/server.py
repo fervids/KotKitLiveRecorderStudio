@@ -778,6 +778,8 @@ class Handler(BaseHTTPRequestHandler):
             self._check_host()
             if path == "/" or path == "/index.html":
                 return self._static("index.html")
+            if path == "/loading":
+                return self._static("loading.html")
             if path.startswith("/vendor/") or path in ("/app.js", "/styles.css", "/favicon.svg"):
                 return self._static(path.lstrip("/"))
             if path == "/api/bootstrap":

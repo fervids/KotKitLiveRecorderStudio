@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 import webbrowser
 from pathlib import Path
 
@@ -16,6 +17,26 @@ from utils.logger_manager import logger
 
 WINDOW_TITLE = "TikTok Live Recorder — Studio"
 BROWSER_FALLBACK_ENV = "TLR_ALLOW_BROWSER_FALLBACK"
+
+
+def _wait_for_server(base_url: str, timeout: float = 20.0) -> bool:
+    """Poll the loopback API until it answers before opening any window.
+
+    A cold start can take a moment to enter the server's accept loop. Opening
+    the window first produces an ugly "127.0.0.1 refused to connect" page,
+    which looks like a broken or malicious app.
+    """
+    health = base_url.rstrip("/") + "/api/health"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(health, timeout=1.0) as response:
+                if getattr(response, "status", 200) == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.15)
+    return False
 
 
 def _browser_fallback_disabled() -> bool:
@@ -243,20 +264,29 @@ def launch() -> int:
     print(f"[*] TikTok Live Recorder UI running at {url}")
     print("[*] Close the app window to stop the server.")
 
+    # Never show a browser error page on a cold start: wait until the loopback
+    # API really answers before creating the window.
+    if not _wait_for_server(url):
+        logger.error("Local server did not become ready in time")
+        print("[!] The local server did not start. Check the Activity log for details.")
+        raise SystemExit(1)
+
     # Non-blocking: the UI picks the result up from /api/bootstrap and SSE.
     if STATE.settings.get("update_check_enabled", True):
         UPDATER.start_check(VERSION)
 
+    # The loading page waits for the API, then redirects to the full Studio.
+    start_url = url + "loading"
     exit_code = 0
     profile: Path | None = None
     proc = None
     opened = False
 
     try:
-        opened = _open_native_window(url)
+        opened = _open_native_window(start_url)
         if not opened and not _browser_fallback_disabled():
             print("[i] Native window unavailable; opening an Edge/Chrome app window instead.")
-            opened, proc, profile = _open_browser_window(url)
+            opened, proc, profile = _open_browser_window(start_url)
         if not opened:
             print("[!] Could not open the Studio window.")
             print("    Install the WebView2 Runtime, or check Edge/Chrome is installed.")

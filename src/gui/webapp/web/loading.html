@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark" />
+<title>Starting TikTok Live Recorder — Studio</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid; place-items: center;
+    background: #08090a; color: #f7f8f8;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .boot {
+    width: min(360px, 86vw); text-align: center;
+    animation: fade .35s ease;
+  }
+  .logo {
+    width: 72px; height: 72px; margin: 0 auto 20px;
+    display: grid; place-items: center;
+    border-radius: 18px; background: #15171a;
+    border: 1px solid #232529;
+    box-shadow: 0 16px 40px rgba(0,0,0,.45);
+  }
+  .logo img { width: 46px; height: 46px; }
+  h1 { margin: 0 0 8px; font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
+  p { margin: 0; font-size: 12px; color: #8a8f98; min-height: 18px; }
+  .bar {
+    position: relative; height: 3px; margin: 22px 0 14px;
+    border-radius: 4px; background: #1b1d21; overflow: hidden;
+  }
+  .bar i {
+    position: absolute; inset: 0 auto 0 0; width: 35%;
+    border-radius: 4px; background: linear-gradient(90deg, #5e6ad2, #6e79e0);
+    animation: slide 1.15s ease-in-out infinite;
+  }
+  .foot { font-size: 10.5px; color: #5f6b7b; }
+  @keyframes slide { 0% { left: -35%; } 100% { left: 100%; } }
+  @keyframes fade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { .bar i, .boot { animation: none; } }
+</style>
+</head>
+<body>
+  <div class="boot" role="status" aria-live="polite">
+    <div class="logo"><img src="/favicon.svg" alt="" /></div>
+    <h1 id="title">Starting Studio…</h1>
+    <p id="status">Preparing local services</p>
+    <div class="bar"><i></i></div>
+    <div class="foot">Local only · everything runs on this PC</div>
+  </div>
+<script>
+(function () {
+  "use strict";
+  const started = Date.now();
+  const status = document.getElementById("status");
+  const title = document.getElementById("title");
+
+  function openStudio() {
+    // Keep the screen visible briefly so it never looks like a blank flash.
+    const remaining = Math.max(0, 650 - (Date.now() - started));
+    title.textContent = "Ready — opening Studio…";
+    status.textContent = "Local server is up";
+    setTimeout(function () { location.replace("/"); }, remaining);
+  }
+
+  async function poll() {
+    try {
+      const response = await fetch("/api/health", { cache: "no-store" });
+      if (response.ok) { openStudio(); return; }
+    } catch (_) { /* server still warming up */ }
+    setTimeout(poll, 250);
+  }
+
+  poll();
+})();
+</script>
+</body>
+</html>
