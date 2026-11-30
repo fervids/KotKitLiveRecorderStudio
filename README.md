@@ -19,6 +19,7 @@
 ## Contents
 
 - [What you can do](#what-you-can-do)
+- [Screenshots](#screenshots)
 - [Download and install](#download-and-install)
 - [Verifying downloads](#verifying-downloads)
 - [Your first recording](#your-first-recording)
@@ -48,6 +49,25 @@
 - **Update in one click** — published releases can be downloaded and installed from inside the app.
 
 No signup, no cloud service, no browser full of tabs: it opens in its own native window.
+
+---
+
+## Screenshots
+
+<p align="center"><img src="assets/screenshots/01-studio.png" alt="Studio dashboard" width="720"></p>
+<p align="center"><sub>Studio — live preview, watchlist and recording controls</sub></p>
+
+<p align="center"><img src="assets/screenshots/02-accounts.png" alt="Accounts page" width="720"></p>
+<p align="center"><sub>Accounts — track creators, set tags and choose who records automatically</sub></p>
+
+<p align="center"><img src="assets/screenshots/03-recordings.png" alt="Recordings page" width="720"></p>
+<p align="center"><sub>Recordings — play, trim, optimize, repair and export finished MP4s</sub></p>
+
+<p align="center"><img src="assets/screenshots/04-settings.png" alt="Settings page" width="720"></p>
+<p align="center"><sub>Settings — recording, automation and network options</sub></p>
+
+<p align="center"><img src="assets/screenshots/05-player.png" alt="Recording player" width="720"></p>
+<p align="center"><sub>Built-in player — filmstrip scrubbing, frame stepping and zoom</sub></p>
 
 ---
 
