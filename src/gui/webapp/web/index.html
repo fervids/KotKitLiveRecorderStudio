@@ -65,7 +65,7 @@
       <div class="engine-meta" id="engineMeta">0 recording · 0 live</div>
       <div class="engine-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
     </div>
-    <div class="side-foot">Local only · v<span id="version">7.7.1</span></div>
+    <div class="side-foot">Local only · v<span id="version">7.7.2</span></div>
   </aside>
 
   <main class="main">
@@ -88,6 +88,17 @@
     </header>
 
     <div class="content">
+      <div class="update-banner" id="updateBanner" hidden role="status" aria-live="polite">
+        <div class="update-banner-icon" aria-hidden="true">↻</div>
+        <div class="update-banner-copy">
+          <strong id="updateTitle">Update available</strong>
+          <span id="updateDetail">A newer version is ready to install.</span>
+        </div>
+        <div class="update-banner-actions">
+          <button class="btn btn-primary btn-sm" id="updateInstallBtn">Update now</button>
+          <button class="btn btn-ghost btn-sm" id="updateDismissBtn">Later</button>
+        </div>
+      </div>
       <!-- ============================ STUDIO ============================ -->
       <section class="page active" id="page-studio">
         <div class="studio">
@@ -406,9 +417,14 @@
               <label>Theme
                 <select class="input" id="setTheme"><option value="dark">Dark</option><option value="light">Light</option></select>
               </label>
+              <label class="check">
+                <input type="checkbox" id="setUpdateCheck" />
+                Check for updates on startup
+              </label>
               <div class="row gap-8">
                 <button class="btn btn-ghost" id="healthBtn">System health</button>
                 <button class="btn btn-ghost" id="backupBtn">Backup state</button>
+                <button class="btn btn-ghost" id="checkUpdateBtn">Check for updates</button>
                 <span class="muted" id="healthText"></span>
               </div>
               <div class="row gap-8" style="margin-top:8px">

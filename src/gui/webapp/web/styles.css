@@ -216,6 +216,26 @@ svg { stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round
 .link { color: var(--accent-hover); font-size: 11.5px; }
 .link:hover { text-decoration: underline; }
 .row { display: flex; align-items: center; }
+
+/* ----------------------------------------------------------- update banner */
+.update-banner {
+  display: flex; align-items: center; gap: 12px;
+  margin-bottom: 14px; padding: 11px 13px;
+  background: var(--accent-soft); border: 1px solid var(--accent);
+  border-radius: var(--radius-sm); animation: fade .2s ease;
+}
+.update-banner[hidden] { display: none; }
+.update-banner-icon {
+  display: grid; place-items: center; flex: 0 0 28px;
+  width: 28px; height: 28px; border-radius: 8px;
+  background: var(--accent); color: #fff; font-size: 17px; line-height: 1;
+}
+.update-banner-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.update-banner-copy strong { font-size: 12.5px; color: var(--text); }
+.update-banner-copy span { font-size: 11.5px; color: var(--text-2); }
+.update-banner-actions { display: flex; gap: 8px; flex-shrink: 0; }
+.update-banner.is-error { background: rgba(235,87,87,.1); border-color: var(--danger); }
+.update-banner.is-error .update-banner-icon { background: var(--danger); }
 .gap-8 { gap: 8px; }
 .spacer { flex: 1; }
 

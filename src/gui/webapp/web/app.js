@@ -11,6 +11,7 @@ const state = {
   recordings: [],
   logs: [],
   jobs: {},
+  update: null,
   page: "studio",
   hero: null,
   heroToken: 0,
@@ -154,6 +155,81 @@ function toast(msg, kind = "info") {
     el.style.transition = "all .2s ease";
     setTimeout(() => el.remove(), 220);
   }, 3200);
+}
+
+/* --------------------------------------------------------------- updates */
+let updateDismissed = false;
+let updatePollTimer = 0;
+
+function applyUpdateStatus(update) {
+  if (!update) return;
+  state.update = update;
+  const banner = $("#updateBanner");
+  if (!banner) return;
+  const show = !!update.available && !updateDismissed
+    && !["up_to_date", "unavailable"].includes(update.state);
+  if (!show) {
+    banner.hidden = true;
+    return;
+  }
+  banner.hidden = false;
+  banner.classList.toggle("is-error", update.state === "error" && !!update.error);
+  const title = $("#updateTitle");
+  const detail = $("#updateDetail");
+  const installBtn = $("#updateInstallBtn");
+  const dismissBtn = $("#updateDismissBtn");
+  const version = update.latest || update.tag || "";
+  const busy = ["downloading", "staging", "ready", "restarting"].includes(update.state);
+
+  if (update.state === "restarting") {
+    title.textContent = "Restarting to finish the update…";
+    detail.textContent = "The app will reopen automatically in a few seconds.";
+  } else if (busy) {
+    title.textContent = `Installing v${version}…`;
+    detail.textContent = update.state === "ready"
+      ? "Update downloaded. Restarting now…"
+      : `Downloading update… ${update.progress || 0}%`;
+  } else if (update.state === "error" && update.error) {
+    title.textContent = "Update could not be completed";
+    detail.textContent = update.error;
+  } else {
+    title.textContent = `Update available — v${version}`;
+    detail.textContent = update.can_install
+      ? "One click downloads, installs and restarts the app."
+      : `Open ${update.url} to download it manually.`;
+  }
+  installBtn.disabled = busy;
+  installBtn.textContent = update.state === "error" ? "Retry" : "Update now";
+  dismissBtn.hidden = busy;
+
+  // The backend broadcasts state transitions, not every download tick, so
+  // poll lightly while a download is in flight to keep the percentage live.
+  clearTimeout(updatePollTimer);
+  if (busy && update.state !== "restarting") {
+    updatePollTimer = setTimeout(refreshUpdateStatus, 1200);
+  }
+}
+
+async function refreshUpdateStatus() {
+  try { applyUpdateStatus((await api("/api/update/status")).update); } catch (_) {}
+}
+
+async function checkForUpdates() {
+  try {
+    applyUpdateStatus((await api("/api/update/check", { method: "POST" })).update);
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function installUpdate() {
+  if (state.update && !state.update.can_install) {
+    try { window.open(state.update.url, "_blank", "noopener"); } catch (_) {}
+    return;
+  }
+  try {
+    updateDismissed = false;
+    applyUpdateStatus((await api("/api/update/install", { method: "POST" })).update);
+    toast("Downloading the update in the background…", "info");
+  } catch (e) { toast(e.message, "error"); }
 }
 
 let audioCtx = null;
@@ -2839,6 +2915,7 @@ function fillSettings() {
   $("#setAdaptive").checked = s.adaptive_enabled !== false;
   $("#setMaxDetectDelay").value = s.max_detect_delay_s ?? 120;
   $("#setHumanWindow").checked = !!s.human_window_enabled;
+  $("#setUpdateCheck").checked = s.update_check_enabled !== false;
   $("#setTheme").value = s.theme || "dark";
   document.body.dataset.theme = s.theme || "dark";
 }
@@ -2903,6 +2980,7 @@ async function saveSettings(savedMessage = "Settings saved") {
     adaptive_enabled: $("#setAdaptive").checked,
     max_detect_delay_s: _numValue("#setMaxDetectDelay", 120, 65, 600),
     human_window_enabled: $("#setHumanWindow").checked,
+    update_check_enabled: $("#setUpdateCheck").checked,
     theme: $("#setTheme").value === "light" ? "light" : "dark",
   };
   try {
@@ -3043,6 +3121,17 @@ function handleEvent(msg) {
       state.stats = msg.stats || state.stats;
       if (state.page === "stats") renderStats();
       break;
+    case "update_status":
+      applyUpdateStatus(msg.update);
+      break;
+    case "update_available":
+      updateDismissed = false;
+      applyUpdateStatus(msg.update);
+      toast(`Update v${msg.update?.latest || msg.update?.tag || ""} is available.`, "success");
+      break;
+    case "update_ready":
+      applyUpdateStatus(msg.update);
+      break;
     case "log": {
       const log = msg.log;
       if (!log) break;
@@ -3065,7 +3154,8 @@ async function bootstrap() {
     state.recordings = data.recordings || [];
     state.storageBytes = data.storage_bytes;
     state.logs = data.logs || [];
-    $("#version").textContent = data.version || "7.7.1";
+    $("#version").textContent = data.version || "7.7.2";
+    applyUpdateStatus(data.update);
     fillSettings();
     renderAll();
     renderLogs();
@@ -3652,8 +3742,16 @@ $("#resetSettings").addEventListener("click", async () => {
   $("#setAdaptive").checked = true;
   $("#setMaxDetectDelay").value = 120;
   $("#setHumanWindow").checked = false;
+  $("#setUpdateCheck").checked = true;
   $("#setTheme").value = "dark";
   await saveSettings("Settings reset to defaults");
+});
+$("#checkUpdateBtn").addEventListener("click", checkForUpdates);
+$("#updateInstallBtn").addEventListener("click", installUpdate);
+$("#updateDismissBtn").addEventListener("click", () => {
+  updateDismissed = true;
+  clearTimeout(updatePollTimer);
+  $("#updateBanner").hidden = true;
 });
 document.addEventListener("keydown", (e) => {
   if ($("#playerModal").classList.contains("open") || $("#editorModal").classList.contains("open")) return;

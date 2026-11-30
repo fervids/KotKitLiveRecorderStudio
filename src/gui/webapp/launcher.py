@@ -10,7 +10,8 @@ import time
 import webbrowser
 from pathlib import Path
 
-from gui.webapp.server import serve_background
+from gui.webapp.server import VERSION, serve_background
+from gui.webapp.updater import UPDATER
 from utils.logger_manager import logger
 
 WINDOW_TITLE = "TikTok Live Recorder — Studio"
@@ -235,6 +236,10 @@ def launch() -> int:
     url = f"http://127.0.0.1:{port}/"
     print(f"[*] TikTok Live Recorder UI running at {url}")
     print("[*] Close the app window to stop the server.")
+
+    # Non-blocking: the UI picks the result up from /api/bootstrap and SSE.
+    if STATE.settings.get("update_check_enabled", True):
+        UPDATER.start_check(VERSION)
 
     exit_code = 0
     profile: Path | None = None

@@ -33,6 +33,7 @@ from gui.webapp.state import (
     unlink_recording_sidecars,
 )
 from gui.webapp import stream as stream_mod
+from gui.webapp.updater import UPDATER
 from gui.webapp.paths import user_path
 from utils.enums import Info
 from utils.request_metrics import snapshot as request_snapshot, reset as reset_request_metrics
@@ -785,6 +786,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"accounts": STATE.accounts_public()})
             if path == "/api/settings":
                 return self._json({"settings": STATE.settings})
+            if path == "/api/update/status":
+                return self._json({"update": UPDATER.status()})
             if path == "/api/recordings":
                 return self._json({"recordings": STATE.recordings()})
             if path == "/api/recordings/thumb":
@@ -1017,6 +1020,12 @@ class Handler(BaseHTTPRequestHandler):
                         429,
                     )
                 return self._json({"ok": True})
+            if path == "/api/update/check":
+                return self._json({"update": UPDATER.start_check(VERSION, force=True)})
+            if path == "/api/update/install":
+                return self._json({"update": UPDATER.start_install(VERSION)})
+            if path == "/api/update/restart":
+                return self._json({"update": UPDATER.request_restart()})
             if path == "/api/stop-all":
                 STATE.stop_all()
                 return self._json({"ok": True})
@@ -1425,6 +1434,7 @@ class Handler(BaseHTTPRequestHandler):
                     "auto_record", "notify_all_live", "telegram", "use_tikrec",
                     "notify_on_live", "notify_on_start", "notify_on_finish",
                     "notify_on_error", "notify_sound", "rate_saver",
+                    "update_check_enabled",
                 )
                 numeric = {}
                 for key, default, minimum, maximum, integer in (
@@ -1473,6 +1483,7 @@ class Handler(BaseHTTPRequestHandler):
         recordings = STATE.recordings()
         return {
             "version": VERSION,
+            "update": UPDATER.status(),
             "accounts": STATE.accounts_public(),
             "settings": STATE.settings,
             "stats": STATE.stats_public(),

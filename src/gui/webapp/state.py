@@ -143,6 +143,9 @@ DEFAULT_SETTINGS = {
     "adaptive_enabled": True,
     "max_detect_delay_s": 120,
     "human_window_enabled": False,
+    # Software updates (check on launch; install only in frozen Windows builds).
+    "update_check_enabled": True,
+    "update_last_check": "",
 }
 
 
