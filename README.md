@@ -4,13 +4,13 @@
 
 # TikTok Live Recorder Studio
 
-*A desktop app for recording TikTok live streams.*
+*A desktop app for recording TikTok live streams. Made by one person, for people who actually watch them.*
 
 [![Python](https://img.shields.io/badge/PYTHON-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/) [![License](https://img.shields.io/badge/LICENSE-MIT-4cb782?style=flat)](LICENSE) [![Release](https://img.shields.io/badge/RELEASE-v7.7.6-0078D4?style=flat)](https://github.com/fervids/TikTokLiveRecorderStudio/releases) [![Tests](https://img.shields.io/badge/TESTS-522-4cb782?style=flat)](tests/) [![Windows](https://img.shields.io/badge/WINDOWS-10%2F11-0078D4?style=flat&logo=windows&logoColor=white)](https://www.microsoft.com/) [![Local only](https://img.shields.io/badge/NETWORK-localhost%20only-5e6ad2?style=flat)](#privacy-and-your-files)
 
 <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20release-2ea043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest release"></a>
 
-**It all runs on your own PC. No cloud, no Electron, no browser toolbar.**
+**It all runs on your own PC. No cloud, no Electron, no browser toolbar getting in the way.**
 
 </div>
 
@@ -18,15 +18,17 @@
 
 <p align="center">
   <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/WINDOWS-PRODUCTION%20READY-2ea043?style=for-the-badge&logo=windows&logoColor=white" alt="Windows: Production ready"></a>
-  <img src="https://img.shields.io/badge/ANDROID-UNDERWAY-f2c94c?style=for-the-badge&logo=android&logoColor=white" alt="Android: Underway">
+  <img src="https://img.shields.io/badge/ANDROID-BETA%20NOT%20OUT-f2c94c?style=for-the-badge&logo=android&logoColor=white" alt="Android: Beta not released yet">
 </p>
-<p align="center"><sub>🪟 Windows build is production ready · 🤖 Android build is underway</sub></p>
+<p align="center"><sub>🪟 Windows build is production ready · 🤖 Android beta hasn't been released yet, <a href="#android-beta">beta testers wanted</a></sub></p>
 
 ---
 
 ## Contents
 
+- [Why I made this](#why-i-made-this)
 - [What it does](#what-it-does)
+- [Android beta](#android-beta)
 - [Screenshots](#screenshots)
 - [Download and install](#download-and-install)
 - [Verifying downloads](#verifying-downloads)
@@ -45,19 +47,40 @@
 
 ---
 
+## Why I made this
+
+I wanted to save streams without signing up for another service or handing my viewing habits to somebody else's server. So I built a small tool that does one job and stays out of the way. It's still just me maintaining it, which means features land when I have time and bug reports come straight to me. That's the trade-off with indie software, and I think it's a fair one.
+
+---
+
 ## What it does
 
-Add the creators you care about, and the app checks whether they're live. When one is, you can watch the stream in a portrait-style player and save it as an ordinary MP4 file. Afterwards you can play it back, scrub through it, trim it, or just keep it.
+Here's the gist. Add the creators you care about and the app keeps an eye on them. When one goes live, you can watch in a portrait-style player and save it as a plain MP4. After that you can play it back, scrub around, trim out the bits you don't want, or just leave it where it is.
 
-- **Look before you record.** The preview has low latency, so you can see what's happening before you commit.
-- **Record more than one stream at a time**, up to whatever limit you pick.
-- **Get files that actually play.** Reconnects and timestamp jumps are fixed while recording, so you don't end up with a frozen video that claims to be six hours long.
+- **Look before you record.** The preview has low latency, so you can see what's actually happening before you hit record.
+- **Record more than one stream at a time.** Up to whatever limit you pick.
+- **Get files that actually play.** Reconnects and timestamp jumps are handled while recording, so you don't end up with a frozen video that claims to be six hours long.
 - **Trim clips without worry.** Your original recording is never touched.
 - **See your numbers.** Viewers, sessions and recording time are all tracked.
 - **Keep it private.** Everything stays on your PC, and the app's server only listens on `127.0.0.1`.
-- **Update alerts.** Get a "New update" notice with a direct link to the latest release page.
+- **Update alerts.** You'll get a small "New update" notice with a link to the latest release page.
 
-You don't need an account, and nothing runs in the cloud. The app opens in its own window instead of a browser tab.
+No account, no cloud, no browser tab. It opens in its own window like a normal app.
+
+---
+
+## Android beta
+
+The Android build is still in progress, and the beta hasn't been released yet. I'm hoping to put it out soon, and I'm looking for a few people to try it on their own devices and tell me where it falls over once it's available.
+
+If you'd like to be a beta tester when it releases:
+
+- Open an [issue](https://github.com/fervids/TikTokLiveRecorderStudio/issues) to say you're interested, and include your phone model and Android version
+- Once the beta is out, I'll follow up there with how to get the build
+- When you've tried it, tell me what happened — screenshots and screen recordings help more than you'd think
+- Crashes, weird layouts, things that only happen on a tablet, all of it is useful
+
+You don't need to be a developer. If you can say what you expected and what actually happened, that's enough. I read every report myself, so it might take me a day or two to get back to you.
 
 ---
 
@@ -107,7 +130,7 @@ python -m venv .venv
 .venv\Scripts\python.exe gui.py
 ```
 
-You'll need Python 3.11 or newer. It starts the same desktop app. A source checkout can check for updates too — the banner links to the release page.
+You'll need Python 3.11 or newer. It starts the same desktop app. A source checkout can check for updates too, and the banner links to the release page.
 
 ---
 
@@ -157,7 +180,7 @@ Fake download buttons and mirror sites are a common way to hand out malware. The
    delete it and [run from source](#optional-run-from-source) instead.
 
 The in-app update check only reads GitHub's public release info over HTTPS. It
-never downloads or installs anything by itself — the notice just opens the
+never downloads or installs anything by itself. The notice just opens the
 release page in your browser so you can verify and install it yourself.
 
 ---
@@ -176,6 +199,8 @@ release page in your browser so you can verify and install it yourself.
 ---
 
 ## A tour of the app
+
+Here's where everything lives.
 
 | Page | Shortcut | What it's for |
 |---|---|---|
@@ -250,9 +275,9 @@ Everything is on the **Settings** page. These are the options most people end up
 
 The app checks GitHub Releases once at startup. If a newer version exists, a banner appears at the top:
 
-> **New update: vX.Y.Z** — [Open release]
+> **New update: vX.Y.Z** · [Open release]
 
-- **Open release** takes you straight to the newest release page in your browser. Download and install from there — the app never changes its own files.
+- **Open release** takes you straight to the newest release page in your browser. Download and install from there. The app never changes its own files.
 - **Later** hides the banner until the next launch.
 - **Check for updates** in Settings runs a check on demand; the checkbox next to it turns startup checks off.
 
@@ -337,7 +362,7 @@ Raise the poll interval, keep the rate-limit saver on, and lower the number of c
 
 ## For developers
 
-Here's the short version. The source has the details.
+Here's the short version. The source has all the details.
 
 - **Run from source:** create a Python 3.11+ venv, install `requirements.txt`, then run `python gui.py`.
 - **Tests:** `.venv\Scripts\python.exe -m unittest discover -s tests -t .` runs all 522 tests, and they all pass.
@@ -396,9 +421,12 @@ The preview plays the rendition straight from the CDN in WebView2 using HLS/mpeg
 
 ## Community
 
+It's just me behind this project, so thanks for being here. Bug reports, feature ideas and pull requests all go in [GitHub Issues](https://github.com/fervids/TikTokLiveRecorderStudio/issues).
+
 - [Contributing guide](CONTRIBUTING.md)
 - [Code of conduct](CODE_OF_CONDUCT.md)
 - [Security policy](SECURITY.md)
+- [Android beta](#android-beta), if you want to be a beta tester when it releases
 
 ---
 
