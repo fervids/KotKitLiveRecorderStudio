@@ -33,6 +33,7 @@ from gui.webapp.state import (
     unlink_recording_sidecars,
 )
 from gui.webapp import stream as stream_mod
+from gui.webapp.paths import user_path
 from utils.enums import Info
 from utils.request_metrics import snapshot as request_snapshot, reset as reset_request_metrics
 
@@ -206,7 +207,7 @@ def _safe_sidecar(value: str, suffix: str, must_exist: bool = True):
     folder, so a symlink/hardlink plant cannot expose an unrelated file.
     """
     try:
-        raw = Path(value).expanduser()
+        raw = user_path(value)
     except (OSError, ValueError, TypeError):
         return None, None
     if raw.is_symlink():
@@ -214,11 +215,18 @@ def _safe_sidecar(value: str, suffix: str, must_exist: bool = True):
     recording = STATE.safe_recording_path(str(raw), must_exist=True)
     if not recording or recording.suffix.lower() != ".mp4":
         return None, None
-    sidecar_raw = recording.with_suffix(suffix)
-    if sidecar_raw.is_symlink():
+    sidecar = recording.with_suffix(suffix)
+    if sidecar.is_symlink():
         return None, None
-    sidecar = sidecar_raw.resolve()
-    if not sidecar.is_relative_to(STATE.output_folder()):
+    root = STATE.output_folder()
+    # Compare in the caller's path form (no 8.3/symlink canonicalisation), then
+    # repeat the containment check on the canonical paths for safety.
+    if not (sidecar == root or root in sidecar.parents):
+        return None, None
+    try:
+        if not sidecar.resolve().is_relative_to(root.resolve()):
+            return None, None
+    except (OSError, ValueError):
         return None, None
     if must_exist and not sidecar.is_file():
         return None, None

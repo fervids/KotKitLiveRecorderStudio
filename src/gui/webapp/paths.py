@@ -32,6 +32,7 @@ __all__ = [
     "legacy_state_path",
     "state_db_path",
     "telegram_path",
+    "user_path",
 ]
 
 # <root>/src/gui/webapp/paths.py -> <root>
@@ -39,6 +40,23 @@ ROOT = Path(__file__).resolve().parents[3]
 
 DATA_DIR_ENV = "TIKTOK_RECORDER_DATA_DIR"
 _APP_NAME = "TikTokLiveRecorder"
+
+
+def user_path(value) -> Path:
+    """Expand ``~`` and make a user-supplied path absolute.
+
+    Unlike ``Path.resolve()`` this deliberately preserves the spelling of the
+    path the user/app configured.  On Windows ``resolve()`` canonicalises 8.3
+    short names (and junctions), e.g. ``C:\\Users\\RUNNER~1`` becomes
+    ``C:\\Users\\runneradmin``.  That breaks path round-trips: a recording
+    listed from the configured output folder no longer matches the path the
+    caller supplied, and the HTTP API echoes a different path than it received.
+
+    ``os.path.abspath`` still expands ``~`` via ``expanduser``, collapses ``.``
+    and ``..`` and resolves drive-relative paths, so callers get a safe,
+    absolute path without the unwanted canonicalisation.
+    """
+    return Path(os.path.abspath(os.path.expanduser(str(value))))
 
 
 def _default_app_data_dir() -> Path:

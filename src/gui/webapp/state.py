@@ -34,6 +34,7 @@ from gui.webapp.paths import (
     legacy_state_db_path,
     legacy_state_path,
     state_db_path,
+    user_path,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -2173,13 +2174,15 @@ class AppState:
             raw = DEFAULT_SETTINGS["output_dir"]
         text = str(raw).strip() or DEFAULT_SETTINGS["output_dir"]
         try:
-            return Path(text).expanduser().resolve()
+            return user_path(text)
         except (OSError, ValueError, RuntimeError):
-            return Path(DEFAULT_SETTINGS["output_dir"]).expanduser().resolve()
+            return user_path(DEFAULT_SETTINGS["output_dir"])
 
     def safe_recording_path(self, value: str, must_exist: bool = False) -> Path | None:
         try:
-            path = Path(value).expanduser().resolve()
+            # Keep the caller's spelling so paths round-trip through the UI and
+            # HTTP API; canonicalisation below is only a security check.
+            path = user_path(value)
             root = self.output_folder()
             allowed = path == root or root in path.parents
             # Recordings made before the output folder was configured land next
@@ -2188,6 +2191,20 @@ class AppState:
             if not allowed and path.parent == ROOT:
                 allowed = path.suffix.lower() == ".mp4"
             if not allowed:
+                return None
+            # Reject symlink escapes: the fully resolved path must still live
+            # inside the (likewise resolved) output folder or the app root.
+            canonical = path.resolve()
+            canonical_root = root.resolve()
+            canonical_ok = (
+                canonical == canonical_root or canonical_root in canonical.parents
+            )
+            if not canonical_ok:
+                canonical_ok = (
+                    canonical.parent == ROOT
+                    and canonical.suffix.lower() == ".mp4"
+                )
+            if not canonical_ok:
                 return None
             if must_exist and not path.is_file():
                 return None
@@ -2230,7 +2247,7 @@ class AppState:
                     continue
                 output = getattr(getattr(job, "stats", None), "output_file", "") or ""
                 if output:
-                    paths.add(str(Path(str(output)).expanduser().resolve()))
+                    paths.add(str(user_path(output)))
             except Exception:
                 continue
         return paths
