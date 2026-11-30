@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/github/v/release/fervids/TikTokLiveRecorderStudio?style=flat" alt="Latest release"></a>
+  <a href="https://github.com/fervids/Live-Recorder-Studio/releases/latest"><img src="https://img.shields.io/github/v/release/fervids/Live-Recorder-Studio?style=flat" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/windows-10%2F11-0078D4?style=flat" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat" alt="Python 3.11+">
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20release-2ea043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest release"></a>
+  <a href="https://github.com/fervids/Live-Recorder-Studio/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20release-2ea043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest release"></a>
 </p>
 
 <p align="center"><sub>Windows 10/11 · Android port is still in development, <a href="#android">beta testers welcome</a></sub></p>
@@ -44,7 +44,7 @@ It opens in its own window like any other app. No browser tab.
 
 You need Windows 10/11 and the WebView2 Runtime (most machines already have it because Edge ships with it).
 
-1. Grab `TikTokLiveRecorder-vX.Y.Z-win64.zip` from the [Releases page](https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest).
+1. Grab `TikTokLiveRecorder-vX.Y.Z-win64.zip` from the [Releases page](https://github.com/fervids/Live-Recorder-Studio/releases/latest).
 2. Unzip it somewhere, e.g. `C:\Tools\TikTokLiveRecorder`. No Python needed.
 3. Run `TikTokLiveRecorder.exe`.
 
@@ -68,7 +68,7 @@ Needs Python 3.11 or newer.
 
 The exe isn't code-signed (I don't have a certificate), so Windows SmartScreen will show "Unknown publisher". That doesn't mean it's malware, but it also doesn't prove it's safe. Here's how to check you've got the real file:
 
-**1. Check the URL.** It should start with `github.com/fervids/TikTokLiveRecorderStudio/releases`. If you got here from an ad or a forum post, go to the repo directly.
+**1. Check the URL.** It should start with `github.com/fervids/Live-Recorder-Studio/releases`. If you got here from an ad or a forum post, go to the repo directly.
 
 **2. Compare the SHA-256.** Each zip has a `.sha256` file next to it. In PowerShell, from the folder with both:
 
@@ -83,7 +83,7 @@ The two outputs must match exactly. If they don't, delete the file and download 
 **3. Check the build attestation.** Releases are built by GitHub Actions and attested with Sigstore, which ties the zip to this repo, commit and workflow. With the [GitHub CLI](https://cli.github.com/) installed:
 
 ```powershell
-gh attestation verify TikTokLiveRecorder-vX.Y.Z-win64.zip --repo fervids/TikTokLiveRecorderStudio
+gh attestation verify TikTokLiveRecorder-vX.Y.Z-win64.zip --repo fervids/Live-Recorder-Studio
 ```
 
 It should say verified and name this repository. If it fails, don't run the file. The raw bundle is also attached to each release as `release-attestation.sigstore.json`.
@@ -214,6 +214,13 @@ With the browser fallback this is optional.
 </details>
 
 <details>
+<summary><b>"127.0.0.1 refused to connect" on startup</b></summary>
+
+v7.7.7 and newer show a "Starting Studio…" screen and wait for the local API before opening Studio, so this page can't appear during startup. If you still see it, you're running an older build: download the latest release from the [Releases page](https://github.com/fervids/Live-Recorder-Studio/releases/latest) and install it over your existing folder.
+
+</details>
+
+<details>
 <summary><b>A recording froze or claims to be hours long</b></summary>
 
 That's the old timestamp-jump bug. Use **Recordings → Repair** on the file. New recordings are fixed as they're written.
@@ -252,7 +259,7 @@ Raise the poll interval, keep the rate-limit saver on, and lower concurrent chec
 
 There's an Android build in progress, but no beta yet. When it's ready I'll want a few people to try it on their own phones and tell me what breaks.
 
-If you're interested, open an [issue](https://github.com/fervids/TikTokLiveRecorderStudio/issues) with your phone model and Android version, and I'll reply there once there's a build to try. You don't need to be a developer. "I expected X, got Y" is plenty, and screenshots help a lot. I read everything myself, so give me a day or two.
+If you're interested, open an [issue](https://github.com/fervids/Live-Recorder-Studio/issues) with your phone model and Android version, and I'll reply there once there's a build to try. You don't need to be a developer. "I expected X, got Y" is plenty, and screenshots help a lot. I read everything myself, so give me a day or two.
 
 ## Development
 
@@ -262,7 +269,7 @@ python -m venv .venv
 .venv\Scripts\python.exe gui.py
 ```
 
-Tests (522, all passing):
+Tests (524, all passing):
 
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests -t .
@@ -284,7 +291,10 @@ Tests (522, all passing):
 
 ## Changelog
 
-**7.7.6** (current)
+**7.7.7** (current)
+- Fixed the "127.0.0.1 refused to connect" startup page: the window now opens on a local startup screen and navigates to Studio only once the API answers from inside the window, so Chromium's own error page can't appear.
+
+**7.7.6**
 - Update checks are now just a "New update" notice with an Open release link. The app no longer downloads or installs updates itself.
 
 **7.7.5**
@@ -309,7 +319,7 @@ Tests (522, all passing):
 
 ## Contributing
 
-Bug reports, ideas and PRs all go in [Issues](https://github.com/fervids/TikTokLiveRecorderStudio/issues). See [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURITY.md).
+Bug reports, ideas and PRs all go in [Issues](https://github.com/fervids/Live-Recorder-Studio/issues). See [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURITY.md).
 
 ## Credits and license
 

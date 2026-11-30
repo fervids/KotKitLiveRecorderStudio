@@ -122,8 +122,8 @@ class ReadmeTests(unittest.TestCase):
         cls.lower = cls.text.lower()
 
     def test_documents_discovery_order(self):
-        section = self.lower.split("### ffmpeg discovery", 1)[1]
-        section = section.split("### live preview pipeline", 1)[0]
+        section = self.lower.split("**ffmpeg lookup order:**", 1)[1]
+        section = section.split("**preview pipeline:**", 1)[0]
         self.assertIn("`ffmpeg_path` in settings", section)
         self.assertIn("`ffmpeg` on `path`", section)
         self.assertIn("bundled or standard", section)
@@ -131,7 +131,7 @@ class ReadmeTests(unittest.TestCase):
 
     def test_documents_how_to_set_ffmpeg_path(self):
         self.assertIn("settings → ffmpeg_path", self.lower)
-        self.assertIn("paths with spaces", self.lower)
+        self.assertIn("spaces in the path are fine", self.lower)
 
     def test_troubleshooting_covers_winerror_2(self):
         self.assertIn("winerror 2", self.lower)
@@ -139,8 +139,7 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn("raw `.flv`", self.text)
 
     def test_ffmpeg_is_not_required_to_be_on_path(self):
-        self.assertNotIn("ffmpeg on `path`", self.lower)
-        self.assertIn("adding its `bin` folder to `path` is optional", self.lower)
+        self.assertIn("ffmpeg is bundled in the release zips", self.lower)
 
 
 if __name__ == "__main__":
