@@ -47,6 +47,7 @@
 - [Troubleshooting](#troubleshooting)
 - [For developers](#for-developers)
 - [Version history](#version-history)
+- [Community](#community)
 - [Credits and license](#credits-and-license)
 
 ---
@@ -397,6 +398,14 @@ The preview plays the rendition straight from the CDN in WebView2 using HLS/mpeg
 ### Earlier highlights
 
 - Multiview, the filmstrip scrubber, in-app cookie profiles, webhooks, retention cleanup, and alternate-CDN failover.
+
+---
+
+## Community
+
+- [Contributing guide](CONTRIBUTING.md)
+- [Code of conduct](CODE_OF_CONDUCT.md)
+- [Security policy](SECURITY.md)
 
 ---
 
