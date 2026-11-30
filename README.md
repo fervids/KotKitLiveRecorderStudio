@@ -13,11 +13,14 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/windows-10%2F11-0078D4?style=flat" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat" alt="Python 3.11+">
+  <a href="#android"><img src="https://img.shields.io/badge/android-in%20development-f2c94c?style=flat&logo=android&logoColor=white" alt="Android port in development"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><b>Download the latest release</b></a>
+  <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20release-2ea043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest release"></a>
 </p>
+
+<p align="center"><sub>Windows 10/11 · Android port is still in development, <a href="#android">beta testers welcome</a></sub></p>
 
 <p align="center"><img src="assets/screenshots/01-studio.png" alt="Studio dashboard" width="720"></p>
 
