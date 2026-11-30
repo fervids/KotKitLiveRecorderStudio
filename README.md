@@ -17,7 +17,7 @@
 <h3 align="center">Build status</h3>
 
 <p align="center">
-  <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/WINDOWS-PRODUCTION%20READY-2ea043?style=for-the-badge&logo=windows&logoColor=white" alt="Windows: Production ready"></a>
+  <a href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest"><img src="https://img.shields.io/badge/WINDOWS-PRODUCTION%20READY-2ea043?style=for-the-badge&logo=windows&logoColor=white" alt="Windows: Ready"></a>
   <img src="https://img.shields.io/badge/ANDROID-BETA%20NOT%20OUT-f2c94c?style=for-the-badge&logo=android&logoColor=white" alt="Android: Beta not released yet">
 </p>
 <p align="center"><sub>🪟 Windows build is production ready · 🤖 Android beta hasn't been released yet, <a href="#android-beta">beta testers wanted</a></sub></p>
