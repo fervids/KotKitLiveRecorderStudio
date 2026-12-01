@@ -238,7 +238,239 @@ def _app_icon() -> str | None:
     return None
 
 
-def _open_native_window(url: str, title: str = WINDOW_TITLE) -> bool:
+# Background (system-tray) mode state. Closing the window hides it instead of
+# quitting; the tray icon restores it. Quitting is only ever done from the tray.
+_quitting = False
+_main_window = None
+_hwnd_ref = {"value": None}
+
+
+def _start_background_tray() -> None:
+    """Install a Windows system-tray icon that can restore or quit the app.
+
+    Runs on a daemon thread and owns its own message loop. The tray is the
+    only way to fully terminate a backgrounded app, so it is always installed
+    for native (WebView2) windows.
+    """
+    if sys.platform != "win32":
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+
+    WM_USER = 0x0400
+    WM_TRAYICON = WM_USER + 1
+    WM_LBUTTONUP = 0x0202
+    WM_RBUTTONUP = 0x0205
+    WM_COMMAND = 0x0111
+    WM_DESTROY = 0x0002
+    WM_QUIT = 0x0012
+
+    ID_OPEN = 1001
+    ID_QUIT = 1002
+    NIM_ADD = 0
+    NIM_MODIFY = 1
+    NIM_DELETE = 2
+    NIF_MESSAGE = 0x01
+    NIF_ICON = 0x02
+    NIF_TIP = 0x04
+    NIF_INFO = 0x10
+    IDI_APPLICATION = 32512
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x00000010
+    LR_DEFAULTSIZE = 0x00000040
+    HWND_MESSAGE = -3
+
+    class NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("hWnd", wintypes.HWND),
+            ("uID", wintypes.UINT),
+            ("uFlags", wintypes.UINT),
+            ("uCallbackMessage", wintypes.UINT),
+            ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 128),
+            ("dwState", wintypes.DWORD),
+            ("dwStateMask", wintypes.DWORD),
+            ("szInfo", wintypes.WCHAR * 256),
+            ("uVersion", wintypes.UINT),
+            ("szInfoTitle", wintypes.WCHAR * 64),
+            ("dwInfoFlags", wintypes.DWORD),
+        ]
+
+    WNDPROC = ctypes.WINFUNCTYPE(
+        wintypes.LPARAM, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+    )
+
+    def _restore():
+        global _main_window
+        w = _main_window
+        if w is None:
+            return
+        try:
+            w.show()
+            w.restore()
+            w.focus()
+        except Exception as exc:
+            logger.warning("Could not restore the window: %s", exc)
+
+    def _quit():
+        global _quitting, _main_window
+        _quitting = True
+        w = _main_window
+        try:
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = hwnd_ref["value"]
+            nid.uID = 1
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+        except Exception:
+            pass
+        try:
+            if w is not None:
+                w.destroy()
+        except Exception as exc:
+            logger.warning("Could not destroy the window: %s", exc)
+        try:
+            user32.PostQuitMessage(0)
+        except Exception:
+            pass
+
+    def _balloon(title: str, text: str) -> None:
+        try:
+            nid = NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+            nid.hWnd = hwnd_ref["value"]
+            nid.uID = 1
+            nid.uFlags = NIF_INFO
+            nid.szInfoTitle = title[:63]
+            nid.szInfo = text[:255]
+            nid.dwInfoFlags = 0x01  # NIIF_INFO
+            shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        except Exception as exc:
+            logger.warning("Could not show the background notice: %s", exc)
+
+    global _hwnd_ref
+    _hwnd_ref = {"value": None}
+    hwnd_ref = _hwnd_ref
+
+    def wndproc(hwnd, msg, wparam, lparam):
+        if msg == WM_TRAYICON:
+            if lparam == WM_LBUTTONUP:
+                _restore()
+            elif lparam == WM_RBUTTONUP:
+                menu = user32.CreatePopupMenu()
+                user32.AppendMenuW(menu, 0, ID_OPEN, "Open")
+                user32.AppendMenuW(menu, 0, ID_QUIT, "Quit")
+                pt = wintypes.POINT()
+                user32.GetCursorPos(ctypes.byref(pt))
+                user32.SetForegroundWindow(hwnd)
+                user32.TrackPopupMenu(menu, 0, pt.x, pt.y, 0, hwnd, None)
+                user32.DestroyMenu(menu)
+            return 0
+        if msg == WM_COMMAND:
+            cmd = wparam & 0xFFFF
+            if cmd == ID_OPEN:
+                _restore()
+            elif cmd == ID_QUIT:
+                _quit()
+            return 0
+        if msg == WM_DESTROY:
+            user32.PostQuitMessage(0)
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    proc = WNDPROC(wndproc)
+
+    def thread_main():
+        hwnd = user32.CreateWindowExW(
+            0, "Static", "TikTokLiveRecorderTray", 0, 0, 0, 0, 0,
+            HWND_MESSAGE, None, None, None,
+        )
+        if not hwnd:
+            logger.warning("Could not create the tray message window.")
+            return
+        hwnd_ref["value"] = hwnd
+        user32.SetWindowLongPtrW(hwnd, -4, proc)  # GWLP_WNDPROC
+
+        icon_path = _app_icon()
+        hicon = None
+        if icon_path:
+            hicon = user32.LoadImageW(
+                None, icon_path, IMAGE_ICON, 16, 16,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            )
+        if not hicon:
+            hicon = user32.LoadIconW(None, IDI_APPLICATION)
+
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = WM_TRAYICON
+        nid.hIcon = hicon
+        nid.szTip = "TikTok Live Recorder — running in background"
+        if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+            logger.warning("Could not install the system-tray icon.")
+            return
+
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    t = threading.Thread(target=thread_main, name="system-tray", daemon=True)
+    t.start()
+
+
+def _notify_background() -> None:
+    """Show a tray balloon so it is obvious the app is still running."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        shell32 = ctypes.windll.shell32
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("hWnd", wintypes.HWND),
+                ("uID", wintypes.UINT),
+                ("uFlags", wintypes.UINT),
+                ("uCallbackMessage", wintypes.UINT),
+                ("hIcon", wintypes.HICON),
+                ("szTip", wintypes.WCHAR * 128),
+                ("dwState", wintypes.DWORD),
+                ("dwStateMask", wintypes.DWORD),
+                ("szInfo", wintypes.WCHAR * 256),
+                ("uVersion", wintypes.UINT),
+                ("szInfoTitle", wintypes.WCHAR * 64),
+                ("dwInfoFlags", wintypes.DWORD),
+            ]
+
+        hwnd = _hwnd_ref.get("value") if isinstance(_hwnd_ref, dict) else None
+        if not hwnd:
+            return
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = 0x10  # NIF_INFO
+        nid.szInfoTitle = "TikTok Live Recorder"
+        nid.szInfo = "Still running in the background. Click the tray icon to reopen."
+        nid.dwInfoFlags = 0x01  # NIIF_INFO
+        shell32.Shell_NotifyIconW(1, ctypes.byref(nid))  # NIM_MODIFY
+    except Exception as exc:
+        logger.warning("Could not show the background notice: %s", exc)
+
+
+def _open_native_window(url: str, title: str = WINDOW_TITLE):
     """Open a chromeless WebView2 window; block until it is closed.
 
     pywebview's Windows backend hosts Microsoft's WebView2 control in a plain
@@ -247,14 +479,17 @@ def _open_native_window(url: str, title: str = WINDOW_TITLE) -> bool:
     systems. ``gui='edgechromium'`` prevents a silent MSHTML (IE) fallback,
     which cannot run the app's JavaScript. ``title`` carries the test-build
     suffix so the window says so from the first frame.
+
+    Closing the window hides it to the system tray instead of quitting; the
+    tray icon is the only way to fully terminate the app.
     """
     try:
         import webview
     except Exception as exc:
         logger.warning("pywebview could not be imported: %s", exc)
-        return False
+        return None
     try:
-        webview.create_window(
+        window = webview.create_window(
             title,
             url,
             width=1480,
@@ -263,6 +498,25 @@ def _open_native_window(url: str, title: str = WINDOW_TITLE) -> bool:
             background_color="#101827",
             resizable=True,
         )
+
+        global _main_window
+        _main_window = window
+
+        def on_closing():
+            if _quitting:
+                return True
+            try:
+                window.hide()
+            except Exception as exc:
+                logger.warning("Could not hide the window: %s", exc)
+            _notify_background()
+            return False
+
+        window.events.closing += on_closing
+
+        # Install the tray before entering webview.start() (which blocks).
+        _start_background_tray()
+
         # Pin WebView2's user-data folder outside %TEMP%. pywebview's default
         # in private mode is a TemporaryDirectory, which Windows cleanup tools
         # delete mid-session and which causes cache/navigation failures.
