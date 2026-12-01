@@ -31,6 +31,7 @@ from gui.webapp.storage import StateStorage, default_payload
 from gui.webapp.paths import (
     DATA_DIR_ENV,
     ROOT as _ROOT,
+    avatar_cache_dir,
     bundled_binary,
     cookies_path,
     legacy_state_db_path,
@@ -119,6 +120,44 @@ def _download_avatar_bytes(url: str, *, proxy: str | None) -> str | None:
     ):
         return None
     return base64.b64encode(data).decode("ascii")
+
+
+def _avatar_cache_key(username: str, url: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(
+        (str(username or "") + "\\x00" + str(url or "")).encode("utf-8")
+    ).hexdigest()
+
+
+def _avatar_cache_path(username: str, url: str):
+    return avatar_cache_dir() / (_avatar_cache_key(username, url) + ".b64")
+
+
+def _load_cached_avatar(username: str, url: str) -> str | None:
+    """Return a previously cached avatar (base64) from disk, if fresh."""
+    if not url:
+        return None
+    path = _avatar_cache_path(username, url)
+    try:
+        if not path.is_file():
+            return None
+        if time.time() - path.stat().st_mtime > _AVATAR_CACHE_MAX_AGE_S:
+            return None
+        data = path.read_text(encoding="ascii").strip()
+        return data or None
+    except Exception:
+        return None
+
+
+def _store_cached_avatar(username: str, url: str, blob: str | None) -> None:
+    """Persist a downloaded avatar (base64) to the cache folder."""
+    if not url or not blob:
+        return
+    try:
+        _avatar_cache_path(username, url).write_text(blob, encoding="ascii")
+    except Exception as exc:
+        _LOG.debug("Could not store avatar cache for %s: %s", username, exc)
 
 # Politeness helpers are optional during staged rollout: keep the app working
 # (and old settings files loadable) even if a helper module is not present.
@@ -1587,6 +1626,16 @@ class AppState:
             if info.avatar_url and time.time() >= _integer(
                 acc.get("_avatar_cache_retry_at"), 0
             ):
+                # Recover a previously persisted avatar from the cache folder
+                # before deciding whether a download is needed.
+                if not acc.get("_avatar_cache"):
+                    disk_cached = _load_cached_avatar(
+                        acc.get("username"), info.avatar_url
+                    )
+                    if disk_cached:
+                        acc["_avatar_cache"] = disk_cached
+                        acc["_avatar_cache_source"] = info.avatar_url
+                        acc["_avatar_cache_at"] = time.time()
                 blob_missing_or_stale = not acc.get("_avatar_cache")
                 url_changed = acc.get("_avatar_cache_source") != info.avatar_url
                 cache_stale = time.time() - _integer(
@@ -1621,6 +1670,9 @@ class AppState:
                     acc["_avatar_cache"] = fetch_avatar_blob
                     acc["_avatar_cache_source"] = info.avatar_url
                     acc["_avatar_cache_at"] = time.time()
+                    _store_cached_avatar(
+                        acc.get("username"), info.avatar_url, fetch_avatar_blob
+                    )
                 elif avatar_gate_hit:
                     # A missed download must not be retried on every check.
                     acc["_avatar_cache_retry_at"] = time.time() + _AVATAR_CACHE_RETRY_S

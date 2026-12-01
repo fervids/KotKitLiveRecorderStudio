@@ -25,6 +25,7 @@ from pathlib import Path
 __all__ = [
     "APP_DATA_DIR",
     "ROOT",
+    "avatar_cache_dir",
     "bundled_binary",
     "cookies_path",
     "ensure_app_data_dir",
@@ -101,6 +102,18 @@ def ensure_app_data_dir() -> Path:
     """Create the per-user data directory if needed and return it."""
     APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
     return APP_DATA_DIR
+
+
+def avatar_cache_dir() -> Path:
+    """Directory holding cached account avatar images (pfps).
+
+    Avatars are stored as small base64 text files keyed by account + source
+    URL, so the accounts panel can render the last known picture without a
+    remote fetch even after a restart.
+    """
+    path = APP_DATA_DIR / "avatar_cache"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def state_db_path() -> Path:

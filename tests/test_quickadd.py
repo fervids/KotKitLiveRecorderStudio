@@ -11,6 +11,7 @@ import http.client
 import json
 import queue
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -23,6 +24,7 @@ from tests._path import ROOT  # noqa: F401
 from gui.live_info import LiveInfo
 from gui.webapp import server as server_mod
 from gui.webapp import state as state_mod
+from gui.webapp.paths import avatar_cache_dir
 
 WEB = Path(ROOT) / "src" / "gui" / "webapp" / "web"
 QUICK_ADD = "/api/accounts/quick-add"
@@ -65,6 +67,12 @@ class _QuickAddCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self._old_output = state.settings["output_dir"]
         state.settings["output_dir"] = self.tmp.name
+        # Each case starts with an empty avatar cache so download counts are
+        # deterministic regardless of earlier test runs.
+        cache_dir = avatar_cache_dir()
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir, ignore_errors=True)
+        avatar_cache_dir()
 
         # STATE is a module singleton: restore everything a request may touch.
         self._accounts = copy.deepcopy(state.accounts)
