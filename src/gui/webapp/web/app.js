@@ -3296,6 +3296,9 @@ function _numValue(id, fallback, lo, hi) {
 }
 
 async function saveSettings(savedMessage = "Settings saved") {
+  // Guard against event objects leaking in from DOM handlers (click/change):
+  // a PointerEvent/Event must never become the toast message or a setting value.
+  if (typeof savedMessage !== "string") savedMessage = "Settings saved";
   const saveBtn = $("#saveSettings");
   if (saveBtn.disabled) return;
   saveBtn.disabled = true;
@@ -4065,7 +4068,7 @@ $("#recSearch").addEventListener("input", () => {
   clearTimeout(recSearchTimer);
   recSearchTimer = setTimeout(renderRecordings, 120);
 });
-$("#saveSettings").addEventListener("click", saveSettings);
+$("#saveSettings").addEventListener("click", () => saveSettings());
 const markSettingsDirty = (e) => {
   if (e.target.matches("input, select, textarea")) $("#settingsDirty").textContent = "Unsaved changes";
 };
