@@ -2312,7 +2312,6 @@ async function openRecordingPlayer(rec) {
   const token = state.scrubToken;
   state.playerMeta = null;
   $("#filmstrip").style.backgroundImage = "";
-  $("#scrubTooltip").style.display = "none";
   $("#playerCurrent").textContent = "0:00";
   $("#playerDuration").textContent = "0:00";
   $("#playerTitle").textContent = rec.name;
@@ -2359,7 +2358,6 @@ function closeRecordingPlayer() {
   sv.pause();
   sv.removeAttribute("src");
   sv.load();
-  $("#scrubTooltip").style.display = "none";
   resetZoom(true);
   $("#playerModal").classList.remove("open");
   $("#playerModal").setAttribute("aria-hidden", "true");
@@ -2375,28 +2373,6 @@ function closeRecordingPlayer() {
 function scrubFraction(ev) {
   const rect = $("#scrubTrack").getBoundingClientRect();
   return Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-}
-
-async function onScrubHover(ev) {
-  if (!$("#playerModal").classList.contains("open")) return;
-  const dur = playerDuration();
-  const t = scrubFraction(ev) * dur;
-  const tip = $("#scrubTooltip");
-  const stageRect = $("#playerStage").getBoundingClientRect();
-  tip.style.display = "block";
-  tip.style.left = `${Math.max(4, Math.min(stageRect.width - 196, ev.clientX - stageRect.left - 96))}px`;
-  $("#scrubTime").textContent = fmtClock(t, true);
-  const fps = state.playerMeta?.fps || 30;
-  if (Math.abs(t - state.lastHoverTime) < 0.5 / fps) return;
-  state.lastHoverTime = t;
-  if (state.scrubSeeking) return;
-  state.scrubSeeking = true;
-  try {
-    await queueSeek($("#scrubVideo"), t);
-    drawFrame($("#scrubCanvas").getContext("2d"), $("#scrubVideo"), 0, 0, 192, 108);
-  } finally {
-    state.scrubSeeking = false;
-  }
 }
 
 /* ------------------------------------------------------------ video editor */
@@ -4015,9 +3991,7 @@ $("#recordingPlayer").addEventListener("play", updatePlayToggle);
 $("#recordingPlayer").addEventListener("pause", updatePlayToggle);
 
 const scrubTrack = $("#scrubTrack");
-scrubTrack.addEventListener("mousemove", onScrubHover);
 scrubTrack.addEventListener("mouseleave", () => {
-  $("#scrubTooltip").style.display = "none";
   state.lastHoverTime = -1;
 });
 scrubTrack.addEventListener("pointerdown", (ev) => {
