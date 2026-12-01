@@ -30,8 +30,10 @@ It's a one-person project, so things get added when I have time and bug reports 
 
 ## What it does
 
-- Preview a live before recording (low latency, portrait player)
+- Preview a live before recording (low latency, portrait player, multiview grid)
+- Auto-record tracked creators when they go live (~60 s detection window, per-account toggles)
 - Record several streams at once, up to a limit you set
+- Built-in one-click cookie helper so live detection works reliably
 - Handles reconnects and timestamp jumps while recording, so you don't get a frozen "six hour" video
 - Trim clips without touching the original file
 - Tracks viewers, sessions and recording time
@@ -121,12 +123,12 @@ Settings is where you change the save folder, turn on auto-record, or change qua
 | Page | Key | What it does |
 |---|---|---|
 | Studio | `Alt+1` | Preview, quality, audio, record/stop, live strip, multiview |
-| Accounts | `Alt+2` | Add/remove creators, notes, tags, priority, per-account auto-record |
-| Cookies | `Alt+3` | Cookie profiles (effectively required for live detection; values are never displayed) |
+| Accounts | `Alt+2` | Add/remove creators, live status, last checked, notes, tags, priority, cookie profile, per-account auto-record |
+| Cookies | `Alt+3` | One-click cookie helper & profiles (effectively required for live detection; values are never displayed) |
 | Recordings | `Alt+4` | Play, search, trim, optimize, repair, export, delete |
 | Stats | `Alt+5` | Viewer charts, sessions, CSV export |
 | Activity | `Alt+6` | Live log of checks, recordings, reconnects, errors |
-| Settings | `Alt+7` | Folders, notifications, updates, theme, limits |
+| Settings | `Alt+7` | Folders, notifications, rate-limit saver, updates, theme, limits |
 
 <p align="center"><img src="assets/screenshots/03-recordings.png" alt="Recordings page" width="720"></p>
 
@@ -167,8 +169,9 @@ Also on that page:
 | Setting | Default | Notes |
 |---|---|---|
 | Output folder | `Videos\TikTokRecorder` | MP4s, thumbnails and sidecars go here |
-| Poll interval | 90 s | How often accounts are checked |
-| Auto-record | Off | Record when a tracked account goes live |
+| Poll interval | 90 s | How often regular accounts are checked (auto-record accounts check every ~60 s) |
+| Auto-record | Off | Master switch; records live accounts whose per-account toggle is also on |
+| Rate-limit saver | On | Backs off offline regular accounts; auto-record accounts still run full checks |
 | Max concurrent | 9 | Simultaneous recordings |
 | Quality / encoder | Best / Auto | GPU encoder is detected automatically |
 | Min free disk | 5 GB | Stops recording before the disk fills |
@@ -194,7 +197,8 @@ Everything runs on your PC. The local server only binds to `127.0.0.1` and shuts
 | Where | What |
 |---|---|
 | `%LOCALAPPDATA%\TikTokLiveRecorder\gui_state.sqlite3` | Accounts, settings, session history |
-| `%LOCALAPPDATA%\TikTokLiveRecorder\cookies*.json` | Optional cookie profiles |
+| `%LOCALAPPDATA%\TikTokLiveRecorder\cookies*.json` | Cookie profiles |
+| `%LOCALAPPDATA%\TikTokLiveRecorder\runtime\` | Boot screen and Edge/WebView2 runtime profiles |
 | `Videos\TikTokRecorder\` | Recordings, thumbnails, sidecars |
 
 Cookie profiles contain login secrets, so don't share them. The app never displays them and backups leave them out on purpose.
@@ -226,7 +230,7 @@ With the browser fallback this is optional.
 <details>
 <summary><b>"127.0.0.1 refused to connect" on startup</b></summary>
 
-v7.7.7 and newer show a "Starting Studio…" screen and wait for the local API before opening Studio, so this page can't appear during startup. If you still see it, you're running an older build: download the latest release from the [Releases page](https://github.com/fervids/Live-Recorder-Studio/releases/latest) and install it over your existing folder.
+v7.7.7 and newer show a "Starting Studio…" screen and wait for the local API before opening Studio, and v7.7.8 keeps the boot files in `%LOCALAPPDATA%\TikTokLiveRecorder\runtime` with a UI heartbeat so handed-off Edge windows don't shut the server down mid-launch. If you still see it, you're running an older build: download the latest release from the [Releases page](https://github.com/fervids/Live-Recorder-Studio/releases/latest) and install it over your existing folder.
 
 </details>
 
@@ -279,7 +283,7 @@ python -m venv .venv
 .venv\Scripts\python.exe gui.py
 ```
 
-Tests (541, all passing):
+Tests (557 tests):
 
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests -t .
@@ -287,11 +291,11 @@ Tests (541, all passing):
 
 **Building:** `scripts\build.bat` makes `dist\TikTokLiveRecorder-vX.Y.Z-win64\`, a matching zip and a `.zip.sha256`. It's a one-folder PyInstaller build, so ship the whole folder.
 
-**Releasing:** bump the version in `pyproject.toml`, `version_info.txt` and `src/utils/enums.py`, commit, and push a `vX.Y.Z` tag. CI checks the checksum and attaches the zip and checksum to the release. You can set the `FFMPEG_SHA256` repo variable to pin the FFmpeg bundle CI uses.
+**Releasing:** bump the version in `pyproject.toml`, `version_info.txt`, `src/utils/enums.py`, `scripts/build.bat`, `src/gui/webapp/web/index.html`, and `src/gui/webapp/web/app.js`, update `README.md` and add `docs/releases/vX.Y.Z.md`, commit, and push a `vX.Y.Z` tag. CI checks the checksum and attaches the zip, checksum, and Sigstore attestation to the release. You can set the `FFMPEG_SHA256` repo variable to pin the FFmpeg bundle CI uses.
 
 **Code signing (optional):** add the base64 PFX and password as the `SIGNING_CERTIFICATE_BASE64` and `SIGNING_CERT_PASSWORD` repo secrets and CI will Authenticode-sign the exe. `scripts\set-signing-secrets.ps1` can set them from a local PFX if you have the GitHub CLI signed in. Without a cert, builds stay unsigned but still get Sigstore attestations.
 
-**Layout:** `src/gui/webapp/` has the loopback API (`server.py`), state (`state.py`, `storage.py`), paths (`paths.py`), the update checker (`updater.py`) and the web UI (`web/`). Trimming lives in `video_editor.py`.
+**Layout:** `src/gui/webapp/` has the loopback API (`server.py`), state (`state.py`, `storage.py`), paths (`paths.py`), launcher (`launcher.py`), guided cookie helper (`cookie_import.py`), the update checker (`updater.py`) and the web UI (`web/`). Trimming lives in `video_editor.py`.
 
 **Dependencies:** `curl_cffi` and `requests` for HTTP, `pywebview` for the WebView2 window, `telethon` for optional Telegram upload, `ffmpeg-python` for some legacy conversion helpers.
 
