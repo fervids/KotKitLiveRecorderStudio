@@ -909,6 +909,7 @@ class RecordingJob:
         self.stats.started_at = session_start
         self.stats.elapsed = 0
         self.stats.bytes_written = 0
+        self._push_stats()
         last_disk_check = 0.0
         # A duration/disk limit ends the whole job; a stall only rotates CDNs.
         abort_job = False
