@@ -23,6 +23,10 @@ const state = {
   hls: null,
   view: (() => { try { return localStorage.getItem("tk.view") || "hero"; } catch (_) { return "hero"; } })(),
   gridPlayers: {},
+  // Tile players the *user* explicitly started beyond the autoplay cap.
+  // Kept as a set of lowercased usernames; survive grid rebuilds so clicking
+  // "play" on a paused tile is not lost by the next SSE update.
+  gridPlaying: new Set(),
   // Names (lowercased) currently being resolved by quick-add, and accounts
   // that resolved offline but stay queued in Multiview as placeholder tiles.
   pendingAdds: new Set(),
@@ -814,6 +818,31 @@ function destroyGridPlayers() {
   state.tileControllers = {};
 }
 
+// The number of Multiview tiles allowed to *autoplay* at once. Every player
+// decodes a live feed and lays claim to GPU/surface memory; beyond a machine-
+// specific count the Chromium renderer itself can die — and with it the whole
+// window, since the app shuts its API down when the UI closes. Live accounts
+// past this cap still render as click-to-play placeholders, so the cap is
+// about concurrent decoders, not about how many feeds you can see.
+function gridPlayerLimit() {
+  const raw = Number(state.settings && state.settings.grid_max_tiles) || 4;
+  return Math.max(1, Math.min(9, raw));
+}
+
+function isGridPlaying(name) {
+  return state.gridPlaying.has(userKey(name));
+}
+
+function evictPausedPlayer(skip) {
+  // The click that pushed us over the cap may only evict a *different* tile:
+  // drop the playing tile with the fewest viewers to return to the cap.
+  if (state.gridPlaying.size <= gridPlayerLimit()) return;
+  const asc = state.accounts
+    .filter((a) => a.live && isGridPlaying(a.username) && a.username !== skip)
+    .sort((a, b) => (a.viewers || 0) - (b.viewers || 0));
+  if (asc.length) state.gridPlaying.delete(userKey(asc[0].username));
+}
+
 /* Size the multiview grid so every tile fits on screen at once. Tiles are
    assumed to hold portrait (9:16) video, which TikTok lives almost always are. */
 function applyGridLayout() {
@@ -854,14 +883,16 @@ function renderStrip() {
   // while the Studio is hidden.
   if (!studioVisible()) return;
   const strip = $("#strip");
-  const live = state.accounts
+  const allLive = state.accounts
     .filter((a) => a.live)
-    .sort((a, b) => (b.viewers || 0) - (a.viewers || 0))
-    .slice(0, 9);
-  $("#stripCount").textContent = `${live.length} live · ${state.accounts.length} tracked`;
+    .sort((a, b) => (b.viewers || 0) - (a.viewers || 0));
+  $("#stripCount").textContent = `${allLive.length} live · ${state.accounts.length} tracked`;
   strip.classList.toggle("grid-mode", state.view === "grid");
 
-  if (state.view === "grid") return renderGrid(live);
+  if (state.view === "grid") return renderGrid(allLive);
+  // The hero-view strip never holds players (each tile click swaps the single
+  // hero feed), so it stays at the old decorative display cap of 9.
+  const live = allLive.slice(0, 9);
 
   destroyGridPlayers();
   strip.innerHTML = "";
@@ -943,6 +974,74 @@ function buildGridPlaceholder(m) {
   return el;
 }
 
+// A live feed whose player slot sits above the autoplay cap: shows cover and
+// info but no decoder, and plays when clicked (pausing the weakest tile to
+// stay within the cap). Beyond-cap tiles are what made Multiview spawn the
+// 6th concurrent decoded player on some machines — keep them cheap.
+function buildPausedTile(acc) {
+  const el = document.createElement("div");
+  el.className = "tile video is-paused";
+  el.dataset.user = acc.username;
+  const ambient = acc.cover || acc.avatar || "";
+  if (ambient) {
+    el.style.setProperty("--tile-ambient", `url(${JSON.stringify(ambient)})`);
+    el.classList.add("has-ambient");
+  }
+  el.innerHTML = `
+    <div class="tile-pause-btn" title="Play this live feed (pauses the weakest tile)"><i></i><span>PLAY</span></div>
+    <div class="tile-fallback">${esc(initial(acc.username))}</div>
+    <div class="tile-shade"></div>
+    <div class="tile-badge${isRecording(acc) ? " rec" : ""}"><i></i>${isRecording(acc) ? "REC" : "LIVE"}</div>
+    <div class="tile-actions">
+      <button data-play title="Play this live feed (pauses the weakest tile)">▶</button>
+    </div>
+    <div class="expand-hint" data-expand title="Open in hero player"></div>
+    <div class="tile-body">
+      <div class="tile-name">@${esc(acc.username)}</div>
+      <div class="tile-meta">${fmtNum(acc.viewers)} watching</div>
+    </div>`;
+  el.querySelector("[data-play]").addEventListener("click", (e) => {
+    e.stopPropagation();
+    playGridTile(acc);
+  });
+  el.querySelectorAll("[data-expand]").forEach((n) =>
+    n.addEventListener("click", () => {
+      setView("hero");
+      playHero(acc, 0, true);
+    })
+  );
+  return el;
+}
+
+function playGridTile(acc) {
+  if (!acc || !acc.live) return;
+  state.gridPlaying.add(userKey(acc.username));
+  evictPausedPlayer(acc.username);
+  renderStrip(); // membership changed: rebuild the grid with the new slotting
+  const el = $(`.tile.video[data-user="${CSS.escape(acc.username)}"]`);
+  const video = el && el.querySelector("video");
+  if (el && video) startTilePlayer(acc, video, el);
+}
+
+async function pauseGridTile(acc) {
+  // Tear the tile's decoder down for real (data acquisition and memory stop),
+  // then free the slot so the next render draws it as a paused placeholder.
+  const entry = state.gridPlayers[acc.username];
+  if (entry) {
+    try { entry.pause(); entry.destroy(); } catch (_) {}
+    delete state.gridPlayers[acc.username];
+  }
+  const el = $(`.tile.video[data-user="${CSS.escape(acc.username)}"]`);
+  if (el) {
+    const v = el.querySelector("video");
+    if (v) {
+      try { v.pause(); v.removeAttribute("src"); v.load(); } catch (_) {}
+    }
+  }
+  state.gridPlaying.delete(userKey(acc.username));
+  renderStrip();
+}
+
 function renderGrid(live) {
   if (!studioVisible()) return;
   const strip = $("#strip");
@@ -964,7 +1063,7 @@ function renderGrid(live) {
     seen.add(key);
     members.push({ key, username, acc: acc || null, player });
   };
-  live.forEach((a) => addMember(a.username, a, true));
+  live.forEach((a, i) => addMember(a.username, a, isGridPlaying(a.username) || i < gridPlayerLimit()));
   state.pendingAdds.forEach((key) => {
     const acc = findAccount(key);
     addMember(acc?.username || key, acc);
@@ -973,6 +1072,14 @@ function renderGrid(live) {
     const acc = findAccount(key);
     if (acc && !acc.live) addMember(acc.username, acc);
   });
+
+  // A tile the user played stays reserved only while the account is still
+  // tracked and live; an offline/removed account must free its slot instead
+  // of silently reserving a decoder the next time it streams.
+  for (const name of [...state.gridPlaying]) {
+    const acc = state.accounts.find((a) => userKey(a.username) === name);
+    if (!acc || !acc.live) state.gridPlaying.delete(name);
+  }
 
   // Only a real player <-> placeholder slot change rebuilds the grid. A
   // pending -> queued transition keeps both the key and the slot kind, so the
@@ -983,12 +1090,12 @@ function renderGrid(live) {
   const playerSig = members.filter((m) => m.player).map((m) => m.key).sort().join("|");
   if (playerSig === gridSignature && strip.querySelector(".tile.video")) {
     const slots = new Set(members.filter((m) => !m.player).map((m) => m.key));
-    strip.querySelectorAll(".tile.video.is-pending, .tile.video.is-queued").forEach((el) => {
+    strip.querySelectorAll(".tile.video.is-pending, .tile.video.is-queued, .tile.video.is-paused").forEach((el) => {
       if (!slots.has(userKey(el.dataset.user))) el.remove();
     });
     members.filter((m) => !m.player && !strip.querySelector(
       `.tile.video[data-user="${CSS.escape(m.username)}"]`)).forEach((m) => {
-        strip.appendChild(buildGridPlaceholder(m));
+        strip.appendChild(m.acc && m.acc.live ? buildPausedTile(m.acc) : buildGridPlaceholder(m));
       });
     updateGridMeta(live);
     applyGridLayout();
@@ -999,7 +1106,7 @@ function renderGrid(live) {
   strip.innerHTML = "";
 
   if (!members.length) {
-    strip.innerHTML = `<div class="strip-empty">No one is live right now. Add an @username above to check them here — Multiview shows up to 9 live feeds at once.</div>`;
+    strip.innerHTML = `<div class="strip-empty">No one is live right now. Add an @username above to check them here — Multiview plays up to ${gridPlayerLimit()} live feeds at once, further feeds stay paused until clicked.</div>`;
     return;
   }
 
@@ -1016,7 +1123,7 @@ function renderGrid(live) {
     if (!m.player) {
       // Placeholder tiles deliberately have no <video>: only live members
       // may start a stream player.
-      strip.appendChild(buildGridPlaceholder(m));
+      strip.appendChild(m.acc && m.acc.live ? buildPausedTile(m.acc) : buildGridPlaceholder(m));
       return;
     }
 
@@ -1027,6 +1134,7 @@ function renderGrid(live) {
       <div class="tile-shade"></div>
       <div class="tile-badge${isRecording(acc) ? " rec" : ""}"><i></i>${isRecording(acc) ? "REC" : "LIVE"}</div>
       <div class="tile-actions">
+        <button data-pause title="Pause this feed">❚ ❚</button>
         <button data-rec class="${isRecording(acc) ? "rec" : ""}" ${isBusy(acc) ? "disabled" : ""}>${recButtonText(acc)}</button>
         <button data-expand>Expand</button>
       </div>
@@ -1046,6 +1154,10 @@ function renderGrid(live) {
     el.querySelector("[data-rec]").addEventListener("click", (e) => {
       e.stopPropagation();
       toggleRecord(acc);
+    });
+    el.querySelector("[data-pause]").addEventListener("click", (e) => {
+      e.stopPropagation();
+      pauseGridTile(acc);
     });
     // Only live members reach this branch; placeholders have no video element.
     startTilePlayer(acc, el.querySelector("video"), el);
@@ -3015,6 +3127,7 @@ function fillSettings() {
   $("#setPoll").value = s.poll_interval ?? 90;
   $("#setMax").value = s.max_concurrent ?? 9;
   $("#setCheckConc").value = s.check_concurrency ?? 3;
+  $("#setGridMax").value = s.grid_max_tiles ?? 4;
   $("#setRateSaver").checked = s.rate_saver !== false;
   $("#setOfflineBackoff").value = s.offline_backoff_max ?? 900;
   $("#setUseTikrec").checked = s.use_tikrec !== false;
@@ -3078,6 +3191,7 @@ async function saveSettings(savedMessage = "Settings saved") {
     poll_interval: Math.max(65, Number($("#setPoll").value) || 90),
     max_concurrent: Math.max(1, Math.min(16, Number($("#setMax").value) || 9)),
     check_concurrency: Math.max(1, Math.min(8, Number($("#setCheckConc").value) || 3)),
+    grid_max_tiles: Math.max(1, Math.min(9, Number($("#setGridMax").value) || 4)),
     rate_saver: $("#setRateSaver").checked,
     offline_backoff_max: Math.max(65, Math.min(7200, Number($("#setOfflineBackoff").value) || 900)),
     use_tikrec: $("#setUseTikrec").checked,
@@ -3860,6 +3974,7 @@ $("#resetSettings").addEventListener("click", async () => {
   $("#setPoll").value = 90;
   $("#setMax").value = 9;
   $("#setCheckConc").value = 3;
+  $("#setGridMax").value = 4;
   $("#setRateSaver").checked = true;
   $("#setOfflineBackoff").value = 900;
   $("#setUseTikrec").checked = true;

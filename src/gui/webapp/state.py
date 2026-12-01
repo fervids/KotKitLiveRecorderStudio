@@ -113,6 +113,10 @@ DEFAULT_SETTINGS = {
     "telegram": False,
     "preview_quality": "best",
     "strip_limit": 9,
+    # Multiview decoder budget: how many tiles may autoplay at once. Past
+    # ~4-5 concurrent decoders some GPUs/drivers take the whole window down,
+    # so the cap defaults low; extra feeds render click-to-play instead.
+    "grid_max_tiles": 4,
     "min_free_gb": 5,
     "retention_days": 0,
     "max_recording_seconds": 0,

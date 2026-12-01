@@ -530,6 +530,31 @@ body.mv .strip.grid-mode .tile.video { aspect-ratio: auto; min-height: 0; height
 .tile.video.is-pending.is-queued .tile-badge i { background: var(--accent-hover); }
 .tile.video.is-pending .tile-actions,
 .tile.video.is-queued .tile-actions { opacity: 1; }
+.tile.video.is-paused { border-style: dashed; opacity: .8; cursor: default; }
+.tile.video.is-paused .tile-badge i { background: var(--muted); }
+.tile.video.is-paused .tile-actions { opacity: 1; }
+.tile.video:not(.is-paused) .tile-pause-btn { display: none; }
+/* A centre badge that says PLAY without any decode work happening. */
+.tile.video.is-paused .tile-pause-btn {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: rgba(10, 10, 14, .82);
+  backdrop-filter: blur(3px);
+  color: var(--text);
+  font-weight: 700;
+  font-size: 12px;
+  letter-spacing: .4px;
+  text-transform: uppercase;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 2;
+}
 .tile-spinner {
   position: absolute; top: 50%; left: 50%; z-index: 2;
   width: 22px; height: 22px; margin: -11px 0 0 -11px;

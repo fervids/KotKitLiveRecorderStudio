@@ -1538,6 +1538,7 @@ class Handler(BaseHTTPRequestHandler):
                 for key, default, minimum, maximum, integer in (
                     ("poll_interval", 90, 65, None, True),
                     ("check_concurrency", 3, 1, 8, True),
+                    ("grid_max_tiles", 4, 1, 9, True),
                     ("offline_backoff_max", 900, 65, 7200, True),
                     ("min_free_gb", 0, 0, None, False),
                     ("retention_days", 0, 0, None, True),

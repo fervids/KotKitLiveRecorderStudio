@@ -435,6 +435,9 @@
               <label>Concurrent live checks
                 <input class="input" id="setCheckConc" type="number" min="1" max="8" />
               </label>
+              <label>Max autoplay tiles (Multiview) <span class="muted">(extra live feeds render paused, click to play — high values can crash the window on weak GPUs)</span>
+                <input class="input" id="setGridMax" type="number" min="1" max="9" />
+              </label>
               <label class="check">
                 <input type="checkbox" id="setRateSaver" />
                 Rate-limit saver (batch liveness gate + offline backoff)
