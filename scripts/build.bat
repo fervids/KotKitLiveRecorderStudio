@@ -2,6 +2,10 @@
 setlocal
 cd /d "%~dp0.."
 
+rem --- keep build output tidy: intermediate logs live in %TEMP%, not the tree ---
+set "BUILD_TEST_LOG=%TEMP%\tiktok-build-tests.log"
+set "BUILD_PYI_LOG=%TEMP%\tiktok-build-pyinstaller.log"
+
 rem --- find the build Python: prefer the local venv, fall back to py -3 ---
 set "PY="
 if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
@@ -70,19 +74,27 @@ if /I "%SKIP_TESTS%"=="1" (
   echo [i] SKIP_TESTS=1 - skipping the unit-test preflight.
 ) else (
   echo [1/3] Running unit tests...
-  %PY% -m unittest discover -s tests -t .
+  if exist "%BUILD_TEST_LOG%" del /q "%BUILD_TEST_LOG%" >nul 2>nul
+  %PY% -m unittest discover -s tests -t . >"%BUILD_TEST_LOG%" 2>&1
   if errorlevel 1 (
     echo [!] Unit tests failed; build aborted.
+    echo     Full log: %BUILD_TEST_LOG%
+    powershell -NoProfile -Command "Get-Content -LiteralPath '%BUILD_TEST_LOG%' -Tail 50"
     goto :fail
   )
+  echo [i] Unit tests passed.
 )
 
 echo [2/3] Building the windowed one-folder app with PyInstaller...
-%PY% -m PyInstaller --noconfirm --clean build.spec
+if exist "%BUILD_PYI_LOG%" del /q "%BUILD_PYI_LOG%" >nul 2>nul
+%PY% -m PyInstaller --noconfirm --clean build.spec >"%BUILD_PYI_LOG%" 2>&1
 if errorlevel 1 (
-  echo [!] PyInstaller failed; see the output above for details.
+  echo [!] PyInstaller failed; see the log below.
+  echo     Full log: %BUILD_PYI_LOG%
+  powershell -NoProfile -Command "Get-Content -LiteralPath '%BUILD_PYI_LOG%' -Tail 60"
   goto :fail
 )
+echo [i] PyInstaller build succeeded.
 if not exist "dist\TikTokLiveRecorder\TikTokLiveRecorder.exe" (
   echo [!] PyInstaller did not produce dist\TikTokLiveRecorder\TikTokLiveRecorder.exe.
   goto :fail
@@ -160,6 +172,11 @@ if not exist "%STAGE%.zip.sha256" (
   echo [!] Failed to create the release checksum file.
   goto :fail
 )
+
+rem --- remove intermediate build clutter, keeping only the release artifacts ---
+if exist "dist\TikTokLiveRecorder" rmdir /s /q "dist\TikTokLiveRecorder"
+if exist "build" rmdir /s /q "build"
+if exist "%BUILD_PYI_LOG%" del /q "%BUILD_PYI_LOG%" >nul 2>nul
 
 echo.
 echo [OK] Build complete.
