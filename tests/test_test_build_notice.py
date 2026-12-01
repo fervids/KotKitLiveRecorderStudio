@@ -49,6 +49,9 @@ class TestBuildFlagTests(unittest.TestCase):
             self.assertFalse(server_mod.test_build())
 
     def test_marker_file_marks_test_build(self):
+        # builders set TLR_TEST_BUILD in the env on the testing branch; clear it
+        # so the marker-file check is exercised on its own.
+        self._set_env(None)
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / "test_build"
             self.assertFalse(server_mod.test_build(marker=marker))
@@ -96,6 +99,18 @@ class TestBuildUiTests(unittest.TestCase):
         self.assertIn("TEST_BUILD_TITLE", js)
 
     def test_boot_page_bakes_the_notice(self):
+        # Ambient TLR_TEST_BUILD (build.bat sets it on the testing branch) cannot
+        # leak into "unflagged" expectations.
+        old = os.environ.get("TLR_TEST_BUILD")
+        os.environ.pop("TLR_TEST_BUILD", None)
+
+        def restore_old():
+            if old is None:
+                os.environ.pop("TLR_TEST_BUILD", None)
+            else:
+                os.environ["TLR_TEST_BUILD"] = old
+
+        self.addCleanup(restore_old)
         boot_template = (server_mod.WEB_DIR / "loading.html").read_text(
             encoding="utf-8"
         )
