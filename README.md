@@ -307,7 +307,13 @@ Tests (557 tests):
 
 ## Changelog
 
-**7.7.9** (current)
+**7.7.10** (current)
+- Closing the app window now minimizes to the system tray instead of quitting: the tray icon restores the window and is the only way to fully exit (X no longer kills the app), and the notice balloon tells you the app is still running.
+- Multiview autoplay is capped by a new `grid_max_tiles` setting (default 4, clamped 1–9) so six simultaneous live decoders can't crash the WebView2 window; extra live feeds stay click-to-play, and playing/paused tiles stay stable.
+- Account avatars are cached on disk so the Accounts panel renders without waiting for each image.
+- Recording status is pushed when capture actually starts, and batch/quick-add state changes flow through the same paths.
+
+**7.7.9**
 - Recording downloads route through the browser identity now — every FLV/HLS pull used to announce `python-requests`; media requests also carry Chrome's fetch metadata (`Sec-Fetch-Dest: video`, `no-cors`, origin-only `Referer`).
 - Browser profiles are constrained to the majors the installed `curl_cffi` can impersonate natively (136, 142, 145, 146, 150, 151, 152), with per-major OS truthfulness: the User-Agent, client hints and identity query fields no longer contradict the TLS handshake's platform.
 - The followers/msToken flow is rebuilt on live data: per-request timestamps, per-instance `odinId`, per-user `verifyFp` from cookies, per-page msToken rotation, and the stale static signature block removed.
