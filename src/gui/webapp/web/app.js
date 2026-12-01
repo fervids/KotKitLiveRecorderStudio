@@ -1045,6 +1045,9 @@ function playGridTile(acc) {
   state.gridPlaying.add(userKey(acc.username));
   state.gridPaused.delete(userKey(acc.username));  // an explicit pause is over
   evictPausedPlayer(acc.username);
+  // Force a real rebuild: the clicked tile was a paused placeholder, so an
+  // in-place reconciliation would drop it instead of spawning its player.
+  gridSignature = "";
   renderStrip(); // membership changed: rebuild the grid with the new slotting
   const el = $(`.tile.video[data-user="${CSS.escape(acc.username)}"]`);
   const video = el && el.querySelector("video");
@@ -1070,6 +1073,17 @@ async function pauseGridTile(acc) {
   // Within the autoplay cap the slot maker would immediately hand the tile
   // a decoder again; recording the pause prevents that silent resume.
   state.gridPaused.add(userKey(acc.username));
+  // Keep the signature in sync so a later render does not treat this as a
+  // full player-set change and rebuild (pause) every other preview.
+  const _live = state.accounts.filter((a) => a.live)
+    .sort((a, b) => (b.viewers || 0) - (a.viewers || 0));
+  const _cap = gridPlayerLimit();
+  gridSignature = _live
+    .map((a, i) => (isGridPlaying(a.username) || (i < _cap && !isGridPaused(a.username)))
+      ? userKey(a.username) : null)
+    .filter(Boolean)
+    .sort()
+    .join("|");
   // Swap only this tile to its paused placeholder so the other live previews
   // keep playing instead of rebuilding the whole grid (which paused all of them).
   const tile = $(`.tile.video[data-user="${CSS.escape(acc.username)}"]`);
