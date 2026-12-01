@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import webbrowser
@@ -505,11 +506,16 @@ def _open_native_window(url: str, title: str = WINDOW_TITLE):
         def on_closing():
             if _quitting:
                 return True
-            try:
-                window.hide()
-            except Exception as exc:
-                logger.warning("Could not hide the window: %s", exc)
-            _notify_background()
+            # Hide on a short delay so the FormClosing handler can return and
+            # cancel the close before we touch the window again.
+            def _hide_later():
+                time.sleep(0.15)
+                try:
+                    window.hide()
+                except Exception as exc:
+                    logger.warning("Could not hide the window: %s", exc)
+                _notify_background()
+            threading.Thread(target=_hide_later, daemon=True).start()
             return False
 
         window.events.closing += on_closing
