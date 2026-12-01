@@ -1070,7 +1070,13 @@ async function pauseGridTile(acc) {
   // Within the autoplay cap the slot maker would immediately hand the tile
   // a decoder again; recording the pause prevents that silent resume.
   state.gridPaused.add(userKey(acc.username));
-  renderStrip();
+  // Swap only this tile to its paused placeholder so the other live previews
+  // keep playing instead of rebuilding the whole grid (which paused all of them).
+  const tile = $(`.tile.video[data-user="${CSS.escape(acc.username)}"]`);
+  if (tile) {
+    tile.replaceWith(buildPausedTile(acc));
+    applyGridLayout();
+  }
 }
 
 function isGridPaused(name) {
