@@ -122,6 +122,23 @@ def ui_alive(max_age: float = 6.0) -> bool:
     with _UI_LOCK:
         return (time.monotonic() - _UI_LAST_SEEN) < max_age
 
+
+def cookie_gate_needed() -> bool:
+    """True only when cookies are missing and the user has not opted out."""
+    if STATE.settings.get("cookie_gate_ack") is True:
+        return False
+    profiles = read_cookie_profiles()
+    if not profiles:
+        return True
+    with STATE.lock:
+        accounts = list(STATE.accounts.values())
+    return any(not a.get("cookie_profile") for a in accounts)
+
+
+def ack_cookie_gate() -> None:
+    STATE.settings["cookie_gate_ack"] = True
+    STATE.save()
+
 # One bounded executor + one semaphore caps every expensive operation
 # (optimise, repair, trim) instead of spawning an unbounded thread per request.
 _HEAVY_POOL = ThreadPoolExecutor(max_workers=HEAVY_WORKERS, thread_name_prefix="heavy")
@@ -950,6 +967,8 @@ class Handler(BaseHTTPRequestHandler):
                         "outcome_count": counts.get("outcome_count", 0),
                     }
                 )
+            if path == "/api/cookie-gate":
+                return self._json({"show": cookie_gate_needed()})
             if path == "/api/cookie-profiles":
                 return self._json({"profiles": cookie_profiles_public()})
             if path == "/api/cookie-import/status":
@@ -1301,6 +1320,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._body()
                 touch_ui()
                 return self._json({"ok": True})
+            if path == "/api/cookie-gate/ack":
+                self._body()
+                ack_cookie_gate()
+                return self._json({"ok": True, "show": False})
             if path == "/api/cookie-import/start":
                 self._body()
                 with _COOKIE_IMPORT_LOCK:

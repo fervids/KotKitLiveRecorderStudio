@@ -124,6 +124,7 @@ DEFAULT_SETTINGS = {
     "notify_sound": True,
     "encoder": "auto",
     "rate_saver": True,
+    "cookie_gate_ack": False,
     "offline_backoff_max": 900,
     # Humanised pacing / browser identity. Conservative defaults only slow
     # requests down; they never bypass a server-side limit or challenge.

@@ -169,7 +169,6 @@ function startUiHeartbeat() {
 }
 
 /* --------------------------------------------------------------- cookies */
-const COOKIE_GATE_KEY = "tlr_cookie_gate_ack";
 let cookieWarningDismissed = false;
 
 function cookieWarningNeeded() {
@@ -208,11 +207,18 @@ function closeCookieGate() {
   modal.setAttribute("aria-hidden", "true");
 }
 
-function maybeShowCookieGate() {
+async function ackCookieGateServer() {
+  try { await api("/api/cookie-gate/ack", { method: "POST", body: "{}" }); } catch (_) {}
+}
+
+async function maybeShowCookieGate() {
+  // The ack lives in the app's own state, not browser localStorage: the Edge
+  // fallback uses a new profile folder on each launch, so localStorage-based
+  // dismissal reappeared every run even after cookies were configured.
   try {
-    if (localStorage.getItem(COOKIE_GATE_KEY)) return;
+    const res = await api("/api/cookie-gate");
+    if (res.show) openCookieGate();
   } catch (_) {}
-  openCookieGate();
 }
 
 let cookieHelperTimer = 0;
@@ -280,7 +286,7 @@ function closeCookieHelper() {
 }
 
 function ackCookieGateForHelper() {
-  try { localStorage.setItem(COOKIE_GATE_KEY, "1"); } catch (_) {}
+  ackCookieGateServer();
   closeCookieGate();
   cookieWarningDismissed = false;
   applyCookieWarning();
@@ -288,7 +294,7 @@ function ackCookieGateForHelper() {
 }
 
 function ackCookieGate(setup) {
-  try { localStorage.setItem(COOKIE_GATE_KEY, "1"); } catch (_) {}
+  ackCookieGateServer();
   closeCookieGate();
   if (setup) {
     cookieWarningDismissed = false;
@@ -3260,6 +3266,9 @@ async function bootstrap() {
     renderAll();
     renderLogs();
     loadCookieProfiles();  // keep the nav badge accurate before the page is visited
+    // A user who already chose "continue without cookies" (or set one up)
+    // should not be warned again on every launch.
+    cookieWarningDismissed = !!state.settings.cookie_gate_ack;
     applyCookieWarning();
     setView(state.view);
     connectSSE();

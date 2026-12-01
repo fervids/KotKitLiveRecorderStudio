@@ -78,16 +78,36 @@ class CookieSetupUiTests(unittest.TestCase):
         for element_id in ("cookieGate", "cookieGateSetup", "cookieGateContinue"):
             self.assertIn(f'id="{element_id}"', self.html)
         for hook in (
-            "COOKIE_GATE_KEY", "function maybeShowCookieGate()",
-            "function openCookieGate()", "function closeCookieGate()",
-            "function ackCookieGate(", "maybeShowCookieGate();",
+            "async function maybeShowCookieGate()", "function openCookieGate()",
+            "function closeCookieGate()", "function ackCookieGate(",
+            "maybeShowCookieGate();",
         ):
             self.assertIn(hook, self.js)
         self.assertIn("cookie-gate-dialog", self.css)
 
-    def test_gate_shows_exactly_once(self):
-        self.assertIn('localStorage.getItem(COOKIE_GATE_KEY)', self.js)
-        self.assertIn('localStorage.setItem(COOKIE_GATE_KEY, "1")', self.js)
+    def test_gate_uses_persistent_app_state_not_browser_storage(self):
+        self.assertIn("async function maybeShowCookieGate()", self.js)
+        self.assertIn('api("/api/cookie-gate")', self.js)
+        self.assertIn('api("/api/cookie-gate/ack"', self.js)
+        self.assertNotIn("tlr_cookie_gate_ack", self.js)
+        self.assertNotIn("localStorage.getItem(COOKIE_GATE_KEY)", self.js)
+        server = (Path(ROOT) / "src" / "gui" / "webapp" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("def cookie_gate_needed()", server)
+        self.assertIn("def ack_cookie_gate()", server)
+        self.assertIn('path == "/api/cookie-gate"', server)
+        self.assertIn('path == "/api/cookie-gate/ack"', server)
+        state = (Path(ROOT) / "src" / "gui" / "webapp" / "state.py").read_text(encoding="utf-8")
+        self.assertIn('"cookie_gate_ack": False', state)
+
+    def test_gate_is_skipped_when_cookies_are_configured(self):
+        server = (Path(ROOT) / "src" / "gui" / "webapp" / "server.py").read_text(encoding="utf-8")
+        self.assertIn('if STATE.settings.get("cookie_gate_ack") is True:', server)
+        self.assertIn("if not profiles:\n        return True", server)
+        self.assertIn('return any(not a.get("cookie_profile") for a in accounts)', server)
+
+    def test_step_number_css_does_not_style_inline_bold_text(self):
+        self.assertIn(".cookie-steps > div > b {", self.css)
+        self.assertNotIn(".cookie-steps b {", self.css)
 
     def test_banner_tracks_profiles_and_account_assignment(self):
         self.assertIn("state.cookieProfiles = data.profiles || []", self.js)
