@@ -337,6 +337,20 @@ async function checkForUpdates() {
   } catch (e) { toast(e.message, "error"); }
 }
 
+/* -------------------------------------------------------------- test build */
+// A test build (testing branch / TLR_TEST_BUILD=1) announces itself: sidebar
+// tag + persistent banner + window title. Nothing here can be dismissed: the
+// point is that nobody mistakes a test build for a release.
+const TEST_BUILD_TITLE = "TEST BUILD — TikTok Live Recorder — Studio";
+
+function applyTestBuild(isTest) {
+  const tag = $("#testBuildTag");
+  if (tag) tag.hidden = !isTest;
+  const banner = $("#testBuildBanner");
+  if (banner) banner.hidden = !isTest;
+  if (isTest) document.title = TEST_BUILD_TITLE;
+}
+
 let audioCtx = null;
 function playBeep(kind = "info") {
   if (state.settings.notify_sound === false) return;
@@ -3295,6 +3309,7 @@ async function bootstrap() {
     state.logs = data.logs || [];
     $("#version").textContent = data.version || "7.7.9";
     applyUpdateStatus(data.update);
+    applyTestBuild(data.test_build);
     fillSettings();
     renderAll();
     renderLogs();

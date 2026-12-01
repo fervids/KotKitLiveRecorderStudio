@@ -7,6 +7,7 @@ SPECPATH is injected by PyInstaller and points at the directory of this spec.
 
 import os
 import sys
+import tempfile
 
 from PyInstaller.utils.hooks import collect_all
 
@@ -70,6 +71,25 @@ for executable in ("ffmpeg.exe", "ffprobe.exe"):
 debug_console = os.environ.get("TLR_DEBUG_CONSOLE", "").strip().lower() in {
     "1", "true", "yes", "on",
 }
+
+# TLR_TEST_BUILD=1 marks the output as a test build. scripts/build.bat sets it
+# automatically when the current git branch is "testing" (those are exactly
+# the builds CI ships as download artifacts, never to Releases). The marker
+# file travels with the bundle next to gui/webapp/, where
+# server.py::test_build() looks for it (same filename — keep in sync).
+# Running from a source checkout cannot embed it, so dev test runs set the
+# variable at runtime instead.
+TEST_BUILD_MARKER = "test_build"
+test_build = os.environ.get("TLR_TEST_BUILD", "").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+if test_build:
+    marker = os.path.join(
+        tempfile.mkdtemp(prefix="tlr-test-build-"), TEST_BUILD_MARKER
+    )
+    with open(marker, "w", encoding="utf-8") as fh:
+        fh.write("test build")
+    datas.append((marker, os.path.join("gui", "webapp")))
 
 # curl_cffi ships an abi3t extension (_wrapper.pyd) that imports python3t.dll
 # from CPython's abi3t-compat directory. PyInstaller bundles python315.dll but

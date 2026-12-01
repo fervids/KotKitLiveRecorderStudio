@@ -30,6 +30,9 @@ src/cookies-*.json
 # Local test captures
 baseline_tests.txt
 
+# Test-build marker baked into bundles (see build.spec / server.py)
+src/gui/webapp/test_build
+
 # Recordings
 *.mp4
 *.flv

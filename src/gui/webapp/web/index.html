@@ -65,7 +65,9 @@
       <div class="engine-meta" id="engineMeta">0 recording · 0 live</div>
       <div class="engine-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
     </div>
-    <div class="side-foot">Local only · v<span id="version">7.7.9</span></div>
+    <div class="side-foot">Local only · v<span id="version">7.7.9</span>
+      <span class="test-tag" id="testBuildTag" hidden title="This is a test build">TEST BUILD</span>
+    </div>
   </aside>
 
   <main class="main">
@@ -88,6 +90,15 @@
     </header>
 
     <div class="content">
+      <!-- Test builds say so explicitly: separate, persistent banner that
+           never auto-dismisses and never depends on an update check. -->
+      <div class="update-banner is-warn" id="testBuildBanner" hidden role="status" aria-live="polite">
+        <div class="update-banner-icon" aria-hidden="true">⚠</div>
+        <div class="update-banner-copy">
+          <strong>TEST BUILD — not a release</strong>
+          <span>This is a test build from the testing branch: expect bugs, and don't share, publish or rely on it. Stable builds come from version tags.</span>
+        </div>
+      </div>
       <div class="update-banner" id="updateBanner" hidden role="status" aria-live="polite">
         <div class="update-banner-icon" aria-hidden="true">↻</div>
         <div class="update-banner-copy">

@@ -70,6 +70,27 @@ except Exception:  # pragma: no cover - only when the editor module is absent
 WEB_DIR = Path(__file__).resolve().parent / "web"
 VERSION = str(Info.VERSION)
 
+# A frozen build knows it is a test build through a marker file baked into
+# the bundle next to this module (build.spec embeds it when TLR_TEST_BUILD=1;
+# scripts/build.bat sets that on the "testing" branch) or through the same
+# environment variable when running from a source checkout.
+TEST_BUILD_MARKER = "test_build"
+_TEST_BUILD_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def test_build(marker: Path | None = None) -> bool:
+    """True when this running app is a test build.
+
+    Test builds come from the "testing" branch (CI ships those as download
+    artifacts only, never to Releases) or from a local run with
+    ``TLR_TEST_BUILD=1``. The notice is baked into the app, not stored in
+    user state: removing the marker or unsetting the variable turns it off.
+    """
+    if os.environ.get("TLR_TEST_BUILD", "").strip().lower() in _TEST_BUILD_TRUTHY:
+        return True
+    path = marker or (Path(__file__).resolve().parent / TEST_BUILD_MARKER)
+    return path.is_file()
+
 # Requests with a body are bounded: an unbounded (or negative) Content-Length
 # makes rfile.read() block forever or exhaust memory.
 MAX_BODY_BYTES = 1024 * 1024
@@ -953,7 +974,14 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/hls/"):
                 return self._hls(path, qs)
             if path == "/api/health":
-                return self._json({"ok": True, "version": VERSION, **STATE.health_public()})
+                return self._json(
+                    {
+                        "ok": True,
+                        "version": VERSION,
+                        "test_build": test_build(),
+                        **STATE.health_public(),
+                    }
+                )
             if path == "/api/ui/heartbeat":
                 touch_ui()
                 return self._json({"ok": True})
@@ -1591,6 +1619,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "version": VERSION,
             "update": UPDATER.status(),
+            "test_build": test_build(),
             "accounts": STATE.accounts_public(),
             "settings": STATE.settings,
             "stats": STATE.stats_public(),
