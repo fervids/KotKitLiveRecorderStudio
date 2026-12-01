@@ -3040,13 +3040,10 @@ async function saveSettings(savedMessage = "Settings saved") {
   if (saveBtn.disabled) return;
   saveBtn.disabled = true;
   saveBtn.textContent = "Saving…";
-  if (
-    $("#setNotifyAllLive").checked
-    && "Notification" in window
-    && Notification.permission === "default"
-  ) {
-    await Notification.requestPermission();
-  }
+  // Never await a permission prompt here: in WebView2 the native prompt can
+  // open behind the window and block forever, leaving the button stuck on
+  // "Saving…" even though nothing is actually being saved.
+  const wantsNotifications = $("#setNotifyAllLive").checked;
   const jitterMin = _numValue("#setJitterMinS", 3, 0, 300);
   const payload = {
     output_dir: $("#setOutput").value.trim(),
@@ -3092,6 +3089,13 @@ async function saveSettings(savedMessage = "Settings saved") {
     update_check_enabled: $("#setUpdateCheck").checked,
     theme: $("#setTheme").value === "light" ? "light" : "dark",
   };
+  // Safety net: never leave the button wedged on "Saving…" if a request hangs.
+  const guard = setTimeout(() => {
+    if (!saveBtn.disabled) return;
+    saveBtn.disabled = false;
+    saveBtn.textContent = "Save changes";
+    toast("Saving took too long — check Activity and try again.", "warn");
+  }, 15000);
   try {
     const res = await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
     state.settings = res.settings;
@@ -3100,9 +3104,16 @@ async function saveSettings(savedMessage = "Settings saved") {
     renderAccounts();
     $("#settingsDirty").textContent = "";
     toast(savedMessage, "success");
+    // Ask for notification permission only after the settings are safely
+    // saved, and never block the UI on the native prompt.
+    if (wantsNotifications && "Notification" in window
+        && Notification.permission === "default") {
+      Promise.resolve(Notification.requestPermission()).catch(() => {});
+    }
   } catch (e) {
     toast(e.message, "error");
   } finally {
+    clearTimeout(guard);
     saveBtn.disabled = false;
     saveBtn.textContent = "Save changes";
   }
