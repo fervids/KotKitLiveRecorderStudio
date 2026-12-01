@@ -30,13 +30,37 @@ class UiTileCapTests(unittest.TestCase):
 
     def test_grid_membership_honours_the_cap_and_clicked_tiles(self):
         body = function_source("renderGrid")
-        self.assertIn("isGridPlaying(a.username) || i < gridPlayerLimit()", body)
+        # Autoplay fills only up to the cap, user-started tiles always get a
+        # decoder, and a user-paused tile stays paused inside the cap too.
+        self.assertIn("isGridPlaying(a.username) || (i < gridPlayerLimit() && !isGridPaused(a.username))", body)
+
+    def test_user_paused_tiles_stay_paused_until_clicked(self):
+        body = function_source("renderGrid")
+        # A tile the user paused is dropped from both slotting sets once the
+        # account leaves the live list (offline/removed), so a future stream
+        # does not resurrect the pause.
+        self.assertIn("[...state.gridPaused]", body)
+
+    def test_paused_state_is_initialized(self):
+        self.assertIn("gridPaused: new Set()", APP_JS)
+
+    def test_play_clears_paused_state(self):
+        body = function_source("playGridTile")
+        self.assertIn("state.gridPaused.delete(userKey(acc.username))", body)
+
+    def test_pause_records_paused_state(self):
+        self.assertIn("state.gridPaused.add(userKey(acc.username));", APP_JS)
+
+    def test_is_grid_paused_helper_exists(self):
+        self.assertIn("function isGridPaused(name)", APP_JS)
 
     def test_clicked_tile_caps_autoplayed_players(self):
         body = function_source("evictPausedPlayer")
         # Over the cap: drop the weakest *other* player, never the tile clicked.
         self.assertIn("state.gridPlaying.size <= gridPlayerLimit()", body)
         self.assertIn("!== skip", body)
+        # The evicted tile is marked paused so it cannot immediately re-autoplay.
+        self.assertIn("state.gridPaused.add(userKey(asc[0].username))", body)
 
     def test_settings_save_and_fill_round_trip_the_value(self):
         self.assertIn('setGridMax").value = s.grid_max_tiles', function_source("fillSettings"))

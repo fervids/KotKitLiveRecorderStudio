@@ -27,6 +27,10 @@ const state = {
   // Kept as a set of lowercased usernames; survive grid rebuilds so clicking
   // "play" on a paused tile is not lost by the next SSE update.
   gridPlaying: new Set(),
+  // Live tiles the user explicitly paused. Survives grid rebuilds so a pause
+  // is never silently undone by the autoplay slotting on the next render -
+  // the tile stays paused until its PLAY button is clicked again.
+  gridPaused: new Set(),
   // Names (lowercased) currently being resolved by quick-add, and accounts
   // that resolved offline but stay queued in Multiview as placeholder tiles.
   pendingAdds: new Set(),
@@ -78,6 +82,10 @@ const state = {
     badgeTimer: 0,
   },
 };
+
+// Tracks the row currently being dragged; row handlers attach per built row,
+// so incremental updates never add duplicates.
+let dragName = null;
 
 /* ------------------------------------------------------------------ utils */
 const fmtNum = (n) => (n == null ? "—" : Number(n).toLocaleString());
@@ -854,7 +862,12 @@ function evictPausedPlayer(skip) {
   const asc = state.accounts
     .filter((a) => a.live && isGridPlaying(a.username) && a.username !== skip)
     .sort((a, b) => (a.viewers || 0) - (b.viewers || 0));
-  if (asc.length) state.gridPlaying.delete(userKey(asc[0].username));
+  if (asc.length) {
+    // The victim becomes an explicitly paused placeholder; without the mark
+    // a within-cap slot after eviction would promote it straight back.
+    state.gridPlaying.delete(userKey(asc[0].username));
+    state.gridPaused.add(userKey(asc[0].username));
+  }
 }
 
 /* Size the multiview grid so every tile fits on screen at once. Tiles are
@@ -1030,6 +1043,7 @@ function buildPausedTile(acc) {
 function playGridTile(acc) {
   if (!acc || !acc.live) return;
   state.gridPlaying.add(userKey(acc.username));
+  state.gridPaused.delete(userKey(acc.username));  // an explicit pause is over
   evictPausedPlayer(acc.username);
   renderStrip(); // membership changed: rebuild the grid with the new slotting
   const el = $(`.tile.video[data-user="${CSS.escape(acc.username)}"]`);
@@ -1053,7 +1067,14 @@ async function pauseGridTile(acc) {
     }
   }
   state.gridPlaying.delete(userKey(acc.username));
+  // Within the autoplay cap the slot maker would immediately hand the tile
+  // a decoder again; recording the pause prevents that silent resume.
+  state.gridPaused.add(userKey(acc.username));
   renderStrip();
+}
+
+function isGridPaused(name) {
+  return state.gridPaused.has(userKey(name));
 }
 
 function renderGrid(live) {
@@ -1077,7 +1098,11 @@ function renderGrid(live) {
     seen.add(key);
     members.push({ key, username, acc: acc || null, player });
   };
-  live.forEach((a, i) => addMember(a.username, a, isGridPlaying(a.username) || i < gridPlayerLimit()));
+  live.forEach((a, i) => addMember(
+    a.username,
+    a,
+    isGridPlaying(a.username) || (i < gridPlayerLimit() && !isGridPaused(a.username)),
+  ));
   state.pendingAdds.forEach((key) => {
     const acc = findAccount(key);
     addMember(acc?.username || key, acc);
@@ -1093,6 +1118,10 @@ function renderGrid(live) {
   for (const name of [...state.gridPlaying]) {
     const acc = state.accounts.find((a) => userKey(a.username) === name);
     if (!acc || !acc.live) state.gridPlaying.delete(name);
+  }
+  for (const name of [...state.gridPaused]) {
+    const acc = state.accounts.find((a) => userKey(a.username) === name);
+    if (!acc || !acc.live) state.gridPaused.delete(name);
   }
 
   // Only a real player <-> placeholder slot change rebuilds the grid. A
@@ -1321,31 +1350,31 @@ function avatarFallback(img) {
   img.outerHTML = esc(initial(img.dataset.user || ""));
 }
 
-function renderAccounts() {
-  const list = $("#accountsList");
-  list.innerHTML = "";
-  $("#accountsEmpty").classList.toggle("on", !state.accounts.length);
-  updateNavBadges();
+function accountRowDeltaKey(acc) {
+  // Exactly the fields a row renders. Job ticks stream elapsed/bytes through
+  // the accounts payload; those are not in the key, so a recording in
+  // progress no longer makes the accounts page rebuild rows every ~0.5s.
+  return [
+    acc.nickname, acc.title, acc.room_id, Boolean(acc.live),
+    Number(acc.viewers || 0), Number(acc.last_checked || 0),
+    (acc.tags || []).join(), String(acc.notes || ""), Number(acc.priority || 0),
+    Number(acc.cookie_profile ?? 0), Boolean(acc.auto_record), acc.avatar_cached || "",
+    // Record-button/recording state comes from job fields; transitions are
+    // rare, so including them does not reintroduce churn.
+    String(acc.job_status || "idle"), Boolean(acc.recording),
+  ].join("\u0001");
+}
 
+function buildAccountRow(acc, idx) {
+  const row = document.createElement("div");
+  row.className = "acc-row";
+  row.draggable = true;
+  row.dataset.username = acc.username;
+  row.dataset.idx = String(idx);
+  const recording = isRecording(acc);
   const anyAuto = state.accounts.some((a) => a.auto_record);
   const master = !!state.settings.auto_record;
-  const hint = $("#accountsHint");
-  if (hint) {
-    hint.textContent =
-      anyAuto && !master
-        ? "Auto-record is on for some accounts — enable the master switch in Settings."
-        : "Choose which accounts should be recorded automatically";
-    hint.classList.toggle("warn-text", anyAuto && !master);
-  }
-
-  state.accounts.forEach((acc, idx) => {
-    const row = document.createElement("div");
-    row.className = "acc-row";
-    row.draggable = true;
-    row.dataset.username = acc.username;
-    row.dataset.idx = String(idx);
-    const recording = isRecording(acc);
-    row.innerHTML = `
+  row.innerHTML = `
       <div class="acc-grip" title="Drag to reorder">
         <svg viewBox="0 0 16 16"><path d="M6 4h.01M6 8h.01M6 12h.01M10 4h.01M10 8h.01M10 12h.01" stroke-width="2"/></svg>
       </div>
@@ -1381,7 +1410,6 @@ function renderAccounts() {
         </button>
         <button class="mini-btn danger" data-act="remove" aria-label="Remove @${esc(acc.username)}">✕</button>
       </div>`;
-    list.appendChild(row);
 
     const checkBtn = row.querySelector('[data-act="check"]');
     checkBtn.addEventListener("click", async () => {
@@ -1441,13 +1469,10 @@ function renderAccounts() {
         toast("Account details saved", "success");
       } catch (e) { toast(e.message, "error"); }
     }
-  });
-  wireDragAndDrop();
-}
 
-function wireDragAndDrop() {
-  let dragName = null;
-  $$(".acc-row").forEach((row) => {
+    // Row wiring that incremental updates rely on: each freshly built row
+    // carries its own handlers, so repeated renderAccountsChanged() calls
+    // never accumulate duplicates.
     row.addEventListener("dragstart", (e) => {
       dragName = row.dataset.username;
       e.dataTransfer.setData("text/plain", dragName);  // required by Firefox
@@ -1484,7 +1509,58 @@ function wireDragAndDrop() {
         toast(e.message, "error");
       }
     });
+    return row;
+}
+
+function renderAccounts() {
+  const list = $("#accountsList");
+  list.innerHTML = "";
+  $("#accountsEmpty").classList.toggle("on", !state.accounts.length);
+  updateNavBadges();
+
+  const anyAuto = state.accounts.some((a) => a.auto_record);
+  const master = !!state.settings.auto_record;
+  const hint = $("#accountsHint");
+  if (hint) {
+    hint.textContent =
+      anyAuto && !master
+        ? "Auto-record is on for some accounts — enable the master switch in Settings."
+        : "Choose which accounts should be recorded automatically";
+    hint.classList.toggle("warn-text", anyAuto && !master);
+  }
+  state.accounts.forEach((acc, idx) => list.appendChild(buildAccountRow(acc, idx)));
+}
+
+// Job ticks (elapsed/bytes) tick the accounts payload without changing what a
+// row displays (live, viewers, last check, tags, toggle). Only rows whose
+// visible content changed are swapped in place — the whole list never
+// rebuilds on the ~0.5s broadcast cadence, so the page no longer flashes
+// while recording.
+function renderAccountsChanged(prev, next) {
+  const list = $("#accountsList");
+  if (prev.length !== next.length || next.some((a, i) => a.username !== prev[i].username)) {
+    renderAccounts();  // reorder/add/remove: in-place updates can no longer hold
+    return;
+  }
+  const rows = new Map();
+  for (const r of list.children) rows.set(userKey(r.dataset.username), r);
+  next.forEach((acc, idx) => {
+    if (accountRowDeltaKey(prev[idx]) === accountRowDeltaKey(acc)) return;
+    const row = rows.get(userKey(acc.username));
+    if (!row) return;  // partial state after an add/remove: next render fixes row order
+    list.replaceChild(buildAccountRow(acc, idx), row);
   });
+}
+
+function replaceAccountRow(acc) {
+  if (state.page !== "accounts") return;
+  const list = $("#accountsList");
+  const rows = new Map();
+  for (const r of list.children) rows.set(userKey(r.dataset.username), r);
+  const row = rows.get(userKey(acc.username));
+  if (!row) return;  // a new account's row arrives with the next full render
+  const idx = state.accounts.findIndex((a) => userKey(a.username) === userKey(acc.username));
+  list.replaceChild(buildAccountRow(acc, idx), row);
 }
 
 async function toggleRecord(acc) {
@@ -1527,43 +1603,78 @@ async function toggleRecord(acc) {
 }
 
 /* ---------------------------------------------------------------- sessions */
+function sessionLabel(status) {
+  return status === "converting" ? "converting"
+    : status === "stopping" ? "stopping"
+    : status === "starting" ? "starting" : "recording";
+}
+
+function buildSessionRow(acc, job, status) {
+  const elapsed = job.elapsed ?? acc.elapsed ?? 0;
+  const bytes = job.bytes_written ?? acc.bytes ?? 0;
+  const conv = status === "converting" || status === "stopping";
+  const el = document.createElement("div");
+  el.className = "session";
+  el.dataset.username = acc.username;
+  el.dataset.skey = status;
+  el.innerHTML = `
+    <div class="session-top">
+      <span class="session-name">@${esc(acc.username)}</span>
+      <span class="session-state ${conv ? "conv" : "rec"}">${sessionLabel(status)}</span>
+    </div>
+    <div class="session-meta"><span>${fmtDur(elapsed)}</span><span>${fmtBytes(bytes)}</span></div>
+    <div class="session-bar ${conv ? "" : "rec"}"><i style="${conv ? "width:100%" : ""}"></i></div>
+    <div class="session-actions">
+      <button class="mini-btn" data-hero>Preview</button>
+      <button class="mini-btn danger" data-stop ${isBusy(acc) ? "disabled" : ""}>${status === "converting" ? "Converting" : status === "stopping" ? "Stopping" : "Stop"}</button>
+    </div>`;
+  el.querySelector("[data-hero]").addEventListener("click", () => {
+    go("studio");
+    if (acc.live) playHero(acc, 0);
+  });
+  el.querySelector("[data-stop]").addEventListener("click", () => toggleRecord(acc));
+  return el;
+}
+
 function renderSessions() {
   const wrap = $("#sessions");
   const active = state.accounts.filter(
     (a) => isRecording(a) || recStatus(a) === "converting" || recStatus(a) === "stopping"
   );
   $("#sessionCount").textContent = `${active.length} active`;
-  wrap.innerHTML = "";
   if (!active.length) {
     wrap.innerHTML = '<div class="empty-mini">No active recordings.<br/>Pick a live account and hit record.</div>';
     return;
   }
-  active.forEach((acc) => {
+  const rows = new Map();
+  for (const r of wrap.children) rows.set(userKey(r.dataset.username), r);
+  for (const acc of active) {
+    const key = userKey(acc.username);
+    const row = rows.get(key);
+    rows.delete(key);
     const job = state.jobs[acc.username.toLowerCase()] || {};
     const status = recStatus(acc) === "idle" ? "recording" : recStatus(acc);
-    const elapsed = job.elapsed ?? acc.elapsed ?? 0;
-    const bytes = job.bytes_written ?? acc.bytes ?? 0;
-    const label = status === "converting" ? "converting" : status === "stopping" ? "stopping" : status === "starting" ? "starting" : "recording";
-    const el = document.createElement("div");
-    el.className = "session";
-    el.innerHTML = `
-      <div class="session-top">
-        <span class="session-name">@${esc(acc.username)}</span>
-        <span class="session-state ${status === "converting" || status === "stopping" ? "conv" : "rec"}">${label}</span>
-      </div>
-      <div class="session-meta"><span>${fmtDur(elapsed)}</span><span>${fmtBytes(bytes)}</span></div>
-      <div class="session-bar ${status === "converting" || status === "stopping" ? "" : "rec"}"><i style="${status === "converting" || status === "stopping" ? "width:100%" : ""}"></i></div>
-      <div class="session-actions">
-        <button class="mini-btn" data-hero>Preview</button>
-        <button class="mini-btn danger" data-stop ${isBusy(acc) ? "disabled" : ""}>${status === "converting" ? "Converting" : status === "stopping" ? "Stopping" : "Stop"}</button>
-      </div>`;
-    el.querySelector("[data-hero]").addEventListener("click", () => {
-      go("studio");
-      if (acc.live) playHero(acc, 0);
-    });
-    el.querySelector("[data-stop]").addEventListener("click", () => toggleRecord(acc));
-    wrap.appendChild(el);
-  });
+    if (row) {
+      // In-place counter/status refresh: this fires twice a second while
+      // recording, so only churning rows/data beats rebuilding the list.
+      if (row.dataset.skey !== status) {
+        row.dataset.skey = status;
+        const conv = status === "converting" || status === "stopping";
+        row.querySelector(".session-state").className = `session-state ${conv ? "conv" : "rec"}`;
+        row.querySelector(".session-bar").className = `session-bar ${conv ? "" : "rec"}`;
+        const bar = row.querySelector(".session-bar i");
+        if (bar) bar.style.width = conv ? "100%" : "";
+        row.querySelector("[data-stop]").textContent =
+          status === "converting" ? "Converting" : status === "stopping" ? "Stopping" : "Stop";
+      }
+      const meta = row.querySelector(".session-meta").children;
+      meta[0].textContent = fmtDur(job.elapsed ?? acc.elapsed ?? 0);
+      meta[1].textContent = fmtBytes(job.bytes_written ?? acc.bytes ?? 0);
+      continue;
+    }
+    wrap.appendChild(buildSessionRow(acc, job, status));
+  }
+  for (const gone of rows.values()) gone.remove();  // finished or removed sessions
 }
 
 /* --------------------------------------------------------------- watchlist */
@@ -3373,20 +3484,22 @@ function handleEvent(msg) {
       }
       break;
     }
-    case "accounts":
+    case "accounts": {
+      const prevList = state.accounts;
       state.accounts = msg.accounts || state.accounts;
       pruneHeroStream();  // hero went offline or disappeared from the account list
-      if (state.page === "accounts") renderAccounts();
+      if (state.page === "accounts") renderAccountsChanged(prevList, state.accounts);
       updateNavBadges();
       renderStudioLive();
       break;
+    }
     case "account": {
       const acc = msg.account;
       if (!acc) break;
       const i = state.accounts.findIndex((a) => a.username === acc.username);
       if (i >= 0) state.accounts[i] = acc; else state.accounts.push(acc);
       pruneHeroStream();  // don't keep playing a stream for an offline hero
-      if (state.page === "accounts") renderAccounts();
+      if (state.page === "accounts") replaceAccountRow(acc);
       updateNavBadges();
       renderStudioLive();
       if (state.hero?.username === acc.username && acc.live && !heroStreamActive()
