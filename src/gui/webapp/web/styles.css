@@ -580,7 +580,7 @@ body.mv .strip.grid-mode .tile.video { aspect-ratio: auto; min-height: 0; height
 /* --------------------------------------------------------------- accounts */
 .accounts-head, .acc-row {
   display: grid;
-  grid-template-columns: 24px minmax(180px, 1.6fr) 110px 90px minmax(110px, 1fr) 110px 130px;
+  grid-template-columns: 24px minmax(180px, 1.6fr) 110px 90px 90px minmax(110px, 1fr) 110px 130px;
   align-items: center; gap: 10px; padding: 0 15px;
 }
 .accounts-head {
@@ -619,6 +619,7 @@ body.mv .strip.grid-mode .tile.video { aspect-ratio: auto; min-height: 0; height
 .num { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .acc-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .acc-row > .acc-sub { min-width: 0; }
+.acc-checked { font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .switch { position: relative; width: 30px; height: 17px; display: inline-block; }
 .switch input { display: none; }
@@ -1106,15 +1107,17 @@ body.mv .mv-add { display: inline-flex; }
     grid-template-columns: 24px minmax(0,1fr) auto auto auto;
     grid-template-areas:
       "grip id status switch action"
-      "grip details viewers switch action";
+      "grip checked viewers switch action"
+      "grip details details switch action";
     gap: 6px 10px; padding: 10px 12px;
   }
   .acc-grip { grid-area: grip; }
   .acc-id { grid-area: id; }
   .acc-row > :nth-child(3) { grid-area: status; }
   .acc-row > :nth-child(4) { grid-area: viewers; }
-  .acc-row > :nth-child(5) { grid-area: details; }
-  .acc-row > :nth-child(6) { grid-area: switch; justify-self: end; }
+  .acc-row > :nth-child(5) { grid-area: checked; }
+  .acc-row > :nth-child(6) { grid-area: details; }
+  .acc-row > :nth-child(7) { grid-area: switch; justify-self: end; }
   .acc-actions { grid-area: action; }
   .compare-row { grid-template-columns: 110px 1fr 110px; }
 }

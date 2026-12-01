@@ -1212,6 +1212,8 @@ function renderAccounts() {
         </span>
       </div>
       <div class="num">${acc.live ? fmtNum(acc.viewers) : "—"}</div>
+      <div class="acc-sub acc-checked" data-checked="${Number(acc.last_checked) || 0}"
+           title="${Number(acc.last_checked) ? esc(new Date(Number(acc.last_checked) * 1000).toLocaleString()) : "Never checked"}">${fmtLastChecked(acc.last_checked)}</div>
       <div class="acc-sub account-details" tabindex="0" role="button"
            title="${esc(acc.notes || "")}${acc.notes ? " · " : ""}Double-click to edit tags, notes &amp; priority"
            aria-label="Edit tags, notes and priority for @${esc(acc.username)}">${esc((acc.tags || []).join(" · ") || "no tags")} · P${Number(acc.priority || 0)} · CP${Number(acc.cookie_profile ?? 0)} <span class="edit-hint">✎</span></div>
@@ -2939,6 +2941,26 @@ function renderStats() {
 }
 
 /* ------------------------------------------------------------------ logs */
+function fmtLastChecked(ts) {
+  const value = Number(ts) || 0;
+  if (!value) return "never";
+  const seconds = Math.max(0, Math.floor(Date.now() / 1000 - value));
+  if (seconds < 5) return "just now";
+  if (seconds < 60) return `${seconds}s ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+function refreshLastChecked() {
+  if (state.page !== "accounts") return;
+  $$(".acc-checked").forEach((el) => {
+    el.textContent = fmtLastChecked(el.dataset.checked);
+  });
+}
+
 function clockTime(ts) {
   try {
     return new Date((ts || 0) * 1000).toLocaleTimeString([], {
@@ -3284,6 +3306,7 @@ async function bootstrap() {
     setView(state.view);
     connectSSE();
     startUiHeartbeat();
+    setInterval(refreshLastChecked, 10000);
     maybeShowCookieGate();
     const firstLive = state.accounts.find((a) => a.live);
     // setView("grid") tears the hero down (styles.css hides it in multiview),

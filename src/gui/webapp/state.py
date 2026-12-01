@@ -41,6 +41,10 @@ from gui.webapp.paths import (
 _LOG = logging.getLogger(__name__)
 _LOG_EVENT_MESSAGE_LIMIT = 500
 _STATS_FLUSH_INTERVAL_S = 60.0
+# Accounts with auto-record get an independent, faster detection deadline.
+# 60 s is the floor: below that TikTok starts challenging requests and the
+# pacer's rate-limit backoff would be fighting the scheduler.
+_AUTO_DETECT_INTERVAL_S = 60.0
 _MIGRATION_MARKER = "legacy_json_migrated"
 
 # Politeness helpers are optional during staged rollout: keep the app working
@@ -575,6 +579,8 @@ class AppState:
         self._next_check: dict[str, float] = {}
         self._check_backoff: dict[str, int] = {}
         self._manual_stop: set[str] = set()
+        self._starting_recordings: set[str] = set()
+        self._last_job_end: dict[str, float] = {}
         self._cycle_count = 0
         self._watcher: threading.Thread | None = None
         self._stop_watcher = threading.Event()
@@ -650,7 +656,9 @@ class AppState:
             now = time.time()
             for name in self.order:
                 if name in self.accounts and self._next_check.get(name, 0) <= 0:
-                    self._next_check[name] = now + self._phase_offset(name) * interval
+                    acc = self.accounts[name]
+                    span = min(interval, _AUTO_DETECT_INTERVAL_S) if acc.get("auto_record") else interval
+                    self._next_check[name] = now + self._phase_offset(name) * span
 
     def _paced_delay(self, delay, acc: dict) -> float:
         """Apply pacer jitter while preserving the floor and offline multipliers.
@@ -658,10 +666,12 @@ class AppState:
         ``next_delay`` clamps to its (short) jitter window, so when the caller's
         base is longer we use the pacer result as an *additional* jitter rather
         than letting it shorten an offline backoff. Live/auto-record accounts
-        are always capped by ``max_detect_delay_s``.
+        are always capped at the 60 s auto-detection interval (or the lower
+        ``max_detect_delay_s`` when configured).
         """
         base = max(65.0, _number(delay, 65.0))
-        kind = "live" if acc.get("auto_record") else "api"
+        auto = bool(acc.get("auto_record"))
+        kind = "live" if auto else "api"
         pacer = self._pacer()
         if pacer is not None:
             try:
@@ -673,8 +683,14 @@ class AppState:
         else:
             delay = base + random.uniform(0, 10)
         delay = max(65.0, delay)
-        if acc.get("auto_record"):
-            delay = min(delay, self._max_detect_delay())
+        if auto:
+            # Auto-record accounts must be checked often enough to catch a
+            # go-live promptly. Offline backoff still applies up to the cap,
+            # but the cap is the detection interval, never the longer
+            # poll_interval. This is independent of the manual poll setting.
+            cap = min(_AUTO_DETECT_INTERVAL_S, self._max_detect_delay())
+            delay = min(delay, cap)
+            delay = max(_AUTO_DETECT_INTERVAL_S, delay)
         return delay
 
     # ------------------------------------------------------------- persistence
@@ -1272,6 +1288,10 @@ class AppState:
             self.jobs.pop(key, None)
             self.stats.pop(key, None)
             self._manual_stop.discard(key)
+            self._next_check.pop(key, None)
+            self._check_backoff.pop(key, None)
+            self._last_job_end.pop(key, None)
+            self._starting_recordings.discard(key)
             self.order = [n for n in self.order if n != key]
         self.save()
         self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
@@ -1280,7 +1300,14 @@ class AppState:
         key = name.lower()
         with self.lock:
             if key in self.accounts:
-                self.accounts[key]["auto_record"] = bool(value)
+                enabled = bool(value)
+                self.accounts[key]["auto_record"] = enabled
+                if enabled:
+                    # Don't let an earlier 15-minute offline backoff delay the
+                    # newly enabled 60 s auto-detection cadence.
+                    cap = time.time() + _AUTO_DETECT_INTERVAL_S
+                    if self._next_check.get(key, 0) > cap:
+                        self._next_check[key] = cap
         self.save()
         self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
 
@@ -1513,15 +1540,17 @@ class AppState:
             self._next_check[key] = time.time() + self._paced_delay(delay, acc)
         self.broadcast("account", {"account": self.public_account(key, include_streams=False)})
 
-    def _batch_gate(self, names: list[str], cycle: int) -> list[str]:
+    def _batch_gate(self, names: list[str], cycle: int, full_sweep: bool | None = None) -> list[str]:
         """Use one batched check_alive call to skip full checks for offline rooms.
 
         Returns the subset of names that still need a full room/info check.
         """
         if not (self.settings.get("rate_saver", True) and names):
             return names
+        if full_sweep is None:
+            full_sweep = cycle % 10 == 0
         # Periodic full sweep catches false negatives from the cheap gate.
-        if cycle % 10 == 0:
+        if full_sweep:
             bump("batch_full_sweep")
             return names
 
@@ -1537,6 +1566,12 @@ class AppState:
             if self._next_check.get(name, 0) > time.time():
                 bump("batch_skipped_scheduled")
                 excluded.add(name)  # already backed off; no request needed
+                continue
+            if account.get("auto_record"):
+                # The cheap gate runs without cookies, and TikTok challenges
+                # cookie-less requests — it reports these accounts as offline
+                # even while they are live, so auto-record never fires. They
+                # always get a real room/info check on their 60 s deadline.
                 continue
             if account.get("live") or not account.get("room_id"):
                 continue  # live accounts need a full check to detect stream end
@@ -1573,7 +1608,12 @@ class AppState:
         excluded.update(skipped)
         return [name for name in names if name not in excluded]
 
-    def _check_all_cycle(self, automatic: bool = False, cycle: int | None = None):
+    def _check_all_cycle(
+        self,
+        automatic: bool = False,
+        cycle: int | None = None,
+        full_sweep: bool | None = None,
+    ):
         """Check accounts in small staggered batches with bounded concurrency."""
         with self.lock:
             if self._check_all_running:
@@ -1606,9 +1646,11 @@ class AppState:
                     adaptive = 1.0
 
         if automatic:
+            if full_sweep is None:
+                full_sweep = cycle % 10 == 0
             # Every tenth cycle is a full sweep (gate disabled); ordinary ticks
             # only touch accounts whose own next deadline has arrived.
-            if cycle % 10 != 0:
+            if not full_sweep:
                 now = time.time()
                 names = [
                     name for name in names
@@ -1618,7 +1660,7 @@ class AppState:
                 with self.lock:
                     self._check_all_running = False
                 return True
-            names = self._batch_gate(names, cycle)
+            names = self._batch_gate(names, cycle, full_sweep=full_sweep)
             if not names:
                 with self.lock:
                     self._check_all_running = False
@@ -1656,10 +1698,12 @@ class AppState:
                         result = None
                     if (
                         automatic
+                        and self.settings.get("auto_record")
                         and result
                         and result.get("live")
                         and self.accounts.get(name, {}).get("auto_record")
                         and not result.get("recording")
+                        and name not in self._starting_recordings
                     ):
                         self.start_recording(name, automatic=True)
                 if start + batch_size < len(names):
@@ -1682,6 +1726,35 @@ class AppState:
             with self.lock:
                 self._check_all_running = False
 
+    def _reconcile_auto_recordings(self) -> int:
+        """Start recordings for accounts already marked live without a job.
+
+        A go-live can be observed while the app is busy (or just after a
+        restart) and the normal check result can be missed. This pass is
+        cheap — no network — and runs every scheduler tick, so a live account
+        with auto-record enabled can never be left unrecorded.
+        """
+        if not self.settings.get("auto_record"):
+            return 0
+        started = 0
+        with self.lock:
+            candidates = [
+                name for name, acc in self.accounts.items()
+                if acc.get("live")
+                and acc.get("auto_record")
+                and name not in self._manual_stop
+                and not (self.jobs.get(name) and self.jobs[name].is_running())
+                and name not in self._starting_recordings
+                # A job that just ended may be followed by a still-live flag
+                # until the next check. Don't immediately open a second
+                # recording for what is probably the tail of the same stream.
+                and time.time() - self._last_job_end.get(name, 0) >= _AUTO_DETECT_INTERVAL_S
+            ]
+            for name in candidates:
+                if self.start_recording(name, automatic=True):
+                    started += 1
+        return started
+
     def check_all(self):
         with self.lock:
             remaining = 65 - (time.time() - self._last_manual_check_all)
@@ -1703,6 +1776,9 @@ class AppState:
             acc = self.accounts.get(key)
             if not acc:
                 return None
+            if key in self._starting_recordings:
+                # Another check already claimed this account this tick.
+                return self.public_account(key)
             if automatic and key in self._manual_stop:
                 # the user stopped this session on purpose — leave it alone
                 return self.public_account(key)
@@ -1751,9 +1827,13 @@ class AppState:
             job.on_stats = lambda stats, _k=key, _j=job: self._on_job_stats(_k, stats, _j)
             self.jobs[key] = job
             acc["recording"] = True
+            self._starting_recordings.add(key)
             # Start before releasing the lock: a concurrent stop must never see
             # a registered job that is not running yet and discard it.
-            job.start()
+            try:
+                job.start()
+            finally:
+                self._starting_recordings.discard(key)
         self.log("info", f"Recording started for @{acc['username']}.")
         self.broadcast("job", {"username": acc["username"], "job": asdict(job.stats)})
         self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
@@ -1840,8 +1920,10 @@ class AppState:
             # Terminal event for an automatic job. Its sessions were already
             # accounted for individually by session_saved.
             with self.lock:
-                if key in self.accounts and not superseded:
-                    self.accounts[key]["recording"] = False
+                if not superseded:
+                    self._last_job_end[key] = time.time()
+                    if key in self.accounts:
+                        self.accounts[key]["recording"] = False
             self.save()
             self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
             self.broadcast("stats", {"stats": self.stats_public()})
@@ -1851,6 +1933,8 @@ class AppState:
             stats = payload.get("stats")
             session = None
             with self.lock:
+                if kind == "finished" and not superseded:
+                    self._last_job_end[key] = time.time()
                 st = self.stats.setdefault(key, {"samples": [], "sessions": 0, "seconds": 0.0})
                 if stats and getattr(stats, "elapsed", 0):
                     st["sessions"] = int(st.get("sessions", 0)) + 1
@@ -2345,11 +2429,12 @@ class AppState:
         def loop():
             started = time.time()
             last_cleanup_cycle = 0
+            last_sweep_cycle = 0
             last_stats_flush = 0.0
             while not self._stop_watcher.is_set():
                 self._ensure_initial_phases()
                 interval = self._poll_interval()
-                tick = max(1, min(interval, _integer(
+                tick = max(1, min(10, interval, _integer(
                     self.settings.get("scheduler_tick_s"), 10
                 )))
                 if self._stop_watcher.wait(tick):
@@ -2359,11 +2444,18 @@ class AppState:
                 # the scheduler wakes more often to catch individually due
                 # accounts (each with its own stable phase).
                 cycle = 1 + int((time.time() - started) // interval)
+                full_sweep = (cycle % 10 == 0) and (cycle != last_sweep_cycle)
                 try:
                     if cycle != last_cleanup_cycle:
                         last_cleanup_cycle = cycle
                         self.cleanup_retention()
-                    self._check_all_cycle(automatic=True, cycle=cycle)
+                    # Reconcile first: a live account without a job is the one
+                    # state that must never survive a scheduler tick.
+                    self._reconcile_auto_recordings()
+                    if self._check_all_cycle(
+                        automatic=True, cycle=cycle, full_sweep=full_sweep
+                    ) and full_sweep:
+                        last_sweep_cycle = cycle
                     # Poll results/stats must not vanish on an abrupt exit.
                     if time.time() - last_stats_flush >= _STATS_FLUSH_INTERVAL_S:
                         last_stats_flush = time.time()
