@@ -304,7 +304,9 @@ Tests (541, all passing):
 **7.7.8** (current)
 - Added a one-click cookie helper: open a private TikTok window, log in, and the app saves the cookies and applies them to every account automatically.
 - First-run cookie warning and a plain-language tutorial for anyone who prefers to add cookies manually.
-- Startup screen no longer relies on a `file://` query string, so it cannot hang on "Starting Studio…".
+- Hardened startup reliability: moved boot/browser runtime files out of `%TEMP%`, removed `file://` query-string hangs, and added a UI heartbeat so Edge app windows keep the local server alive.
+- Fixed Settings save hanging on notification permission prompts and ensured cookie prompts stay dismissed once configured or acknowledged.
+- Hardened auto-record monitoring (60 s detection cadence, cookie-less gate bypass, scheduler reconciliation, and in-flight/cooldown guards) and added a **Last checked** column on the Accounts page.
 
 **7.7.7**
 - Fixed the "127.0.0.1 refused to connect" startup page: the window now opens on a local startup screen and navigates to Studio only once the API answers from inside the window, so Chromium's own error page can't appear.
