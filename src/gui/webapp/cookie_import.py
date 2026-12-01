@@ -16,12 +16,11 @@ import os
 import shutil
 import socket
 import subprocess
-import sys
-import tempfile
 import time
 import urllib.request
 from pathlib import Path
 
+from gui.webapp.paths import ensure_app_data_dir
 from utils.logger_manager import logger
 
 TIKTOK_DOMAINS = ("tiktok.com", "tiktokv.com", "tiktokcdn.com", "byteimg.com")
@@ -171,7 +170,10 @@ class CookieImport:
         if not browser:
             raise RuntimeError("Microsoft Edge was not found on this PC")
         self.port = _free_port()
-        self.profile = Path(tempfile.mkdtemp(prefix="tiktok-cookie-import-"))
+        runtime = ensure_app_data_dir() / "runtime"
+        runtime.mkdir(parents=True, exist_ok=True)
+        self.profile = runtime / f"cookie-import-{os.getpid()}-{int(time.time())}"
+        self.profile.mkdir(parents=True, exist_ok=True)
         args = [
             browser,
             f"--remote-debugging-port={self.port}",

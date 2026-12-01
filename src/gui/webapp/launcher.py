@@ -5,12 +5,12 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.request
 import webbrowser
 from pathlib import Path
 
+from gui.webapp.paths import ensure_app_data_dir
 from gui.webapp.server import VERSION, serve_background, stop_cookie_import
 from gui.webapp.updater import UPDATER
 from utils.logger_manager import logger
@@ -39,28 +39,55 @@ def _wait_for_server(base_url: str, timeout: float = 20.0) -> bool:
     return False
 
 
+def _runtime_dir() -> Path:
+    """Stable, per-user folder for browser profiles and the boot page.
+
+    Never use ``%TEMP%`` here: Windows SilentCleanup deletes idle temp files,
+    and WebView2 profiles stored in Temp are a well-known source of
+    ``ERR_FILE_NOT_FOUND`` / cache failures on first run.
+    """
+    path = ensure_app_data_dir() / "runtime"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _sweep_old_runtime_files(root: Path, prefix: str, keep: Path | None, max_age_s: float) -> None:
+    cutoff = time.time() - max_age_s
+    for path in root.glob(prefix + "*"):
+        if path == keep:
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _boot_url(api_url: str) -> tuple[str, Path]:
-    """Write a self-contained local startup page and return its file URL.
+    """Write a self-contained startup page into the stable runtime folder.
 
-    A failed top-level navigation makes Chromium render its own
-    ``ERR_CONNECTION_REFUSED`` page, which has no retry and no way back into the
-    app. Loading a local page instead keeps our own startup screen visible
-    while the window probes the loopback API itself.
+    A failed top-level navigation makes Chromium render its own error page.
+    Loading a local page keeps our own startup screen visible while the window
+    probes the loopback API itself. The API base and favicon are baked in: some
+    WebView2 builds drop the query string from ``file://`` URLs, and a plain
+    image load works where cross-origin ``fetch`` is blocked.
 
-    The API base and favicon are baked into a temporary copy of the page: some
-    WebView2 builds drop the query string from ``file://`` URLs, which left the
-    page polling ``file:///api/health`` forever. Plain image loads are also
-    permitted in more WebView2 configurations than cross-origin ``fetch``.
+    The file is deliberately **not** deleted on shutdown — a browser process
+    may load it slightly later than our window call returns. Old boot pages
+    are swept on the next launch instead.
     """
     web_dir = Path(__file__).resolve().parent / "web"
     template = web_dir / "loading.html"
     html = (template.read_text(encoding="utf-8")
             .replace("__API_BASE__", api_url.rstrip("/"))
             .replace("__FAVICON__", (web_dir / "favicon.svg").as_uri()))
-    fd, name = tempfile.mkstemp(prefix="tiktok-live-recorder-boot-", suffix=".html")
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(html)
-    path = Path(name)
+    runtime = _runtime_dir()
+    path = runtime / f"boot-{os.getpid()}.html"
+    path.write_text(html, encoding="utf-8")
+    _sweep_old_runtime_files(runtime, "boot-", path, 2 * 24 * 3600)
     return path.as_uri(), path
 
 
@@ -103,16 +130,8 @@ def _chrome_path() -> str | None:
 
 
 def _cleanup_old_profiles(root: Path, keep: Path) -> None:
-    """Remove profile folders left behind by earlier launches."""
-    cutoff = time.time() - 7 * 24 * 3600
-    for path in root.glob("tiktok-live-recorder-ui-*"):
-        if path == keep:
-            continue
-        try:
-            if path.is_dir() and path.stat().st_mtime < cutoff:
-                shutil.rmtree(path, ignore_errors=True)
-        except OSError:
-            pass
+    """Remove UI profile folders left behind by earlier launches."""
+    _sweep_old_runtime_files(root, "ui-", keep, 7 * 24 * 3600)
 
 
 def _open_default_browser(url: str) -> bool:
@@ -160,11 +179,10 @@ def _shutdown(httpd, proc, profile: Path | None, boot_file: Path | None = None) 
     except Exception as exc:
         logger.warning("Browser profile cleanup failed: %s", exc)
 
-    try:
-        if boot_file is not None:
-            boot_file.unlink(missing_ok=True)
-    except Exception as exc:
-        logger.warning("Boot page cleanup failed: %s", exc)
+    # The boot page is intentionally left in place. A browser process can
+    # finish navigating after our window call returns; deleting the file here
+    # produced ERR_FILE_NOT_FOUND on first run. Old boot pages are swept at
+    # the next startup instead.
 
     try:
         stop_cookie_import()
@@ -212,7 +230,14 @@ def _open_native_window(url: str) -> bool:
             background_color="#101827",
             resizable=True,
         )
-        webview.start(gui="edgechromium", icon=_app_icon())
+        # Pin WebView2's user-data folder outside %TEMP%. pywebview's default
+        # in private mode is a TemporaryDirectory, which Windows cleanup tools
+        # delete mid-session and which causes cache/navigation failures.
+        webview.start(
+            gui="edgechromium",
+            icon=_app_icon(),
+            storage_path=str(_runtime_dir() / "webview2"),
+        )
         return True
     except Exception as exc:
         logger.warning("Native WebView2 window failed: %s", exc)
@@ -226,8 +251,10 @@ def _open_browser_window(url: str) -> tuple[bool, subprocess.Popen | None, Path 
     opened = False
     try:
         try:
-            profile = Path(tempfile.mkdtemp(prefix="tiktok-live-recorder-ui-"))
-            _cleanup_old_profiles(profile.parent, profile)
+            runtime = _runtime_dir()
+            profile = runtime / f"ui-{os.getpid()}-{int(time.time())}"
+            profile.mkdir(parents=True, exist_ok=True)
+            _cleanup_old_profiles(runtime, profile)
         except OSError as exc:
             logger.warning("Could not create browser profile (%s).", exc)
 

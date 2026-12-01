@@ -46,6 +46,11 @@ class StartupScreenTests(unittest.TestCase):
         boot, boot_file = launcher_mod._boot_url(self.base)
         self.addCleanup(boot_file.unlink, missing_ok=True)
         self.assertTrue(boot.startswith("file:///"))
+        # Must live in the stable app-data runtime folder, never %TEMP%, which
+        # Windows SilentCleanup deletes and which caused ERR_FILE_NOT_FOUND.
+        runtime = launcher_mod._runtime_dir()
+        self.assertEqual(boot_file.parent, runtime)
+        self.assertEqual(runtime.parent, launcher_mod.ensure_app_data_dir())
         html = boot_file.read_text(encoding="utf-8")
         self.assertIn(self.base.rstrip("/"), html)
         self.assertNotIn("__API_BASE__", html)
@@ -55,6 +60,15 @@ class StartupScreenTests(unittest.TestCase):
         self.assertIn('const api = configured.charAt(0) === "h"', html)
         self.assertIn('const studio = api ? api + "/" : "/"', html)
         self.assertTrue(Path(boot_file).read_text(encoding="utf-8").startswith("<!DOCTYPE html>"))
+
+    def test_browser_profiles_are_outside_temp(self):
+        source = Path(launcher_mod.__file__).read_text(encoding="utf-8")
+        self.assertIn("storage_path=str(_runtime_dir() / \"webview2\")", source)
+        self.assertIn('f"ui-{os.getpid()}-{int(time.time())}"', source)
+        self.assertNotIn("mkdtemp", source)
+        cookie = (Path(ROOT) / "src" / "gui" / "webapp" / "cookie_import.py").read_text(encoding="utf-8")
+        self.assertIn('f"cookie-import-{os.getpid()}-{int(time.time())}"', cookie)
+        self.assertNotIn("mkdtemp", cookie)
 
     def test_launcher_opens_boot_page_not_bare_http_url(self):
         source = Path(launcher_mod.__file__).read_text(encoding="utf-8")
