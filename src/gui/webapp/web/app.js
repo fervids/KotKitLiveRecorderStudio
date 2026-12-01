@@ -158,6 +158,16 @@ function toast(msg, kind = "info") {
   }, 3200);
 }
 
+/* ------------------------------------------------------------ app lifetime */
+// Edge can hand a --app= launch to an existing browser process, so the Python
+// launcher cannot tell whether the window is still open from its child process
+// handle. This heartbeat is the authoritative "the Studio page is alive" signal.
+function startUiHeartbeat() {
+  const beat = () => api("/api/ui/heartbeat").catch(() => {});
+  beat();
+  setInterval(beat, 2000);
+}
+
 /* --------------------------------------------------------------- cookies */
 const COOKIE_GATE_KEY = "tlr_cookie_gate_ack";
 let cookieWarningDismissed = false;
@@ -3253,6 +3263,7 @@ async function bootstrap() {
     applyCookieWarning();
     setView(state.view);
     connectSSE();
+    startUiHeartbeat();
     maybeShowCookieGate();
     const firstLive = state.accounts.find((a) => a.live);
     // setView("grid") tears the hero down (styles.css hides it in multiview),

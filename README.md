@@ -279,7 +279,7 @@ python -m venv .venv
 .venv\Scripts\python.exe gui.py
 ```
 
-Tests (535, all passing):
+Tests (536, all passing):
 
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests -t .

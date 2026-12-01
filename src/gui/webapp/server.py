@@ -105,6 +105,23 @@ _SSE_CONNECTIONS = 0
 _COOKIE_IMPORT = CookieImport()
 _COOKIE_IMPORT_LOCK = threading.Lock()
 
+# The UI page heartbeats here. Edge often hands a --app= launch off to an
+# already-running browser and the spawned process exits immediately, so the
+# launcher cannot use process lifetime to decide when to stop the server.
+_UI_LOCK = threading.Lock()
+_UI_LAST_SEEN = 0.0
+
+
+def touch_ui() -> None:
+    global _UI_LAST_SEEN
+    with _UI_LOCK:
+        _UI_LAST_SEEN = time.monotonic()
+
+
+def ui_alive(max_age: float = 6.0) -> bool:
+    with _UI_LOCK:
+        return (time.monotonic() - _UI_LAST_SEEN) < max_age
+
 # One bounded executor + one semaphore caps every expensive operation
 # (optimise, repair, trim) instead of spawning an unbounded thread per request.
 _HEAVY_POOL = ThreadPoolExecutor(max_workers=HEAVY_WORKERS, thread_name_prefix="heavy")
@@ -911,6 +928,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._hls(path, qs)
             if path == "/api/health":
                 return self._json({"ok": True, "version": VERSION, **STATE.health_public()})
+            if path == "/api/ui/heartbeat":
+                touch_ui()
+                return self._json({"ok": True})
             if path == "/api/request-stats":
                 counts = request_snapshot()
                 saved = (
@@ -1277,6 +1297,10 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     }
                 )
+            if path == "/api/ui/heartbeat":
+                self._body()
+                touch_ui()
+                return self._json({"ok": True})
             if path == "/api/cookie-import/start":
                 self._body()
                 with _COOKIE_IMPORT_LOCK:

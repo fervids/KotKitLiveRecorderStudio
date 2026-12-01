@@ -11,7 +11,7 @@ import webbrowser
 from pathlib import Path
 
 from gui.webapp.paths import ensure_app_data_dir
-from gui.webapp.server import VERSION, serve_background, stop_cookie_import
+from gui.webapp.server import VERSION, serve_background, stop_cookie_import, ui_alive
 from gui.webapp.updater import UPDATER
 from utils.logger_manager import logger
 
@@ -244,6 +244,26 @@ def _open_native_window(url: str) -> bool:
         return False
 
 
+def _wait_for_ui_exit(proc: subprocess.Popen | None, grace_s: float = 20.0) -> None:
+    """Block until the Studio window is really gone.
+
+    Edge frequently hands an ``--app=`` launch to an already-running browser:
+    the process we spawned exits at once while the real window opens in the
+    other process. Waiting on ``proc`` alone shut the API down mid-navigation,
+    producing the "127.0.0.1 refused to connect" page. The page heartbeats
+    while it is alive, so use that as the authoritative signal and give a
+    handed-off window a grace period to connect and start heartbeating.
+    """
+    deadline = time.monotonic() + grace_s
+    while True:
+        if ui_alive():
+            deadline = time.monotonic() + grace_s
+        elif proc is None or proc.poll() is not None:
+            if time.monotonic() >= deadline:
+                return
+        time.sleep(1)
+
+
 def _open_browser_window(url: str) -> tuple[bool, subprocess.Popen | None, Path | None]:
     """Automatic fallback: open an Edge/Chrome app window and wait on it."""
     proc: subprocess.Popen | None = None
@@ -286,11 +306,7 @@ def _open_browser_window(url: str) -> tuple[bool, subprocess.Popen | None, Path 
             return False, proc, profile
 
         try:
-            if proc is not None:
-                proc.wait()
-            else:
-                while True:
-                    time.sleep(1)
+            _wait_for_ui_exit(proc)
         except KeyboardInterrupt:
             print("\n[*] Shutting down…")
         return True, proc, profile

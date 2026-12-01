@@ -110,7 +110,9 @@
   async function probeFetch() {
     if (done) return;
     try {
-      const response = await fetch(api + "/api/health?t=" + Date.now(), {
+      // The heartbeat endpoint also tells the launcher this window is alive,
+      // so a handed-off Edge process cannot stop the server during startup.
+      const response = await fetch(api + "/api/ui/heartbeat?t=" + Date.now(), {
         cache: "no-store",
         mode: api ? "no-cors" : "cors"
       });

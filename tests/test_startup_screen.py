@@ -34,7 +34,7 @@ class StartupScreenTests(unittest.TestCase):
 
     def test_loading_page_waits_for_health_then_redirects(self):
         html = (Path(server_mod.WEB_DIR) / "loading.html").read_text(encoding="utf-8")
-        self.assertIn("/api/health", html)
+        self.assertIn("/api/ui/heartbeat", html)
         self.assertIn("location.replace(studio)", html)
         self.assertIn("__API_BASE__", html)
         self.assertIn("new Image()", html)
@@ -60,6 +60,20 @@ class StartupScreenTests(unittest.TestCase):
         self.assertIn('const api = configured.charAt(0) === "h"', html)
         self.assertIn('const studio = api ? api + "/" : "/"', html)
         self.assertTrue(Path(boot_file).read_text(encoding="utf-8").startswith("<!DOCTYPE html>"))
+
+    def test_server_lifetime_is_driven_by_page_heartbeat(self):
+        launcher = Path(launcher_mod.__file__).read_text(encoding="utf-8")
+        self.assertIn("def _wait_for_ui_exit(", launcher)
+        self.assertIn("if ui_alive():", launcher)
+        self.assertNotIn("proc.wait()", launcher)
+        server = (Path(ROOT) / "src" / "gui" / "webapp" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("def touch_ui()", server)
+        self.assertIn("def ui_alive(", server)
+        self.assertIn('path == "/api/ui/heartbeat"', server)
+        js = (Path(ROOT) / "src" / "gui" / "webapp" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function startUiHeartbeat()", js)
+        self.assertIn('api("/api/ui/heartbeat")', js)
+        self.assertIn("setInterval(beat, 2000)", js)
 
     def test_browser_profiles_are_outside_temp(self):
         source = Path(launcher_mod.__file__).read_text(encoding="utf-8")
