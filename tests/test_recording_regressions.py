@@ -572,5 +572,103 @@ class TlsRetryIntegrationTests(unittest.TestCase):
             self.assertIn("corrupt internal state", job.stats.message)
 
 
+class PrefetchStreamTests(unittest.TestCase):
+    """Auto-record right after a live check reuses freshly fetched stream URLs."""
+
+    @staticmethod
+    def _job(**kwargs):
+        params = dict(username="creator", room_id="123", stall_timeout=600)
+        params.update(kwargs)
+        return RecordingJob(**params)
+
+    class _Api:
+        def __init__(self, alive=True):
+            self.resolve_calls = []
+            self._alive = alive
+            self.closed = False
+
+        def resolve_stream(self, room_id, user=None):
+            self.resolve_calls.append(room_id)
+            streams = [{"url": "https://cdn/fresh.flv"}] if self._alive else []
+            return self._alive, {}, streams
+
+        def close(self):
+            self.closed = True
+
+    def _run_once(self, job, api, **kwargs):
+        captured = []
+
+        def fake_record(api_, user, room_id, live_urls, output):
+            captured.append((list(live_urls), output))
+
+        with patch.object(job, "_api", return_value=api), \
+             patch.object(job, "_record_stream", side_effect=fake_record):
+            job._run_once()
+        return captured
+
+    def test_fresh_prefetch_skips_resolve_stream(self):
+        job = self._job(
+            prefetched_streams=[{"url": "https://cdn/prefetched.flv", "label": "sd"}],
+            prefetched_at=realtime.time(),
+        )
+        api = self._Api()
+        captured = self._run_once(job, api)
+        self.assertEqual(api.resolve_calls, [])
+        self.assertEqual(captured[0][0], ["https://cdn/prefetched.flv"])
+
+    def test_stale_prefetch_falls_back_to_resolve(self):
+        job = self._job(
+            prefetched_streams=[{"url": "https://cdn/old.flv"}],
+            prefetched_at=realtime.time() - 60.0,
+        )
+        api = self._Api()
+        captured = self._run_once(job, api)
+        self.assertEqual(api.resolve_calls, ["123"])
+        self.assertEqual(captured[0][0], ["https://cdn/fresh.flv"])
+
+    def test_expired_prefetch_urls_trigger_one_refetch(self):
+        job = self._job(
+            prefetched_streams=[{"url": "https://cdn/expired.flv"}],
+            prefetched_at=realtime.time(),
+        )
+        api = self._Api()
+        calls = []
+
+        def fail_once(api_, user, room_id, live_urls, output):
+            calls.append(list(live_urls))
+            if len(calls) == 1:
+                from utils.custom_exceptions import LiveNotFound
+                raise LiveNotFound("stream gone")
+            calls.append("recorded:" + ",".join(live_urls))
+
+        with patch.object(job, "_api", return_value=api), \
+             patch.object(job, "_record_stream", side_effect=fail_once):
+            job._run_once()
+        # Used the prefetch first, hit an expired URL, resolved exactly once
+        # and recorded with the fresh URL — no "not live" false failure.
+        self.assertEqual(calls[0], ["https://cdn/expired.flv"])
+        self.assertEqual(api.resolve_calls, ["123"])
+        self.assertEqual(calls[1], ["https://cdn/fresh.flv"])
+
+    def test_no_prefetch_resolves_normally(self):
+        job = self._job()
+        api = self._Api()
+        self._run_once(job, api)
+        self.assertEqual(api.resolve_calls, ["123"])
+
+    def test_fresh_prefetch_trusted_within_window(self):
+        # Within the 30 s freshness window the job trusts the URLs from the
+        # preceding live check even though resolve_stream would already say
+        # offline; the recorder's connect-ended handling stops the capture.
+        job = self._job(
+            prefetched_streams=[{"url": "https://cdn/just-ended.flv"}],
+            prefetched_at=realtime.time(),
+        )
+        api = self._Api(alive=False)
+        captured = self._run_once(job, api)
+        self.assertEqual(api.resolve_calls, [])
+        self.assertEqual(captured[0][0], ["https://cdn/just-ended.flv"])
+
+
 if __name__ == "__main__":
     unittest.main()

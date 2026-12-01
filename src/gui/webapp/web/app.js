@@ -3293,7 +3293,7 @@ async function bootstrap() {
     state.recordings = data.recordings || [];
     state.storageBytes = data.storage_bytes;
     state.logs = data.logs || [];
-    $("#version").textContent = data.version || "7.7.8";
+    $("#version").textContent = data.version || "7.7.9";
     applyUpdateStatus(data.update);
     fillSettings();
     renderAll();

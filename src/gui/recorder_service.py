@@ -506,6 +506,8 @@ class RecordingJob:
         default_timeout=None,  # request_timeout_s setting (API calls only)
         on_event=None,   # fn(kind: str, payload: dict)
         on_stats=None,   # fn(stats: RecordingStats)
+        prefetched_streams=None,
+        prefetched_at: float = 0.0,
     ):
         self.username = (username or "").strip().lstrip("@")
         self.live_url = (live_url or "").strip()
@@ -529,6 +531,8 @@ class RecordingJob:
         self.default_timeout = default_timeout
         self.on_event = on_event
         self.on_stats = on_stats
+        self.prefetched_streams = list(prefetched_streams) if prefetched_streams else None
+        self.prefetched_at = float(prefetched_at or 0.0)
 
         self.stop_event = threading.Event()
         self._start_lock = threading.Lock()
@@ -844,11 +848,28 @@ class RecordingJob:
                 pass
 
         # One resolver call replaces is_room_alive() + get_live_url_candidates()
-        # and their two separate room/info requests.
-        alive, _payload, streams = api.resolve_stream(room_id, user=user)
-        if not alive:
-            raise UserLiveError(f"@{user} is not live right now.")
-        live_urls = [s.get("url") for s in streams if s.get("url")]
+        # and their two separate room/info requests. Reuse fresh prefetched
+        # streams from an immediately preceding live check when available.
+        live_urls = []
+        used_prefetch = False
+        if (
+            self.prefetched_streams
+            and self.prefetched_at > 0
+            and (time.time() - self.prefetched_at) <= 30.0
+        ):
+            live_urls = [
+                s.get("url")
+                for s in self.prefetched_streams
+                if isinstance(s, dict) and s.get("url")
+            ]
+            used_prefetch = bool(live_urls)
+            self.prefetched_streams = None
+
+        if not live_urls:
+            alive, _payload, streams = api.resolve_stream(room_id, user=user)
+            if not alive:
+                raise UserLiveError(f"@{user} is not live right now.")
+            live_urls = [s.get("url") for s in streams if s.get("url")]
         if not live_urls:
             raise LiveNotFound("Unable to retrieve live stream URL.")
         self.stats.live_url_total = len(live_urls)
@@ -858,7 +879,21 @@ class RecordingJob:
         if self.stop_event.is_set():
             return
         self._emit("log", message=f"Recording @{user} → {Path(output).name} (1/{len(live_urls)} streams)")
-        self._record_stream(api, user, room_id, live_urls, output)
+        try:
+            self._record_stream(api, user, room_id, live_urls, output)
+        except LiveNotFound:
+            if not used_prefetch or self.stop_event.is_set():
+                raise
+            alive, _payload, streams = api.resolve_stream(room_id, user=user)
+            if not alive:
+                raise UserLiveError(f"@{user} is not live right now.")
+            fresh_urls = [s.get("url") for s in streams if s.get("url")]
+            if not fresh_urls:
+                raise
+            self.stats.live_url_total = len(fresh_urls)
+            output = self._build_output_path(user)
+            self.stats.output_file = output
+            self._record_stream(api, user, room_id, fresh_urls, output)
 
     def _record_stream(self, api, user, room_id, live_urls, output):
         _ensure_src_path()

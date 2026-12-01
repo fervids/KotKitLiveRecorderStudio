@@ -465,5 +465,125 @@ class ApiFixTests(unittest.TestCase):
             other.close()  # must never raise
 
 
+class FollowersSignatureTests(unittest.TestCase):
+    class _Jar:
+        def __init__(self, token=None):
+            self._token = token
+
+        def get(self, key, default=None):
+            return self._token if key.lower() == "mstoken" else default
+
+    def _api(self, cookies=None):
+        api = TikTokAPI(proxy=None, cookies=cookies, use_tikrec=False)
+        api._wait_for_gap = lambda context="api": None
+        return api
+
+    def _page(self, users, has_more=False, cursor=0, token=None):
+        payload = {"userList": [{"user": {"uniqueId": u}} for u in users]}
+        if has_more:
+            payload["hasMore"] = True
+            payload["maxCursor"] = cursor
+        return SimpleNamespace(
+            status_code=200,
+            headers={},
+            content=b"x",
+            cookies=self._Jar(token),
+            json=lambda: payload,
+            close=lambda: None,
+        )
+
+    def test_followers_query_is_built_from_live_identity(self):
+        api = self._api(cookies={"sessionid": "abc", "__ac_verifyfp": "verify_me_too"})
+        identity = api.browser_identity()
+        url = api._followers_url(
+            identity, ms_token="tok", max_cursor=7, sec_uid="SECKUID"
+        )
+        self.assertNotIn("it-IT", url)
+        self.assertNotIn("Europe%2FRome", url, url)  # no frozen Italian profile
+        self.assertNotIn("odinId=7246312836442604570", url)
+        self.assertNotIn("WebIdLastTime=1747672102", url)
+        self.assertNotIn("X-Bogus", url)
+        self.assertNotIn("X-Gnarly", url)
+        # Per-instance signature material.
+        self.assertIn("odinId=" + api._odin_id(), url)
+        self.assertEqual(api._odin_id(), api._odin_id(), "odinId must be stable")
+        self.assertIn("verifyFp=verify_me_too", url, url)
+        self.assertIn("secUid=SECKUID", url)
+        # Identity-in-query agreement.
+        self.assertIn("app_language=" + identity["locale"], url)
+        self.assertIn("region=" + identity["region"], url)
+        self.assertIn("device_id=" + api.device_id, url)
+        self.assertIn("browser_version=Mozilla%2F5.0", url)
+        self.assertIn("Chrome%2F136.0.7103.92", url)
+        # The placeholder verifyFp is only the anonymous fallback.
+        anonymous = self._api()
+        anonymous_url = anonymous._followers_url(
+            anonymous.browser_identity(), max_cursor=0
+        )
+        self.assertIn(
+            "verifyFp=" + anonymous._DEFAULT_VERIFY_FP, anonymous_url
+        )
+        self.assertNotIn("verify_fp=verify_me_too", anonymous_url)
+        # WebIdLastTime is minted at request time, not frozen to May 2025.
+        import re
+        match = re.search(r"WebIdLastTime=(\d+)", url)
+        self.assertIsNotNone(match)
+        self.assertLess(abs(int(match.group(1)) - _time.time()), 5)
+
+    def test_ms_token_is_refreshed_from_each_page(self):
+        api = self._api()
+        requested = []
+        pages = [
+            self._page([], token="seed-token"),  # seed response
+            self._page(["a"], has_more=True, cursor=5, token="page1-token"),
+            self._page(["b"], token="page2-token"),
+        ]
+
+        def fake_get(url, kind=None, referer=None, **kwargs):
+            requested.append(url)
+            return pages.pop(0)
+
+        api._get_browser = fake_get
+        followers = api.get_followers_list("SEC")
+        self.assertEqual(followers, ["a", "b"])
+        seed_url, page1_url, page2_url = requested
+        self.assertIn("msToken=", seed_url)  # nothing harvested yet
+        self.assertIn("msToken=seed-token", page1_url)
+        # The token rotates per page: page 2 rides the page-1 token until its
+        # own response arrives, so the crawl never stalls on a stale one.
+        self.assertIn("msToken=page1-token", page2_url)
+
+    def test_missing_seed_token_warns_but_still_paginates(self):
+        api = self._api()
+        requested = []
+        pages = [
+            self._page([], token=None),  # no msToken cookie/header at all
+            self._page(["a"], token="later-token"),
+        ]
+
+        def fake_get(url, kind=None, referer=None, **kwargs):
+            requested.append(url)
+            return pages.pop(0)
+
+        api._get_browser = fake_get
+        followers = api.get_followers_list("SEC")
+        self.assertEqual(followers, ["a"])
+        self.assertIn("msToken=", requested[1])
+
+    def test_followers_pagination_stops_on_empty_advance(self):
+        api = self._api()
+        # hasMore=True with an unchanged cursor must terminate the loop.
+        pages = [
+            self._page([], token="t"),  # seed
+            self._page(["a"], has_more=True, cursor=0, token="t"),
+        ]
+
+        def fake_get(url, kind=None, referer=None, **kwargs):
+            return pages.pop(0)
+
+        api._get_browser = fake_get
+        self.assertEqual(api.get_followers_list("SEC"), ["a"])
+
+
 if __name__ == "__main__":
     unittest.main()

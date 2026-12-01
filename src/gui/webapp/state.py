@@ -585,6 +585,10 @@ class AppState:
         self._watcher: threading.Thread | None = None
         self._stop_watcher = threading.Event()
         self._last_persist_error = 0.0
+        # Set during _load() when the database fell back to the clean-shutdown
+        # snapshot; surfaced in the bootstrap payload and the Activity log.
+        self._recovered_from_backup = False
+        self._last_load_error = None
         # No watcher thread here: importing state/server must not spawn work.
         # The launcher (or an explicit test) calls start() once the app runs.
         self._load()
@@ -792,6 +796,75 @@ class AppState:
         except Exception as exc:
             _LOG.warning("Could not mark legacy migration complete: %s", exc)
 
+    @property
+    def state_backup_path(self) -> Path:
+        """Sidecar path of the clean-shutdown state snapshot."""
+        path = Path(str(self.storage.path))
+        return path.with_name(path.name + ".bak")
+
+    def _recover_from_backup(self) -> dict | None:
+        """Restore state from the clean-shutdown snapshot, when it exists.
+
+        Returns the recovered payload, or ``None`` when there is no usable
+        backup. The live database is never touched unless the backup yields
+        real data, so a stray ``.bak`` file can never poison startup.
+        """
+        target = self.state_backup_path
+        if not target.is_file():
+            return None
+        try:
+            backup = StateStorage(target)
+            try:
+                raw = backup.load()
+            finally:
+                backup.close()
+        except Exception as exc:
+            _LOG.warning("Could not read state backup %s: %s", target, exc)
+            return None
+        if not self._has_state(raw):
+            return None
+        clean = self._normalise_legacy_payload(raw)
+        if clean is None:
+            return None
+        try:
+            self.storage.save(clean)
+        except Exception as exc:
+            _LOG.warning("Could not restore state from backup %s: %s", target, exc)
+            return None
+        self._recovered_from_backup = True
+        accounts = clean.get("accounts") or []
+        message = (
+            f"Recovered {len(accounts)} account(s) from the backup written at "
+            f"the last clean shutdown — an earlier save was lost."
+        )
+        _LOG.error("%s (%s)", message, target)
+        try:
+            self.log("error", message)
+        except Exception:
+            pass
+        return clean
+
+    def _write_state_backup(self) -> None:
+        """Snapshot the database to the sidecar path after a clean save."""
+        try:
+            if self.storage.backup_to(self.state_backup_path):
+                _LOG.info("State backup written to %s", self.state_backup_path)
+        except Exception as exc:
+            _LOG.warning("Could not write state backup: %s", exc)
+
+    def storage_status(self) -> dict:
+        """Storage health for the bootstrap payload (never contains secrets)."""
+        error = getattr(self.storage, "last_load_error", None)
+        status = {
+            "load_error": str(error) if error else None,
+            "recovered_from_backup": bool(getattr(self, "_recovered_from_backup", False)),
+        }
+        try:
+            status["accounts_on_disk"] = bool(self.storage.has_saved_accounts())
+        except Exception:
+            status["accounts_on_disk"] = None
+        return status
+
     def _load(self):
         """Load from the embedded database, migrating legacy sources once.
 
@@ -805,6 +878,11 @@ class AppState:
             raw = {}
         if not isinstance(raw, dict):
             raw = {}
+        load_error = getattr(self.storage, "last_load_error", None)
+        if load_error is not None:
+            # A failed load previews as a mysteriously empty studio; say so.
+            self._last_load_error = str(load_error)
+            _LOG.warning("State load failed; starting from defaults: %s", load_error)
 
         if not self._has_state(raw):
             # Source-checkout DB -> app-data DB, only for an unredirected app.
@@ -855,6 +933,14 @@ class AppState:
                         else:
                             raw = clean
                     self._mark_migration_done()
+
+        if not self._has_state(raw):
+            # The live DB holds no real state — a previous run may have lost
+            # it to a failed write or a quarantined/corrupt database. The
+            # clean-shutdown snapshot (.bak) is the safest recovery source.
+            recovered = self._recover_from_backup()
+            if recovered is not None:
+                raw = recovered
 
         raw = self._migrate(raw)
         settings_raw = raw.get("settings")
@@ -1579,16 +1665,17 @@ class AppState:
         if not candidates:
             return [name for name in names if name not in excluded]
 
-        try:
-            from core.tiktok_api import TikTokAPI
+        from core.tiktok_api import TikTokAPI
 
-            kwargs = dict(
-                proxy=self.settings.get("proxy") or None,
-                cookies=None,
-                device_id=None,
-                use_tikrec=False,
-            )
-            extras = self._api_extras()
+        kwargs = dict(
+            proxy=self.settings.get("proxy") or None,
+            cookies=None,
+            device_id=None,
+            use_tikrec=False,
+        )
+        extras = self._api_extras()
+        gate = None
+        try:
             try:
                 gate = TikTokAPI(**kwargs, **extras)
             except TypeError:
@@ -1597,6 +1684,14 @@ class AppState:
         except Exception as e:
             self.log("warn", f"Batch gate failed — falling back to full checks: {e}")
             return names
+        finally:
+            # The gate does one batch request per sweep; its client (proxy
+            # probe + connections + pacer) must not leak between sweeps.
+            if gate is not None:
+                try:
+                    gate.close()
+                except Exception:
+                    pass
 
         bump("batch_candidates", len(candidates))
         skipped: set[str] = set()
@@ -1801,6 +1896,18 @@ class AppState:
             except OSError:
                 pass
             cookie_profile = _cookie_profile(acc.get("cookie_profile"))
+            # Prefetch: an automatic start follows a live check only seconds
+            # earlier, so the account's signed stream URLs are still fresh.
+            # Reusing them skips a second resolve_stream call (one to three
+            # extra TikTok API requests per recording); the job itself
+            # re-validates freshness and falls back to resolving when stale.
+            prefetched_streams = None
+            prefetched_at = 0.0
+            if automatic:
+                streams = acc.get("streams")
+                if isinstance(streams, list):
+                    prefetched_streams = [s for s in streams if isinstance(s, dict)]
+                prefetched_at = float(acc.get("last_checked") or 0.0)
             params = dict(
                 username=acc["username"],
                 room_id=acc.get("room_id") or None,
@@ -1819,6 +1926,8 @@ class AppState:
                 min_free_gb=float(self.settings.get("min_free_gb") or 0),
                 encoder=str(self.settings.get("encoder") or "auto"),
                 duration=int(self.settings.get("max_recording_seconds") or 0) or None,
+                prefetched_streams=prefetched_streams,
+                prefetched_at=prefetched_at,
             )
             # Share the same browser identity and pacer with every API client.
             params.update(self._api_extras())
@@ -2482,6 +2591,13 @@ class AppState:
             from gui.webapp.stream import close_sessions as _close_media_sessions
 
             _close_media_sessions()
+        except Exception:
+            pass
+        try:
+            # Keep a consistent recovery snapshot of the state the app just
+            # wrote; the next start can restore from it if the live database
+            # was lost or quarantined in the meantime.
+            self._write_state_backup()
         except Exception:
             pass
         try:

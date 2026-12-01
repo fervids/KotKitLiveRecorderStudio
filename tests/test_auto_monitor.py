@@ -15,6 +15,7 @@ if not os.environ.get("TIKTOK_RECORDER_DATA_DIR"):
 
 from tests._path import ROOT  # noqa: F401
 from gui.webapp import state as state_mod
+import gui.recorder_service as rs
 
 
 class AutoMonitorTests(unittest.TestCase):
@@ -147,6 +148,58 @@ class AutoMonitorTests(unittest.TestCase):
         with patch.object(self.app, "check_account", return_value={"live": False, "recording": False}) as check:
             self.assertTrue(self.app._check_all_cycle(automatic=True, cycle=10, full_sweep=True))
         check.assert_called_once_with("creator", True)
+
+    def test_batch_gate_closes_client_after_sweep(self):
+        self.app.add_account("viewer")
+        self.app.accounts["viewer"]["room_id"] = "888"
+        fake = MagicMock()
+        fake.check_alive_batch.return_value = []
+        with patch("core.tiktok_api.TikTokAPI", return_value=fake):
+            self.app._batch_gate(["viewer"], 1)
+        fake.close.assert_called_once()
+
+    def test_batch_gate_closes_client_on_gate_failure(self):
+        self.app.add_account("viewer")
+        self.app.accounts["viewer"]["room_id"] = "888"
+
+        class BlowingUp:
+            def check_alive_batch(self, room_ids):
+                raise RuntimeError("gate down")
+
+            def close(self):
+                self.closed = True
+
+        gate = BlowingUp()
+        with patch("core.tiktok_api.TikTokAPI", return_value=gate):
+            result = self.app._batch_gate(["viewer"], 1)
+        self.assertIn("viewer", result)
+        self.assertTrue(gate.closed)
+
+    def test_automatic_start_prefetches_fresh_stream_urls(self):
+        acc = self.add_auto("creator")
+        streams = [{"url": "https://cdn/live.flv", "format": "flv"}]
+        acc["streams"] = streams
+        acc["last_checked"] = time.time()
+        job = MagicMock()
+        job.stats = rs.RecordingStats()
+        with patch.object(state_mod, "RecordingJob", return_value=job) as job_cls:
+            self.app.start_recording("creator", automatic=True)
+        _, kwargs = job_cls.call_args
+        self.assertEqual(kwargs["prefetched_streams"], streams)
+        self.assertGreaterEqual(kwargs["prefetched_at"], acc["last_checked"] - 1.0)
+        self.assertLessEqual(kwargs["prefetched_at"], time.time())
+
+    def test_manual_start_does_not_prefetch_stale_urls(self):
+        acc = self.add_auto("creator")
+        acc["streams"] = [{"url": "https://cdn/hours-old.flv"}]
+        acc["last_checked"] = time.time() - 3600.0
+        job = MagicMock()
+        job.stats = rs.RecordingStats()
+        with patch.object(state_mod, "RecordingJob", return_value=job) as job_cls:
+            self.app.start_recording("creator")
+        _, kwargs = job_cls.call_args
+        self.assertIsNone(kwargs["prefetched_streams"])
+        self.assertEqual(kwargs["prefetched_at"], 0.0)
 
     def test_remove_account_clears_scheduler_state(self):
         self.add_auto("creator")

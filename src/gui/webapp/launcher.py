@@ -159,6 +159,16 @@ def _shutdown(httpd, proc, profile: Path | None, boot_file: Path | None = None) 
         logger.warning("State shutdown failed: %s", exc)
 
     try:
+        from gui.webapp.stream import signal_shutdown as _signal_stream_shutdown
+
+        # Preview pipes poll this flag at every loop iteration; setting it
+        # before closing the server makes in-flight previews stop promptly
+        # instead of lingering in socket reads until their timeouts.
+        _signal_stream_shutdown()
+    except Exception as exc:
+        logger.warning("Preview stream shutdown signal failed: %s", exc)
+
+    try:
         httpd.shutdown()
     except Exception as exc:
         logger.warning("HTTP server shutdown failed: %s", exc)
@@ -332,6 +342,15 @@ def launch() -> int:
     except Exception as exc:
         logger.error("Failed to start application state: %s", exc)
         raise SystemExit(1) from exc
+
+    try:
+        # A prior run (or a test reusing this process) may have left the
+        # preview-shutdown flag set; the new server must serve previews.
+        from gui.webapp.stream import reset_shutdown as _reset_stream_shutdown
+
+        _reset_stream_shutdown()
+    except Exception:
+        pass
 
     try:
         httpd, port = serve_background("127.0.0.1", 0)

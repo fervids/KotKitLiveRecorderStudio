@@ -40,6 +40,11 @@ from utils.enums import Info
 from utils.request_metrics import snapshot as request_snapshot, reset as reset_request_metrics
 
 try:
+    from http_utils.fingerprint import BrowserProfile
+except ImportError:  # pragma: no cover - partial checkouts without the profile work
+    BrowserProfile = None
+
+try:
     from utils.notifier import validate_webhook_url
 except ImportError:  # provided by the notifier work stream
     validate_webhook_url = None
@@ -376,7 +381,11 @@ _HUMAN_KEYS = (
     "adaptive_enabled", "max_detect_delay_s", "human_window_enabled",
 )
 _HUMAN_CHOICES = {
-    "fingerprint_profile": ("chrome136",),
+    "fingerprint_profile": tuple(
+        "chrome" + major for major in BrowserProfile.supported_versions()
+    )
+    if BrowserProfile
+    else ("chrome136",),
     "tls_version": ("auto", "1.2", "1.3"),
     "jitter_profile": ("lognormal", "uniform"),
 }
@@ -1588,6 +1597,7 @@ class Handler(BaseHTTPRequestHandler):
             "recordings": recordings[:60],
             "storage_bytes": sum(r.get("size") or 0 for r in recordings),
             "logs": list(STATE.logs)[-150:],
+            "storage": STATE.storage_status(),
         }
 
     def _static(self, rel: str):

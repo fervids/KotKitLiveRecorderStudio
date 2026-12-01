@@ -305,7 +305,15 @@ Tests (557 tests):
 
 ## Changelog
 
-**7.7.8** (current)
+**7.7.9** (current)
+- Recording downloads route through the browser identity now — every FLV/HLS pull used to announce `python-requests`; media requests also carry Chrome's fetch metadata (`Sec-Fetch-Dest: video`, `no-cors`, origin-only `Referer`).
+- Browser profiles are constrained to the majors the installed `curl_cffi` can impersonate natively (136, 142, 145, 146, 150, 151, 152), with per-major OS truthfulness: the User-Agent, client hints and identity query fields no longer contradict the TLS handshake's platform.
+- The followers/msToken flow is rebuilt on live data: per-request timestamps, per-instance `odinId`, per-user `verifyFp` from cookies, per-page msToken rotation, and the stale static signature block removed.
+- A persistent 403 is now reported as a block instead of silently presenting a creator as "not live".
+- Auto-record reuses freshly checked stream URLs (≤ 30 s) instead of re-resolving; the batch gate releases its HTTP client after every sweep; previews stop promptly on exit.
+- State backup/restore: clean shutdown snapshots state to a `.bak` sidecar, empty or quarantined databases recover from it, saves retry on `SQLITE_BUSY`, WAL hardening, and storage health is shown in the bootstrap payload.
+
+**7.7.8**
 - Added a one-click cookie helper: open a private TikTok window, log in, and the app saves the cookies and applies them to every account automatically.
 - First-run cookie warning and a plain-language tutorial for anyone who prefers to add cookies manually.
 - Hardened startup reliability: moved boot/browser runtime files out of `%TEMP%`, removed `file://` query-string hangs, and added a UI heartbeat so Edge app windows keep the local server alive.
