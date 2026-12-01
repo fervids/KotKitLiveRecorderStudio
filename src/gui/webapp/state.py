@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import base64
 import hashlib
 import logging
 import os
@@ -46,6 +47,78 @@ _STATS_FLUSH_INTERVAL_S = 60.0
 # pacer's rate-limit backoff would be fighting the scheduler.
 _AUTO_DETECT_INTERVAL_S = 60.0
 _MIGRATION_MARKER = "legacy_json_migrated"
+
+# Cached avatar images refresh at most once a day per account (and whenever
+# the resolved avatar URL changes), so the accounts section can render the
+# last known picture before the first TikTok check of a session finishes.
+_AVATAR_CACHE_MAX_AGE_S = 86_400
+# A failed avatar download is retried no more than once an hour per account:
+# the check cadence must not turn into a failing avatar fetch every cycle.
+_AVATAR_CACHE_RETRY_S = 3_600
+_AVATAR_CACHE_MAX_BYTES = 256 * 1024
+
+
+def _download_avatar_bytes(url: str, *, proxy: str | None) -> str | None:
+    """Best-effort avatar download; returns the image base64-encoded or None.
+
+    These bytes render as ``avatar_cached`` without a remote fetch, so the
+    accounts section shows the picture straight away instead of sitting at
+    placeholder initials. Any problem - non-image payload, oversized body,
+    network error - is a cache miss, never a check failure.
+    """
+    try:
+        import requests
+    except Exception:  # pragma: no cover - requests is a hard dependency
+        return None
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    response = None
+    data = b""
+    head = ""
+    try:
+        response = requests.get(
+            url,
+            timeout=(5, 20),
+            proxies=proxies,
+            stream=True,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+                ),
+                "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "https://www.tiktok.com/",
+            },
+        )
+        if response.status_code != 200:
+            return None
+        head = str(response.headers.get("content-type") or "")
+        chunks = []
+        size = 0
+        for chunk in response.iter_content(chunk_size=65536):
+            size += len(chunk)
+            if size > _AVATAR_CACHE_MAX_BYTES:
+                return None
+            chunks.append(chunk)
+        data = b"".join(chunks)
+    except Exception as exc:
+        _LOG.debug("Avatar download for %s failed: %s", url, exc)
+        return None
+    finally:
+        if response is not None:
+            response.close()
+    if not data:
+        return None
+    # Trust a declared image type; otherwise sniff the common magic bytes.
+    if not (
+        head.lower().startswith("image/")
+        or data[:3] == b"\xff\xd8\xff"  # JPEG
+        or data[:8] == b"\x89PNG\r\n\x1a\n"  # PNG
+        or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")  # WebP
+        or data[:6] in (b"GIF87a", b"GIF89a")  # GIF
+    ):
+        return None
+    return base64.b64encode(data).decode("ascii")
 
 # Politeness helpers are optional during staged rollout: keep the app working
 # (and old settings files loadable) even if a helper module is not present.
@@ -1184,6 +1257,9 @@ class AppState:
             "nickname": a["nickname"],
             "avatar": a["avatar"],
             "cover": a["cover"],
+            # Base64 avatar bytes cached during checks: renders instantly and
+            # works offline, unlike the CDN URL in ``avatar``.
+            "avatar_cached": a.get("_avatar_cache") or None,
             "room_id": a["room_id"],
             # Signed CDN URLs are only for the local HTTP API; event streams
             # must not redistribute them to every subscriber.
@@ -1503,6 +1579,27 @@ class AppState:
             # Stream URLs came from the same payload as the live state; no
             # extra room/info request is needed here.
             streams = list(info.streams) if info.is_live else []
+            # Refresh the cached avatar image only when the resolved URL changed
+            # or the cache is stale, so checks stay cheap and the failed path
+            # cools down instead of fetching on every cycle.
+            fetch_avatar_blob = None
+            avatar_gate_hit = False
+            if info.avatar_url and time.time() >= _integer(
+                acc.get("_avatar_cache_retry_at"), 0
+            ):
+                blob_missing_or_stale = not acc.get("_avatar_cache")
+                url_changed = acc.get("_avatar_cache_source") != info.avatar_url
+                cache_stale = time.time() - _integer(
+                    acc.get("_avatar_cache_at"), 0
+                ) > _AVATAR_CACHE_MAX_AGE_S
+                avatar_gate_hit = (
+                    blob_missing_or_stale or url_changed or cache_stale
+                )
+                if avatar_gate_hit:
+                    fetch_avatar_blob = _download_avatar_bytes(
+                        info.avatar_url,
+                        proxy=self.settings.get("proxy") or None,
+                    )
             with self.lock:
                 was_live = bool(acc.get("live"))
                 acc.update(
@@ -1520,6 +1617,13 @@ class AppState:
                         "error": "" if info.is_live else (info.error or ""),
                     }
                 )
+                if fetch_avatar_blob is not None:
+                    acc["_avatar_cache"] = fetch_avatar_blob
+                    acc["_avatar_cache_source"] = info.avatar_url
+                    acc["_avatar_cache_at"] = time.time()
+                elif avatar_gate_hit:
+                    # A missed download must not be retried on every check.
+                    acc["_avatar_cache_retry_at"] = time.time() + _AVATAR_CACHE_RETRY_S
                 resolved_name = sanitize_username(info.username)
                 if resolved_name:
                     acc["username"] = resolved_name

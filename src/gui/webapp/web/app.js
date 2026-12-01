@@ -1297,6 +1297,30 @@ async function startTilePlayer(acc, video, tile, retries = 0) {
 }
 
 /* --------------------------------------------------------------- accounts */
+function avatarContentType(b64) {
+  if (b64.startsWith("/9j")) return "image/jpeg";
+  if (b64.startsWith("iVBOR")) return "image/png";
+  if (b64.startsWith("UklGR")) return "image/webp";
+  if (b64.startsWith("R0lG")) return "image/gif";
+  return "image/jpeg";
+}
+
+// Cached bytes render instantly (even offline); the remote URL is the
+// refreshable fallback, and its failure falls back to initials.
+function avatarHtml(acc) {
+  if (acc.avatar_cached) {
+    return `<img src="${esc("data:" + avatarContentType(acc.avatar_cached) + ";base64," + acc.avatar_cached)}"/>`;
+  }
+  if (acc.avatar) {
+    return `<img src="${esc(acc.avatar)}" onerror="avatarFallback(this)" data-user="${esc(acc.username)}"/>`;
+  }
+  return esc(initial(acc.username));
+}
+
+function avatarFallback(img) {
+  img.outerHTML = esc(initial(img.dataset.user || ""));
+}
+
 function renderAccounts() {
   const list = $("#accountsList");
   list.innerHTML = "";
@@ -1326,7 +1350,7 @@ function renderAccounts() {
         <svg viewBox="0 0 16 16"><path d="M6 4h.01M6 8h.01M6 12h.01M10 4h.01M10 8h.01M10 12h.01" stroke-width="2"/></svg>
       </div>
       <div class="acc-id">
-        <div class="avatar">${acc.avatar ? `<img src="${esc(acc.avatar)}" onerror="this.remove()"/>` : esc(initial(acc.username))}</div>
+        <div class="avatar">${avatarHtml(acc)}</div>
         <div class="acc-text">
           <div class="acc-name">@${esc(acc.username)}</div>
           <div class="acc-sub">${esc(acc.nickname || acc.title || (acc.room_id ? `room ${acc.room_id}` : "not checked yet"))}</div>

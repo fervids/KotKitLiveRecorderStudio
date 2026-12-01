@@ -506,5 +506,70 @@ class QuickAddUiTests(unittest.TestCase):
             )
 
 
+class AvatarCacheTests(_QuickAddCase):
+    """Avatar images are cached base64 so accounts render without a remote fetch."""
+
+    def setUp(self):
+        super().setUp()
+        self.downloads = MagicMock(return_value="QkFTRTY1")
+        patcher = patch.object(state_mod, "_download_avatar_bytes", self.downloads)
+        patcher.start()
+        self.patchers.append(patcher)
+
+    def _add(self, username, **overrides):
+        self.fetcher.fetch.return_value = self._live_info(**overrides)
+        _status, body = self._post({"username": username})
+        return json.loads(body)["account"]
+
+    def test_check_stores_cached_avatar(self):
+        account = self._add("cached_creator")
+        self.assertEqual(account["avatar"], "https://cdn.example/avatar.jpg")
+        self.assertEqual(account["avatar_cached"], "QkFTRTY1")
+        self.assertEqual(self.downloads.call_count, 1)
+        self.assertEqual(
+            self.downloads.call_args.args[0], "https://cdn.example/avatar.jpg"
+        )
+
+    def test_same_url_within_a_day_skips_download(self):
+        first = self._add("repeat_creator")
+        dupe = self._add("repeat_creator")
+        self.assertEqual(first["avatar_cached"], "QkFTRTY1")
+        self.assertEqual(dupe["avatar_cached"], "QkFTRTY1")
+        self.assertEqual(self.downloads.call_count, 1)
+
+    def test_changed_avatar_url_refetches(self):
+        self._add("changed_creator")
+        updated = self._add(
+            "changed_creator",
+            avatar_url="https://cdn.example/new-avatar.jpg",
+        )
+        self.assertEqual(self.downloads.call_count, 2)
+        self.assertEqual(updated["avatar_cached"], "QkFTRTY1")
+
+    def test_failed_download_preserves_previous_cache(self):
+        self._add("keep_creator")
+        self.assertEqual(self.downloads.call_count, 1)
+        self.downloads.return_value = None
+        updated = self._add(
+            "keep_creator",
+            avatar_url="https://cdn.example/new-avatar.jpg",
+        )
+        self.assertEqual(self.downloads.call_count, 2)
+        self.assertEqual(updated["avatar_cached"], "QkFTRTY1")
+        # The failed attempt must not hammer the CDN: checks within the
+        # cooldown window must not download at all.
+        internal = state_mod.STATE.accounts["keep_creator"]
+        self.assertGreater(internal["_avatar_cache_retry_at"], time.time())
+        cool = self._add("keep_creator")
+        self.assertEqual(self.downloads.call_count, 2, "cooldown must suppress retries")
+        self.assertEqual(cool["avatar_cached"], "QkFTRTY1")
+
+    def test_account_without_avatar_url_has_null_cache(self):
+        account = self._add("no_avatar_creator", avatar_url=None)
+        self.assertIsNone(account["avatar_cached"])
+        self.assertEqual(account["avatar"], "")
+        self.downloads.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
