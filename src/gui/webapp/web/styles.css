@@ -127,6 +127,14 @@ svg { stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round
 .dot.ok { background: var(--success); box-shadow: 0 0 0 3px rgba(76,183,130,.12); }
 .dot.live { background: var(--live); box-shadow: 0 0 0 3px rgba(255,59,92,.14); }
 .side-foot { font-size: 10.5px; color: var(--faint); padding: 2px 8px 4px; }
+/* Persistent "this is a test build" marker in the sidebar footer. */
+.test-tag {
+  display: inline-block; margin-left: 6px; vertical-align: middle;
+  font-size: 9.5px; font-weight: 700; letter-spacing: .07em;
+  color: #f2944c; border: 1px solid #f2944c;
+  background: rgba(242,148,76,.1); padding: 1px 6px; border-radius: 20px;
+  white-space: nowrap;
+}
 
 /* ------------------------------------------------------------------ main */
 .main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }

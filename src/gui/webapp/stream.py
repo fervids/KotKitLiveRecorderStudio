@@ -4,7 +4,10 @@ Browsers cannot play TikTok FLV directly (no CORS + no FLV support), so we
 resolve the CDN URLs server-side and proxy the bytes through localhost.
 HLS playlists are rewritten so every segment also goes through the proxy.
 Media requests deliberately use one long-lived plain ``requests`` session:
-no impersonation, no pacing and no browser fetch metadata for CDN assets.
+the CDN TLS stack is not impersonated (a full impersonation handshake buys
+nothing for replaying bytes to localhost) and no pacing delays byte
+delivery, but every proxy fetch still carries the shared browser identity,
+fetch metadata and per-request device hints the rest of the app sends.
 
 ``requests`` is imported lazily (via :class:`_LazyModule`): importing the web
 app must not pay for the HTTP stack until a media request actually happens.
@@ -48,13 +51,23 @@ class _LazyModule:
 requests = _LazyModule("requests")
 
 try:
-    from http_utils.fingerprint import BrowserProfile, KIND_MEDIA, is_tiktok_host
+    from http_utils.fingerprint import (
+        BrowserProfile,
+        KIND_MEDIA,
+        KIND_XHR,
+        is_tiktok_host,
+    )
 except ImportError:  # pragma: no cover - standalone launch without src on path
     import sys
     from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from http_utils.fingerprint import BrowserProfile, KIND_MEDIA, is_tiktok_host
+    from http_utils.fingerprint import (
+        BrowserProfile,
+        KIND_MEDIA,
+        KIND_XHR,
+        is_tiktok_host,
+    )
 
 try:
     from utils.logger_manager import logger
@@ -138,8 +151,27 @@ def _is_ssl_error(exc: BaseException | None) -> bool:
     return False
 
 
+_SHUTDOWN = threading.Event()
+
+
+def signal_shutdown() -> None:
+    """Ask all active preview streams/proxies to stop promptly."""
+    _SHUTDOWN.set()
+
+
+def reset_shutdown() -> None:
+    """Clear the preview shutdown flag (call when starting a server)."""
+    _SHUTDOWN.clear()
+
+
+def is_shutting_down() -> bool:
+    return _SHUTDOWN.is_set()
+
+
 def _stopped(should_stop) -> bool:
     """Accept a ``threading.Event``, a callable, or ``None``."""
+    if _SHUTDOWN.is_set():
+        return True
     if should_stop is None:
         return False
     if isinstance(should_stop, threading.Event):
@@ -266,9 +298,27 @@ def _safe_get(session, url: str, *, validate: bool = False, **kwargs):
 # A requests.Session is not thread-safe, so each thread gets its own session
 # for a given (proxy, device, cookies) configuration. The cache is a bounded
 # LRU: editing cookies or switching threads must not leak sockets forever.
-_MAX_MEDIA_SESSIONS = 16
+_MAX_MEDIA_SESSIONS = 64
 _MEDIA_SESSIONS: "OrderedDict[tuple, requests.Session]" = OrderedDict()
 _MEDIA_SESSION_LOCK = threading.Lock()
+
+
+def _session_key(cookies=None, device_id=None, proxy=None) -> tuple:
+    return (
+        threading.get_ident(),
+        proxy or "",
+        str(device_id or ""),
+        _cookie_items(cookies),
+    )
+
+
+def _invalidate_session(cookies=None, device_id=None, proxy=None) -> None:
+    """Drop and close the current thread's cached session after a TLS error."""
+    key = _session_key(cookies, device_id, proxy)
+    with _MEDIA_SESSION_LOCK:
+        session = _MEDIA_SESSIONS.pop(key, None)
+    if session is not None:
+        _close_session(session)
 
 
 def _cookie_items(cookies) -> tuple:
@@ -304,9 +354,7 @@ def close_sessions():
 
 def _session(cookies: dict | None = None, device_id: str | None = None, proxy: str | None = None) -> requests.Session:
     # The thread id is part of the key: never hand one Session to two threads.
-    key = (
-        threading.get_ident(), proxy or "", str(device_id or ""), _cookie_items(cookies)
-    )
+    key = _session_key(cookies, device_id, proxy)
     with _MEDIA_SESSION_LOCK:
         session = _MEDIA_SESSIONS.get(key)
         if session is None:
@@ -377,10 +425,16 @@ def fetch_streams(
     from core.tiktok_api import TikTokAPI
 
     if payload is None:
+        api = None
         try:
             api = _api(cookies=cookies, proxy=proxy, device_id=device_id)
-            response = api.http_client.get(
-                f"{api.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}"
+            # Go through the same paced, measured, retried request path the
+            # rest of the app uses: a raw session GET skips pacing, metrics,
+            # retry and the per-request header overrides (X-Device-Id, fetch
+            # metadata) every other consumer gets.
+            response = api._get_browser(
+                f"{api.WEBCAST_URL}/webcast/room/info/?aid=1988&room_id={room_id}",
+                KIND_XHR,
             )
             try:
                 payload = response.json()
@@ -390,11 +444,19 @@ def fetch_streams(
                     close()
         except Exception:
             payload = {}
+        finally:
+            close_api = getattr(api, "close", None)
+            if callable(close_api):
+                try:
+                    close_api()
+                except Exception:
+                    pass
 
     out: list[dict] = TikTokAPI.parse_room_streams(payload or {})
 
     if not out:
         # Last resort: the recorder's own candidate list.
+        api = None
         try:
             api = _api(cookies=cookies, proxy=proxy, device_id=device_id)
             for i, url in enumerate(api.get_live_url_candidates(room_id, user=user)):
@@ -408,6 +470,13 @@ def fetch_streams(
                 )
         except Exception:
             pass
+        finally:
+            close_api = getattr(api, "close", None)
+            if callable(close_api):
+                try:
+                    close_api()
+                except Exception:
+                    pass
     return out
 
 
@@ -460,7 +529,6 @@ def pipe_flv(
             client_gone = True
             raise
 
-    s = _session(cookies, device_id, proxy)
     # One normalizer for the whole response: retries (including TLS
     # reconnects) keep timestamps, splices and partial-tag state, so the
     # browser sees one continuous timeline and no replayed bytes.
@@ -470,6 +538,7 @@ def pipe_flv(
     while True:
         if _stopped(should_stop):
             return
+        s = _session(cookies, device_id, proxy)
         got_bytes = False
         tags_before = normalizer.tag_count if normalizer else 0
         response = None
@@ -521,6 +590,7 @@ def pipe_flv(
         # already ended) are not progress: don't spin forever on them.
         progressed = (normalizer.tag_count > tags_before) if normalizer else got_bytes
         if tls_error:
+            _invalidate_session(cookies, device_id, proxy)
             # Consecutive TLS failures are capped even when a few tags were
             # emitted before the alert. A clean attempt resets this counter.
             tls_failures += 1
@@ -566,12 +636,12 @@ def fetch_playlist(
     each attempt and during the backoff. The final error raised to the HTTP
     handler is generic — raw TLS details never reach the browser.
     """
-    s = _session(cookies, device_id, proxy)
     failures = 0
     r = None
     while True:
         if _stopped(should_stop):
             raise RuntimeError("Playlist fetch cancelled") from None
+        s = _session(cookies, device_id, proxy)
         try:
             r = _safe_get(
                 s,
@@ -586,6 +656,7 @@ def fetch_playlist(
             r = None
             if not _is_ssl_error(exc):
                 raise
+            _invalidate_session(cookies, device_id, proxy)
             failures += 1
             if failures >= max(1, max_failures):
                 raise RuntimeError(
@@ -658,9 +729,11 @@ def pipe_asset(
     if _stopped(should_stop):
         return
 
-    s = _session(cookies, device_id, proxy)
     failures = 0
     while True:
+        if _stopped(should_stop):
+            return
+        s = _session(cookies, device_id, proxy)
         response = None
         try:
             response = _safe_get(
@@ -678,6 +751,7 @@ def pipe_asset(
             _close_response(response)
             if not _is_ssl_error(exc):
                 return
+            _invalidate_session(cookies, device_id, proxy)
             failures += 1
             if failures >= max(1, max_failures):
                 return

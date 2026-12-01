@@ -291,6 +291,8 @@ Tests (557 tests):
 
 **Building:** `scripts\build.bat` makes `dist\TikTokLiveRecorder-vX.Y.Z-win64\`, a matching zip and a `.zip.sha256`. It's a one-folder PyInstaller build, so ship the whole folder.
 
+**Test builds:** builds made from the `testing` branch, and anything built with `TLR_TEST_BUILD=1`, say so explicitly inside the app: the window title, the boot screen, a sidebar badge and a persistent banner all read **TEST BUILD**. CI ships `testing`-branch output as download artifacts only; those builds never reach Releases. Set `TLR_TEST_BUILD=0` to keep the notice off a `testing`-branch build.
+
 **Releasing:** bump the version in `pyproject.toml`, `version_info.txt`, `src/utils/enums.py`, `scripts/build.bat`, `src/gui/webapp/web/index.html`, and `src/gui/webapp/web/app.js`, update `README.md` and add `docs/releases/vX.Y.Z.md`, commit, and push a `vX.Y.Z` tag. CI checks the checksum and attaches the zip, checksum, and Sigstore attestation to the release. You can set the `FFMPEG_SHA256` repo variable to pin the FFmpeg bundle CI uses.
 
 **Code signing (optional):** add the base64 PFX and password as the `SIGNING_CERTIFICATE_BASE64` and `SIGNING_CERT_PASSWORD` repo secrets and CI will Authenticode-sign the exe. `scripts\set-signing-secrets.ps1` can set them from a local PFX if you have the GitHub CLI signed in. Without a cert, builds stay unsigned but still get Sigstore attestations.
@@ -305,7 +307,15 @@ Tests (557 tests):
 
 ## Changelog
 
-**7.7.8** (current)
+**7.7.9** (current)
+- Recording downloads route through the browser identity now — every FLV/HLS pull used to announce `python-requests`; media requests also carry Chrome's fetch metadata (`Sec-Fetch-Dest: video`, `no-cors`, origin-only `Referer`).
+- Browser profiles are constrained to the majors the installed `curl_cffi` can impersonate natively (136, 142, 145, 146, 150, 151, 152), with per-major OS truthfulness: the User-Agent, client hints and identity query fields no longer contradict the TLS handshake's platform.
+- The followers/msToken flow is rebuilt on live data: per-request timestamps, per-instance `odinId`, per-user `verifyFp` from cookies, per-page msToken rotation, and the stale static signature block removed.
+- A persistent 403 is now reported as a block instead of silently presenting a creator as "not live".
+- Auto-record reuses freshly checked stream URLs (≤ 30 s) instead of re-resolving; the batch gate releases its HTTP client after every sweep; previews stop promptly on exit.
+- State backup/restore: clean shutdown snapshots state to a `.bak` sidecar, empty or quarantined databases recover from it, saves retry on `SQLITE_BUSY`, WAL hardening, and storage health is shown in the bootstrap payload.
+
+**7.7.8**
 - Added a one-click cookie helper: open a private TikTok window, log in, and the app saves the cookies and applies them to every account automatically.
 - First-run cookie warning and a plain-language tutorial for anyone who prefers to add cookies manually.
 - Hardened startup reliability: moved boot/browser runtime files out of `%TEMP%`, removed `file://` query-string hangs, and added a UI heartbeat so Edge app windows keep the local server alive.

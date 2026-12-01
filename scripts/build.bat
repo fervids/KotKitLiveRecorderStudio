@@ -34,7 +34,26 @@ if exist "%VERSION_FILE%" del /q "%VERSION_FILE%" >nul 2>nul
 %PY% -c "import tomllib,pathlib;pathlib.Path(r'%VERSION_FILE%').write_text(tomllib.load(open('pyproject.toml','rb'))['project']['version'])" >nul 2>nul
 if exist "%VERSION_FILE%" set /p APP_VERSION=<"%VERSION_FILE%"
 if exist "%VERSION_FILE%" del /q "%VERSION_FILE%" >nul 2>nul
-if not defined APP_VERSION set "APP_VERSION=7.7.8"
+if not defined APP_VERSION set "APP_VERSION=7.7.9"
+
+rem --- test builds say so in the app --------------------------------------
+rem A build made from the "testing" branch is a test build: CI ships those as
+rem download artifacts only, never to Releases. When that happens the build
+rem bakes a marker into the bundle (build.spec watches TLR_TEST_BUILD) and
+rem the app shows an explicit TEST BUILD notice. Set TLR_TEST_BUILD=1 to
+rem force a test build from any branch, or 0/false/no/off to disable it even
+rem on the testing branch.
+set "TLR_BUILD_BRANCH="
+for /f "delims=" %%B in ('git rev-parse --abbrev-ref HEAD 2^>nul') do set "TLR_BUILD_BRANCH=%%B"
+if /I "%TLR_BUILD_BRANCH%"=="testing" if not defined TLR_TEST_BUILD set "TLR_TEST_BUILD=1"
+if defined TLR_TEST_BUILD (
+  if /I not "%TLR_TEST_BUILD%"=="1" if /I not "%TLR_TEST_BUILD%"=="0" if /I not "%TLR_TEST_BUILD%"=="false" if /I not "%TLR_TEST_BUILD%"=="no" if /I not "%TLR_TEST_BUILD%"=="off" set "TLR_TEST_BUILD=1"
+)
+if /I "%TLR_TEST_BUILD%"=="1" (
+  echo [i] Test build: the packaged app will show an explicit TEST BUILD notice.
+) else (
+  echo [i] Release build (set TLR_TEST_BUILD=1 or build from the "testing" branch for a test build).
+)
 
 rem --- PyInstaller is an optional dependency, not a runtime requirement ---
 %PY% -c "import PyInstaller" >nul 2>nul

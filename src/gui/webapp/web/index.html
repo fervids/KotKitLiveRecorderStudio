@@ -65,7 +65,9 @@
       <div class="engine-meta" id="engineMeta">0 recording · 0 live</div>
       <div class="engine-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
     </div>
-    <div class="side-foot">Local only · v<span id="version">7.7.8</span></div>
+    <div class="side-foot">Local only · v<span id="version">7.7.9</span>
+      <span class="test-tag" id="testBuildTag" hidden title="This is a test build">TEST BUILD</span>
+    </div>
   </aside>
 
   <main class="main">
@@ -88,6 +90,15 @@
     </header>
 
     <div class="content">
+      <!-- Test builds say so explicitly: separate, persistent banner that
+           never auto-dismisses and never depends on an update check. -->
+      <div class="update-banner is-warn" id="testBuildBanner" hidden role="status" aria-live="polite">
+        <div class="update-banner-icon" aria-hidden="true">⚠</div>
+        <div class="update-banner-copy">
+          <strong>TEST BUILD — not a release</strong>
+          <span>This is a test build from the testing branch: expect bugs, and don't share, publish or rely on it. Stable builds come from version tags.</span>
+        </div>
+      </div>
       <div class="update-banner" id="updateBanner" hidden role="status" aria-live="polite">
         <div class="update-banner-icon" aria-hidden="true">↻</div>
         <div class="update-banner-copy">
@@ -486,7 +497,13 @@
               <div class="muted">Makes the client coherent and polite: one Chrome 136 identity across UA, client hints and TLS, headers matched to each request type, and cookies scoped so they are never sent to signers, CDNs or assets. Honors 429 / Retry-After with adaptive slowdown, and does not bypass service protections. Media and webhook paths are deliberately unchanged.</div>
               <label>Browser profile
                 <select class="input" id="setFingerprintProfile" data-setting="fingerprint_profile">
-                  <option value="chrome136">Chrome 136 (coherent)</option>
+                  <option value="chrome136" selected>Chrome 136 (coherent)</option>
+                  <option value="chrome142">Chrome 142 (coherent)</option>
+                  <option value="chrome145">Chrome 145 (coherent)</option>
+                  <option value="chrome146">Chrome 146 (coherent)</option>
+                  <option value="chrome150">Chrome 150 (coherent)</option>
+                  <option value="chrome151">Chrome 151 (coherent)</option>
+                  <option value="chrome152">Chrome 152 (coherent)</option>
                 </select>
               </label>
               <label>Locale

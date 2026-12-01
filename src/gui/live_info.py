@@ -84,7 +84,7 @@ def parse_room_payload(data: dict, room_id: str | None = None) -> LiveInfo:
 
         info.username = _pick(
             owner.get("display_id"), owner.get("unique_id"),
-            owner.get("nickname"), room.get("owner_display_id"),
+            room.get("owner_display_id"),
         )
         info.nickname = _pick(owner.get("nickname"), owner.get("display_id"))
         info.title = _pick(room.get("title"), room.get("live_title"), room.get("desc"))
@@ -175,6 +175,7 @@ class LiveInfoFetcher:
         return LiveInfoFetcher.parse_input(value)["username"]
 
     def fetch(self, username: str = "", live_url: str = "", room_id: str | None = None) -> LiveInfo:
+        api = None
         try:
             api = self._api()
             parsed = (
@@ -257,6 +258,21 @@ class LiveInfoFetcher:
             return info
         except Exception as e:
             return LiveInfo(is_live=False, error=f"{e}")
+        finally:
+            if api is not None:
+                release = getattr(self, "_release_api", None)
+                if callable(release):
+                    try:
+                        release(api)
+                    except Exception:
+                        pass
+                else:
+                    close = getattr(api, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
 
     def fetch_async(self, username="", live_url="", room_id=None, callback=None):
         def _run():

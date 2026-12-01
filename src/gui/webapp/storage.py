@@ -206,6 +206,7 @@ class StateStorage:
         self._path = Path(path) if path is not None else Path(DEFAULT_PATH)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self.last_load_error: Exception | None = None
 
     # ------------------------------------------------------------------ public
     @property
@@ -227,9 +228,12 @@ class StateStorage:
                 self._upgrade(conn, version)
                 # Report the version actually left on disk (an upgrade may
                 # have advanced the marker during this load).
-                return self._read_payload(conn, self._version(conn))
+                payload = self._read_payload(conn, self._version(conn))
+                self.last_load_error = None
+                return payload
             except Exception as exc:  # never break app startup over stored state
                 _LOG.warning("Could not load state from %s: %s", self._path, exc)
+                self.last_load_error = exc
                 self._invalidate()
                 return default_payload()
 
@@ -322,38 +326,54 @@ class StateStorage:
                     "empty payload"
                 )
 
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("DELETE FROM settings")
-                conn.executemany(
-                    "INSERT INTO settings(key, value) VALUES (?, ?)", setting_rows
-                )
-                conn.execute("DELETE FROM accounts")
-                conn.executemany(
-                    "INSERT INTO accounts(username, sort_order, payload) "
-                    "VALUES (?, ?, ?)",
-                    account_rows,
-                )
-                conn.execute("DELETE FROM stats")
-                conn.executemany(
-                    "INSERT INTO stats(username, payload) VALUES (?, ?)", stat_rows
-                )
-                conn.execute("DELETE FROM sessions")
-                conn.executemany(
-                    "INSERT INTO sessions(payload) VALUES (?)", session_rows
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
-                    (str(version),),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('order', ?)",
-                    (_encode(normalised_order),),
-                )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+            for attempt in range(_BUSY_RETRIES):
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("DELETE FROM settings")
+                    conn.executemany(
+                        "INSERT INTO settings(key, value) VALUES (?, ?)", setting_rows
+                    )
+                    conn.execute("DELETE FROM accounts")
+                    conn.executemany(
+                        "INSERT INTO accounts(username, sort_order, payload) "
+                        "VALUES (?, ?, ?)",
+                        account_rows,
+                    )
+                    conn.execute("DELETE FROM stats")
+                    conn.executemany(
+                        "INSERT INTO stats(username, payload) VALUES (?, ?)", stat_rows
+                    )
+                    conn.execute("DELETE FROM sessions")
+                    conn.executemany(
+                        "INSERT INTO sessions(payload) VALUES (?)", session_rows
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                        (str(version),),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('order', ?)",
+                        (_encode(normalised_order),),
+                    )
+                    conn.commit()
+                    break
+                except sqlite3.OperationalError as exc:
+                    if getattr(conn, "in_transaction", False):
+                        try:
+                            conn.rollback()
+                        except sqlite3.Error:
+                            pass
+                    if _is_busy(exc) and attempt + 1 < _BUSY_RETRIES:
+                        time.sleep(_RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)])
+                        continue
+                    raise
+                except Exception:
+                    if getattr(conn, "in_transaction", False):
+                        try:
+                            conn.rollback()
+                        except sqlite3.Error:
+                            pass
+                    raise
 
     def get_meta(self, key: str, default=None):
         """Return a ``meta`` value (used for one-time migration markers)."""
@@ -374,8 +394,48 @@ class StateStorage:
             )
 
     def close(self) -> None:
-        """Close the connection.  Later calls reopen it lazily."""
+        """Checkpoint WAL if active and close the connection."""
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
         self._invalidate()
+
+    def backup_to(self, target_path) -> bool:
+        """Write an atomic, consistent SQLite backup to ``target_path``."""
+        import os
+        target = Path(target_path)
+        tmp = target.with_name(f"{target.name}.tmp-{uuid.uuid4().hex[:8]}")
+        with self._lock:
+            try:
+                conn = self._open()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                dest = sqlite3.connect(str(tmp))
+                try:
+                    conn.backup(dest)
+                finally:
+                    dest.close()
+                os.replace(tmp, target)
+                return True
+            except Exception as exc:
+                _LOG.debug("Could not write state backup %s: %s", target, exc)
+                return False
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def has_saved_accounts(self) -> bool:
+        """Return True if the on-disk DB currently contains at least one account."""
+        with self._lock:
+            try:
+                conn = self._open()
+                return bool(conn.execute("SELECT 1 FROM accounts LIMIT 1").fetchone())
+            except sqlite3.Error:
+                return False
 
     # ----------------------------------------------------------------- private
     def _connect(self) -> sqlite3.Connection:
@@ -491,8 +551,14 @@ class StateStorage:
                 "INSERT OR IGNORE INTO meta(key, value) VALUES ('order', '[]')"
             )
             conn.commit()
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.OperationalError:
+                pass
         except Exception:
-            conn.rollback()
+            if getattr(conn, "in_transaction", False):
+                conn.rollback()
             raise
 
     @staticmethod

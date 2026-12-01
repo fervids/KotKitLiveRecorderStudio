@@ -40,6 +40,11 @@ from utils.enums import Info
 from utils.request_metrics import snapshot as request_snapshot, reset as reset_request_metrics
 
 try:
+    from http_utils.fingerprint import BrowserProfile
+except ImportError:  # pragma: no cover - partial checkouts without the profile work
+    BrowserProfile = None
+
+try:
     from utils.notifier import validate_webhook_url
 except ImportError:  # provided by the notifier work stream
     validate_webhook_url = None
@@ -64,6 +69,27 @@ except Exception:  # pragma: no cover - only when the editor module is absent
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 VERSION = str(Info.VERSION)
+
+# A frozen build knows it is a test build through a marker file baked into
+# the bundle next to this module (build.spec embeds it when TLR_TEST_BUILD=1;
+# scripts/build.bat sets that on the "testing" branch) or through the same
+# environment variable when running from a source checkout.
+TEST_BUILD_MARKER = "test_build"
+_TEST_BUILD_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def test_build(marker: Path | None = None) -> bool:
+    """True when this running app is a test build.
+
+    Test builds come from the "testing" branch (CI ships those as download
+    artifacts only, never to Releases) or from a local run with
+    ``TLR_TEST_BUILD=1``. The notice is baked into the app, not stored in
+    user state: removing the marker or unsetting the variable turns it off.
+    """
+    if os.environ.get("TLR_TEST_BUILD", "").strip().lower() in _TEST_BUILD_TRUTHY:
+        return True
+    path = marker or (Path(__file__).resolve().parent / TEST_BUILD_MARKER)
+    return path.is_file()
 
 # Requests with a body are bounded: an unbounded (or negative) Content-Length
 # makes rfile.read() block forever or exhaust memory.
@@ -376,7 +402,11 @@ _HUMAN_KEYS = (
     "adaptive_enabled", "max_detect_delay_s", "human_window_enabled",
 )
 _HUMAN_CHOICES = {
-    "fingerprint_profile": ("chrome136",),
+    "fingerprint_profile": tuple(
+        "chrome" + major for major in BrowserProfile.supported_versions()
+    )
+    if BrowserProfile
+    else ("chrome136",),
     "tls_version": ("auto", "1.2", "1.3"),
     "jitter_profile": ("lognormal", "uniform"),
 }
@@ -944,7 +974,14 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/hls/"):
                 return self._hls(path, qs)
             if path == "/api/health":
-                return self._json({"ok": True, "version": VERSION, **STATE.health_public()})
+                return self._json(
+                    {
+                        "ok": True,
+                        "version": VERSION,
+                        "test_build": test_build(),
+                        **STATE.health_public(),
+                    }
+                )
             if path == "/api/ui/heartbeat":
                 touch_ui()
                 return self._json({"ok": True})
@@ -1583,12 +1620,14 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "version": VERSION,
             "update": UPDATER.status(),
+            "test_build": test_build(),
             "accounts": STATE.accounts_public(),
             "settings": STATE.settings,
             "stats": STATE.stats_public(),
             "recordings": recordings[:60],
             "storage_bytes": sum(r.get("size") or 0 for r in recordings),
             "logs": list(STATE.logs)[-150:],
+            "storage": STATE.storage_status(),
         }
 
     def _static(self, rel: str):

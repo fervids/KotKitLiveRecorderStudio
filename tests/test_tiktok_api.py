@@ -11,7 +11,7 @@ import urllib3.exceptions as urllib3_exceptions
 
 from tests._path import *  # noqa: F401,F403  (adds src/ to sys.path)
 from core import tiktok_api as api_mod
-from core.tiktok_api import TikTokAPI
+from core.tiktok_api import RateLimitedError, TikTokAPI
 from http_utils.http_client import is_transient_transport_error
 from utils import request_metrics
 
@@ -410,6 +410,94 @@ class DownloadTlsRecoveryTests(unittest.TestCase):
         result = api._get_browser("https://www.tiktok.com/api/rate-limited")
         self.assertEqual(result.status_code, 200)
         self.assertEqual(delays, [5.0])
+
+    def test_persistent_403_becomes_rate_limited_error_not_data(self):
+        api = TikTokAPI(proxy=None, cookies=None, use_tikrec=False)
+        api._wait_for_gap = lambda context="api": None
+        responses = iter(
+            [
+                SimpleNamespace(status_code=403, headers={}, text="<html>waf</html>"),
+                SimpleNamespace(status_code=403, headers={}, text="<html>waf</html>"),
+            ]
+        )
+        calls = []
+        api.http_client = SimpleNamespace(
+            get=lambda url, **kw: (calls.append(url), next(responses))[1]
+        )
+        api.pacer = SimpleNamespace(
+            retry_delay=lambda status, headers, attempt: 0.0,
+            record_outcome=lambda *args, **kwargs: None,
+        )
+        with self.assertRaises(RateLimitedError) as ctx:
+            api._get_browser("https://www.tiktok.com/api/rate-limited")
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(len(calls), 2)  # one bounded retry, then the raise
+
+    def test_retry_disabled_callers_still_receive_the_raw_response(self):
+        api = TikTokAPI(proxy=None, cookies=None, use_tikrec=False)
+        api._wait_for_gap = lambda context="api": None
+        api.http_client = SimpleNamespace(
+            get=lambda url, **kw: SimpleNamespace(
+                status_code=403, headers={}, text="gate"
+            )
+        )
+        api.pacer = SimpleNamespace(
+            retry_delay=lambda status, headers, attempt: 0.0,
+            record_outcome=lambda *args, **kwargs: None,
+        )
+        result = api._get_browser(
+            "https://www.tiktok.com/@user/live", retry=False
+        )
+        self.assertEqual(result.status_code, 403)  # raw page/response returned
+
+    def test_resolve_stream_spreads_a_persistent_limit_as_blocked(self):
+        api = TikTokAPI(proxy=None, cookies=None, use_tikrec=False)
+        api._wait_for_gap = lambda context="api": None
+        blocked = RateLimitedError("waf", status=403)
+        with patch.object(api, "_room_info_payload", side_effect=blocked):
+            with self.assertRaises(RateLimitedError):
+                api.resolve_stream("123", user="creator")
+        # A *transient* transport error is still treated as "not reachable",
+        # not as live data.
+        with patch.object(api, "_room_info_payload", side_effect=OSError("reset")):
+            live, _, streams = api.resolve_stream("123", user="creator")
+        self.assertEqual(live, False)
+
+
+class DownloadHeaderTests(unittest.TestCase):
+    def test_download_carries_the_browser_media_header_set(self):
+        api = TikTokAPI(proxy=None, cookies=None, use_tikrec=False)
+        api._wait_for_gap = lambda context="api": None
+        real_client = api._shared_client
+        self.addCleanup(real_client.close)
+        requests_called = []
+
+        class Stream:
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, chunk_size):
+                return iter([b"chunk"])
+
+            def close(self):
+                pass
+
+        class StreamClient:
+            def get(self, url, **kwargs):
+                requests_called.append(kwargs)
+                return Stream()
+
+        api._http_client_stream = StreamClient()
+        chunks = list(api.download_live_stream("https://cdn.example/x.flv"))
+        self.assertEqual(chunks, [b"chunk"])
+        headers = {str(k).lower(): str(v) for k, v in requests_called[0]["headers"].items()}
+        self.assertNotIn("python-requests", headers.get("user-agent", ""))
+        self.assertIn("chrome", headers.get("user-agent", "").lower())
+        # The media fetch metadata the old path simply never sent.
+        self.assertEqual(headers.get("sec-fetch-dest"), "video", headers)
+        self.assertEqual(headers.get("sec-fetch-mode"), "no-cors", headers)
+        self.assertIn(headers.get("sec-fetch-site"), ("cross-site", "same-site"))
+        self.assertEqual(headers.get("referer"), "https://www.tiktok.com/", headers)
 
 
 if __name__ == "__main__":

@@ -11,12 +11,27 @@ import webbrowser
 from pathlib import Path
 
 from gui.webapp.paths import ensure_app_data_dir
-from gui.webapp.server import VERSION, serve_background, stop_cookie_import, ui_alive
+from gui.webapp.server import (
+    VERSION,
+    serve_background,
+    stop_cookie_import,
+    test_build,
+    ui_alive,
+)
 from gui.webapp.updater import UPDATER
 from utils.logger_manager import logger
 
 WINDOW_TITLE = "TikTok Live Recorder — Studio"
 BROWSER_FALLBACK_ENV = "TLR_ALLOW_BROWSER_FALLBACK"
+TEST_BUILD_SUFFIX = " — TEST BUILD"
+
+# Rendered into the boot page ("Starting Studio…") when the running app is a
+# test build, so the notice is visible before the Studio itself loads.
+_BOOT_TEST_NOTE = (
+    '<div class="boot-test" role="status" aria-live="polite">'
+    "&#9888; TEST BUILD — experimental build from the testing branch, expect bugs"
+    "</div>"
+)
 
 
 def _wait_for_server(base_url: str, timeout: float = 20.0) -> bool:
@@ -84,6 +99,13 @@ def _boot_url(api_url: str) -> tuple[str, Path]:
     html = (template.read_text(encoding="utf-8")
             .replace("__API_BASE__", api_url.rstrip("/"))
             .replace("__FAVICON__", (web_dir / "favicon.svg").as_uri()))
+    # Bake the test-build notice into the boot page as well: the Studio page
+    # cannot show its banner until the API answers inside the window.
+    if test_build():
+        html = (html.replace("__BOOT_TEST__", TEST_BUILD_SUFFIX)
+                    .replace("__BOOT_TEST_NOTE__", _BOOT_TEST_NOTE))
+    else:
+        html = html.replace("__BOOT_TEST__", "").replace("__BOOT_TEST_NOTE__", "")
     runtime = _runtime_dir()
     path = runtime / f"boot-{os.getpid()}.html"
     path.write_text(html, encoding="utf-8")
@@ -159,6 +181,16 @@ def _shutdown(httpd, proc, profile: Path | None, boot_file: Path | None = None) 
         logger.warning("State shutdown failed: %s", exc)
 
     try:
+        from gui.webapp.stream import signal_shutdown as _signal_stream_shutdown
+
+        # Preview pipes poll this flag at every loop iteration; setting it
+        # before closing the server makes in-flight previews stop promptly
+        # instead of lingering in socket reads until their timeouts.
+        _signal_stream_shutdown()
+    except Exception as exc:
+        logger.warning("Preview stream shutdown signal failed: %s", exc)
+
+    try:
         httpd.shutdown()
     except Exception as exc:
         logger.warning("HTTP server shutdown failed: %s", exc)
@@ -206,14 +238,15 @@ def _app_icon() -> str | None:
     return None
 
 
-def _open_native_window(url: str) -> bool:
+def _open_native_window(url: str, title: str = WINDOW_TITLE) -> bool:
     """Open a chromeless WebView2 window; block until it is closed.
 
     pywebview's Windows backend hosts Microsoft's WebView2 control in a plain
     Win32 window: no browser toolbar, tabs, or Edge/Chrome app window. The
     WebView2 Runtime is required and is preinstalled on most Windows 10/11
     systems. ``gui='edgechromium'`` prevents a silent MSHTML (IE) fallback,
-    which cannot run the app's JavaScript.
+    which cannot run the app's JavaScript. ``title`` carries the test-build
+    suffix so the window says so from the first frame.
     """
     try:
         import webview
@@ -222,7 +255,7 @@ def _open_native_window(url: str) -> bool:
         return False
     try:
         webview.create_window(
-            WINDOW_TITLE,
+            title,
             url,
             width=1480,
             height=940,
@@ -334,12 +367,25 @@ def launch() -> int:
         raise SystemExit(1) from exc
 
     try:
+        # A prior run (or a test reusing this process) may have left the
+        # preview-shutdown flag set; the new server must serve previews.
+        from gui.webapp.stream import reset_shutdown as _reset_stream_shutdown
+
+        _reset_stream_shutdown()
+    except Exception:
+        pass
+
+    try:
         httpd, port = serve_background("127.0.0.1", 0)
     except Exception as exc:
         logger.error("Could not start the local server: %s", exc)
         raise SystemExit(1) from exc
 
     url = f"http://127.0.0.1:{port}/"
+    window_title = WINDOW_TITLE + TEST_BUILD_SUFFIX if test_build() else WINDOW_TITLE
+    if window_title != WINDOW_TITLE:
+        # Heads-up in the console for users running from a terminal.
+        print("[i] Test build: this is not a release build.")
     print(f"[*] TikTok Live Recorder UI running at {url}")
     print("[*] Close the app window to stop the server.")
 
@@ -364,7 +410,7 @@ def launch() -> int:
     opened = False
 
     try:
-        opened = _open_native_window(start_url)
+        opened = _open_native_window(start_url, window_title)
         if not opened and not _browser_fallback_disabled():
             print("[i] Native window unavailable; opening an Edge/Chrome app window instead.")
             opened, proc, profile = _open_browser_window(start_url)

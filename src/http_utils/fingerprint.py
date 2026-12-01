@@ -11,16 +11,68 @@ from __future__ import annotations
 import secrets
 from urllib.parse import urlparse
 
+from utils.logger_manager import logger
+
 KIND_NAV = "web_navigation"
 KIND_XHR = "web_xhr"
 KIND_MEDIA = "web_media"
 KIND_API = "third_party_api"
 
+# Coercion target when a requested Chrome major cannot be impersonated
+# natively. Also the default version for every BrowserProfile.
+DEFAULT_VERSION = "136"
+
 # Known stable builds; an unknown major falls back to a coherent x.0.0.0 build.
 _CHROME_BUILDS = {
+    "152": "152.0.0.0",
+    "151": "151.0.0.0",
+    "150": "150.0.0.0",
+    "146": "146.0.7680.80",
+    "145": "145.0.7632.117",
+    "142": "142.0.7444.175",
     "136": "136.0.7103.92",
     "135": "135.0.7049.115",
     "126": "126.0.6478.127",
+}
+
+# Majors whose ``chromeNN`` impersonation target is compiled into the curl_cffi
+# builds this app supports (checked against the 0.17.0 native target list).
+# Anything else — including a ``x.0.0.0`` fallback for an unlisted major — would
+# force a lazy fingerprint download from a third-party API at session build
+# time, failing closed on offline installs. ``BrowserProfile`` coerces to the
+# default below instead of ever entering that path.
+_NATIVE_IMPERSONATE_MAJORS = frozenset(
+    {"136", "142", "145", "146", "150", "151", "152"}
+)
+
+# Operating system reported by the *native* curl_cffi fingerprint for each
+# supported major. The target decides the OS of the TLS/ALPN behavior, so the
+# User-Agent and the client hints must tell the same story: a Windows UA on a
+# macOS handshake is exactly the kind of drift this module exists to prevent.
+# (Verified against the compiled-in specs: 136..150 are macOS builds, 151/152
+# are Windows builds.)
+_CHROME_OS = {
+    "136": "macOS",
+    "142": "macOS",
+    "145": "macOS",
+    "146": "macOS",
+    "150": "macOS",
+    "151": "Windows",
+    "152": "Windows",
+}
+
+# The UA platform token for each OS, as real Chrome emits it.
+_UA_OS_TOKENS = {
+    "Windows": "Windows NT 10.0; Win64; x64",
+    "macOS": "Macintosh; Intel Mac OS X 10_15_7",
+    "Linux": "X11; Linux x86_64",
+}
+
+# The Sec-Ch-Ua-Platform value for each OS, as real Chrome emits it.
+_HINT_PLATFORM_VALUES = {
+    "Windows": '"Windows"',
+    "macOS": '"macOS"',
+    "Linux": '"Linux"',
 }
 
 _NAV_ACCEPT = (
@@ -145,13 +197,43 @@ class BrowserProfile:
         tls_version: str = "auto",
         device_id: str | None = None,
     ) -> None:
-        self.version, self.build = _version_parts(version)
         self.locale = str(locale or "en-US").replace("_", "-")
+        # Impersonation targets that curl_cffi cannot serve natively would make
+        # session construction perform a network fetch (and fail closed when
+        # offline), so the requested major is coerced to a native one before
+        # anything else is derived from it. The UA, the client hints and the
+        # impersonation target always agree because they are derived from this
+        # one coerced version.
+        requested_major = _version_parts(version)[0]
+        coerced = (
+            version
+            if requested_major in _NATIVE_IMPERSONATE_MAJORS
+            else DEFAULT_VERSION
+        )
+        if str(version).strip() != str(coerced).strip():
+            logger.warning(
+                "Chrome %s is not natively impersonated by the installed "
+                "curl_cffi; using Chrome %s instead (no network fetch at "
+                "session build).",
+                version,
+                coerced,
+            )
+        self.version, self.build = _version_parts(coerced)
+        # One platform story from TLS to UA: the native target's OS sets the
+        # User-Agent token and the client-hint platform value for the profile.
+        os_name = _CHROME_OS.get(str(self.version), "Windows")
+        self.os_name = os_name
+        self.platform_hint = _HINT_PLATFORM_VALUES.get(os_name, '"Windows"')
         # Derive the impersonation target from the same version as the UA and
-        # the client hints unless the caller explicitly pins a different one,
-        # so BrowserProfile("135") cannot advertise Chrome 135 with a Chrome
-        # 136 TLS/TLS-header template.
-        self.impersonate = str(impersonate or f"chrome{self.version}")
+        # the client hints unless the caller explicitly pins a target with the
+        # very same major. A pinned target naming a different (or an
+        # unbuildable) version is ignored: the UA it would carry no longer
+        # matches the handshake, which is exactly the drift this class exists
+        # to prevent.
+        if self._target_major(str(impersonate or "")) == str(self.version):
+            self.impersonate = str(impersonate)
+        else:
+            self.impersonate = f"chrome{self.version}"
         self.http2_enabled = bool(http2_enabled)
         self.tls_version = str(tls_version or "auto").lower()
         self.device_id = str(device_id) if device_id else _new_device_id()
@@ -160,13 +242,28 @@ class BrowserProfile:
     # Identity
     # ------------------------------------------------------------------
     def user_agent(self) -> str:
+        platform = _UA_OS_TOKENS.get(self.os_name, _UA_OS_TOKENS["Windows"])
         return (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            f"Mozilla/5.0 ({platform}) AppleWebKit/537.36 "
             f"(KHTML, like Gecko) Chrome/{self.build} Safari/537.36"
         )
 
     def impersonate_target(self) -> str:
         return self.impersonate
+
+    @staticmethod
+    def _target_major(impersonate: str) -> str:
+        """The Chrome major a target name claims, "" if it does not claim one."""
+        text = str(impersonate or "").strip().lower()
+        if not text.startswith("chrome"):
+            return ""
+        major = text[6:].split("_")[0]
+        return major if major.isdigit() else ""
+
+    @classmethod
+    def supported_versions(cls) -> tuple[str, ...]:
+        """Chrome majors the UI may offer (sorted, newest last)."""
+        return tuple(sorted(_NATIVE_IMPERSONATE_MAJORS, key=int))
 
     def _language(self) -> str:
         loc = self.locale or "en-US"
@@ -192,12 +289,14 @@ class BrowserProfile:
             "Accept-Language": self._language(),
         }
         if with_hints:
+            # Only low-entropy client hints are sent by default in Chrome;
+            # high-entropy hints like Sec-Ch-Ua-Full-Version-List are only
+            # sent when explicitly requested by the server via Accept-CH.
             headers.update(
                 {
                     "Sec-Ch-Ua": self._brands(),
                     "Sec-Ch-Ua-Mobile": "?0",
-                    "Sec-Ch-Ua-Platform": '"Windows"',
-                    "Sec-Ch-Ua-Full-Version-List": self._full_versions(),
+                    "Sec-Ch-Ua-Platform": self.platform_hint,
                 }
             )
         return headers
@@ -222,12 +321,26 @@ class BrowserProfile:
             }
 
         if kind == KIND_MEDIA:
-            # CDN media: browser identity only, no fetch metadata / origin / id.
-            return {
+            # CDN media: browser identity plus the fetch metadata a browser
+            # attaches to a no-cors subresource fetch — Sec-Fetch-Dest: video,
+            # Sec-Fetch-Mode: no-cors, a Sec-Fetch-Site value matching the host
+            # relationship, and an origin-only Referer. There is no Origin:
+            # Chrome never sends one on a no-cors GET, so none is emitted here.
+            headers = {
                 "User-Agent": self.user_agent(),
                 "Accept": "*/*",
                 "Accept-Language": self._language(),
+                "Sec-Fetch-Dest": "video",
+                "Sec-Fetch-Mode": "no-cors",
+                "Sec-Fetch-Site": "same-site" if is_tiktok_host(url or "") else "cross-site",
             }
+            ref = referer or "https://www.tiktok.com/"
+            origin = _origin(ref)
+            if origin:
+                # Cross-origin no-cors fetches get the strict-origin referrer:
+                # the site root, never a path.
+                headers["Referer"] = origin + "/"
+            return headers
 
         if kind == KIND_XHR:
             headers = self._base(with_hints=True)
@@ -293,8 +406,10 @@ class BrowserProfile:
         elif kind == KIND_API:
             headers.setdefault("Accept", _JSON_ACCEPT)
 
-        # These must never appear on third-party or CDN asset requests.
-        if kind in (KIND_MEDIA, KIND_API):
+        # Third-party calls must never carry browser hints, device ids or fetch
+        # metadata; media calls may, which is why the media pair above already
+        # carries Sec-Fetch-*/Referer by design.
+        if kind == KIND_API:
             for prefix in ("sec-fetch-", "sec-ch-ua", "origin", "x-device-id", "cookie"):
                 for key in list(headers):
                     if key.lower().startswith(prefix):

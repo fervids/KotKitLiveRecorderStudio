@@ -197,6 +197,53 @@ class FingerprintTests(ContractTestCase):
                 self.assertTrue(versions, f"no Sec-Ch-Ua versions for {kind}")
                 self.assertEqual(set(versions), {major}, (kind, versions))
 
+    def test_unsupported_chrome_majors_coerce_to_a_native_target(self):
+        for requested, expected in (
+            ("chrome136", "136"),
+            ("chrome152", "152"),
+            ("chrome126", "136"),  # known build, but not natively impersonated
+            ("chrome133", "136"),
+            ("chrome118", "136"),
+            ("129", "136"),
+            ("chrome135", "136"),
+        ):
+            with self.subTest(requested=requested):
+                version = str(requested)[6:] if str(requested).startswith("chrome") else str(requested)
+                profile = self.fingerprint.BrowserProfile(version=version)
+                self.assertEqual(profile.version, expected)
+                match = re.search(r"Chrome/(\d+)\.", profile.user_agent())
+                self.assertEqual(match.group(1), expected)
+                self.assertEqual(profile.impersonate_target(), f"chrome{expected}")
+
+    def test_pinned_impersonate_with_a_different_major_is_ignored(self):
+        profile = self.fingerprint.BrowserProfile(version="136", impersonate="chrome118")
+        self.assertEqual(profile.version, "136")
+        self.assertEqual(profile.impersonate_target(), "chrome136")
+        headers = profile.full_headers(self.fingerprint.KIND_XHR, url=TIKTOK_URL)
+        match = re.search(r"Chrome/(\d+)\.", profile.user_agent())
+        self.assertEqual(match.group(1), "136")
+        versions = _brand_versions(headers)
+        self.assertEqual(set(versions), {"136"}, versions)
+
+    def test_ua_matches_its_target_os_and_client_hints(self):
+        for major in self.fingerprint.BrowserProfile.supported_versions():
+            with self.subTest(major=major):
+                profile = self.fingerprint.BrowserProfile(version=major)
+                ua = profile.user_agent()
+                if profile.os_name == "macOS":
+                    self.assertIn("Macintosh; Intel Mac OS X", ua, ua)
+                    self.assertEqual(profile.platform_hint, '"macOS"')
+                else:
+                    self.assertIn("Windows NT 10.0; Win64; x64", ua, ua)
+                    self.assertEqual(profile.platform_hint, '"Windows"')
+                # The profile's UA and its hair-identity query fields agree.
+                full = profile.full_headers(
+                    self.fingerprint.KIND_NAV, url=TIKTOK_URL
+                )
+                self.assertEqual(
+                    full["Sec-Ch-Ua-Platform"], profile.platform_hint
+                )
+
     def test_locale_and_no_obsolete_grease_brand(self):
         profile = self.fingerprint.BrowserProfile()
         self.assertEqual(
@@ -251,26 +298,47 @@ class FingerprintTests(ContractTestCase):
             self.assertNotIn("upgrade-insecure-requests", low, low)
             self.assertNotIn("sec-fetch-user", low, low)
 
-    def test_media_and_third_party_headers_have_no_browser_metadata(self):
+    def test_third_party_headers_still_have_no_browser_metadata(self):
         profile = self.fingerprint.BrowserProfile(device_id=DEVICE_ID)
-        for kind_attr in ("KIND_MEDIA", "KIND_API"):
-            with self.subTest(kind_attr=kind_attr):
-                kind = getattr(self.fingerprint, kind_attr)
-                for headers in (
-                    profile.headers_for(
-                        kind, url="https://cdn.example/flv", referer=TIKTOK_REFERER
-                    ),
-                    profile.full_headers(
-                        kind, url="https://cdn.example/flv", referer=TIKTOK_REFERER
-                    ),
-                ):
-                    low = _lower(headers)
-                    self.assertFalse(
-                        any(k.startswith("sec-fetch-") for k in low), low
-                    )
-                    self.assertFalse(any(k.startswith("sec-ch-ua") for k in low), low)
-                    self.assertNotIn("x-device-id", low, low)
-                    self.assertNotIn("upgrade-insecure-requests", low, low)
+        kind = self.fingerprint.KIND_API
+        for headers in (
+            profile.headers_for(kind, url="https://cdn.example/flv"),
+            profile.full_headers(kind, url="https://cdn.example/flv"),
+        ):
+            low = _lower(headers)
+            self.assertFalse(
+                any(k.startswith("sec-fetch-") for k in low), low
+            )
+            self.assertFalse(any(k.startswith("sec-ch-ua") for k in low), low)
+            self.assertFalse("origin" in low, low)
+            self.assertNotIn("x-device-id", low)
+
+    def test_media_headers_look_like_a_browser_subresource_fetch(self):
+        profile = self.fingerprint.BrowserProfile(device_id=DEVICE_ID)
+        for url in (
+            "https://v16-default.tiktokcdn.com/video.flv",
+            "https://www.tiktok.com/webcast/room/info/",
+        ):
+            with self.subTest(url=url):
+                headers = profile.full_headers(
+                    self.fingerprint.KIND_MEDIA, url=url
+                )
+                low = _lower(headers)
+                # Real Chrome fetch metadata for a video subresource…
+                self.assertEqual(low.get("sec-fetch-dest"), "video", low)
+                self.assertEqual(low.get("sec-fetch-mode"), "no-cors", low)
+                # …but still no client hints, no device id and an origin-only
+                # referer (no Origin ever on a no-cors GET). The identity UA
+                # must never come from the bare requests stack.
+                self.assertNotIn("sec-ch-ua", low, low)
+                self.assertNotIn("x-device-id", low, low)
+                self.assertNotIn("origin", low, low)
+                ref = low.get("referer", "")
+                self.assertTrue(
+                    ref.startswith(("https://", "http://")) and "/" == ref[-1], ref
+                )
+                self.assertEqual(ref.split("/")[2], "www.tiktok.com", ref)
+                self.assertEqual(low["user-agent"], profile.user_agent(), low)
 
     def test_full_headers_are_a_coherent_complete_set(self):
         profile = self.fingerprint.BrowserProfile()
@@ -601,7 +669,13 @@ class NonApiPathTests(ContractTestCase):
                 pass
 
         stub = SimpleNamespace(
-            _http_client_stream=SimpleNamespace(get=lambda *a, **k: StubStream())
+            _http_client_stream=SimpleNamespace(
+                get=lambda *a, **k: StubStream()
+            ),
+            _headers_for=lambda kind, **kw: {
+                "User-Agent": "Mozilla/5.0",
+                "Sec-Fetch-Dest": "video",
+            },
         )
         with patch.object(
             hc.HttpClient,
