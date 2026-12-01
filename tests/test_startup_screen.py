@@ -35,20 +35,30 @@ class StartupScreenTests(unittest.TestCase):
     def test_loading_page_waits_for_health_then_redirects(self):
         html = (Path(server_mod.WEB_DIR) / "loading.html").read_text(encoding="utf-8")
         self.assertIn("/api/health", html)
-        self.assertIn("location.replace(studioUrl())", html)
-        self.assertIn('new URLSearchParams(location.search)', html)
-        self.assertNotIn("http://", html.replace('http://www.w3.org', ''))
+        self.assertIn("location.replace(studio)", html)
+        self.assertIn("__API_BASE__", html)
+        self.assertIn("new Image()", html)
+        # Never sit on the boot screen forever.
+        self.assertIn("}, 8000);", html)
+        self.assertIn("retry", html)
 
-    def test_boot_url_is_local_and_carries_the_api_base(self):
-        boot = launcher_mod._boot_url(self.base)
+    def test_boot_url_is_local_and_bakes_in_the_api_base(self):
+        boot, boot_file = launcher_mod._boot_url(self.base)
+        self.addCleanup(boot_file.unlink, missing_ok=True)
         self.assertTrue(boot.startswith("file:///"))
-        self.assertIn("loading.html?api=", boot)
-        self.assertIn("http%3A%2F%2F127.0.0.1%3A", boot)
-        self.assertNotIn(self.base.rstrip("/") + "?", boot)
+        html = boot_file.read_text(encoding="utf-8")
+        self.assertIn(self.base.rstrip("/"), html)
+        self.assertNotIn("__API_BASE__", html)
+        self.assertNotIn("__FAVICON__", html)
+        # The baked URL must not disturb the placeholder detection: the page
+        # has to navigate to the API base, never to file:/// (a directory listing).
+        self.assertIn('const api = configured.charAt(0) === "h"', html)
+        self.assertIn('const studio = api ? api + "/" : "/"', html)
+        self.assertTrue(Path(boot_file).read_text(encoding="utf-8").startswith("<!DOCTYPE html>"))
 
     def test_launcher_opens_boot_page_not_bare_http_url(self):
         source = Path(launcher_mod.__file__).read_text(encoding="utf-8")
-        self.assertIn("start_url = _boot_url(url)", source)
+        self.assertIn("start_url, boot_file = _boot_url(url)", source)
         self.assertNotIn('start_url = url + "loading"', source)
 
     def test_launcher_waits_until_server_answers(self):

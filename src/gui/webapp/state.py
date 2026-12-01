@@ -1296,9 +1296,25 @@ class AppState:
                 account["notes"] = str(data["notes"] or "")[:2000]
             if "priority" in data:
                 account["priority"] = max(0, min(100, _integer(data["priority"], 0)))
+            if "cookie_profile" in data:
+                account["cookie_profile"] = max(0, _integer(data["cookie_profile"], 0))
         self.save()
         self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
         return self.public_account(key)
+
+    def assign_cookie_profile_to_all(self, index: int) -> int:
+        """Assign one cookie profile to every tracked account.
+
+        Most people use a single TikTok login, so the guided import can do
+        this in one step instead of making them edit each account by hand.
+        """
+        with self.lock:
+            for account in self.accounts.values():
+                account["cookie_profile"] = max(0, _integer(index, 0))
+            count = len(self.accounts)
+        self.save()
+        self.broadcast("accounts", {"accounts": self.accounts_public(include_streams=False)})
+        return count
 
     def reorder(self, order: list[str]):
         with self.lock:

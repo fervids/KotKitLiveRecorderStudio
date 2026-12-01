@@ -94,6 +94,16 @@ Don't click "Run anyway" unless steps 1 to 3 check out. If you can't verify it, 
 
 The in-app update check only reads GitHub's public release info over HTTPS. It never downloads or installs anything. The banner just opens the release page so you can do the checks above yourself.
 
+## Cookies (required for reliable live detection)
+
+TikTok serves a challenge page to requests that have no cookies. Without a cookie profile, live checks will usually report accounts as **offline even while they are streaming**, and some streams cannot be previewed or recorded at all. The app warns you on first launch and shows a banner until every tracked account has a profile assigned. You can continue without cookies, but some live streams may be unavailable.
+
+**Easiest way (no technical steps):** on the Cookies page (`Alt+3`), press **Start cookie helper**. A private TikTok window opens — log in as usual, come back and press **I'm logged in**, then **Save cookies**. The app saves the cookies and applies the profile to every tracked account automatically.
+
+**Manual way:** if you prefer, install the **Cookie-Editor** extension, log in to [tiktok.com](https://www.tiktok.com), click the extension, **Export → JSON**, then paste that JSON into the form on the **Cookies** page.
+
+The JSON contains your login session: **never share it**. Profiles stay on this PC, values are never shown in the app, and backups leave them out. Cookies expire, so repeat the export if checks start failing again.
+
 ## Quick start
 
 1. Open the app. Studio starts with an empty player.
@@ -112,7 +122,7 @@ Settings is where you change the save folder, turn on auto-record, or change qua
 |---|---|---|
 | Studio | `Alt+1` | Preview, quality, audio, record/stop, live strip, multiview |
 | Accounts | `Alt+2` | Add/remove creators, notes, tags, priority, per-account auto-record |
-| Cookies | `Alt+3` | Cookie profiles for restricted streams (values are never displayed) |
+| Cookies | `Alt+3` | Cookie profiles (effectively required for live detection; values are never displayed) |
 | Recordings | `Alt+4` | Play, search, trim, optimize, repair, export, delete |
 | Stats | `Alt+5` | Viewer charts, sessions, CSV export |
 | Activity | `Alt+6` | Live log of checks, recordings, reconnects, errors |
@@ -244,7 +254,7 @@ Try switching quality (FLV ↔ HLS) and check **Activity** for network errors. I
 <details>
 <summary><b>"Captcha required" / country blocked / private stream</b></summary>
 
-Try a VPN, a room ID, or a cookie profile from an account that can see the stream (add it on the **Cookies** page). Activity will tell you the exact reason.
+The usual cause is missing cookies — see [Cookies (required for reliable live detection)](#cookies-required-for-reliable-live-detection). Also try a VPN, a room ID, or a cookie profile from an account that can see the stream. Activity will tell you the exact reason.
 
 </details>
 
@@ -269,7 +279,7 @@ python -m venv .venv
 .venv\Scripts\python.exe gui.py
 ```
 
-Tests (524, all passing):
+Tests (534, all passing):
 
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests -t .
@@ -291,7 +301,12 @@ Tests (524, all passing):
 
 ## Changelog
 
-**7.7.7** (current)
+**7.7.8** (current)
+- Added a one-click cookie helper: open a private TikTok window, log in, and the app saves the cookies and applies them to every account automatically.
+- First-run cookie warning and a plain-language tutorial for anyone who prefers to add cookies manually.
+- Startup screen no longer relies on a `file://` query string, so it cannot hang on "Starting Studio…".
+
+**7.7.7**
 - Fixed the "127.0.0.1 refused to connect" startup page: the window now opens on a local startup screen and navigates to Studio only once the API answers from inside the window, so Chromium's own error page can't appear.
 
 **7.7.6**

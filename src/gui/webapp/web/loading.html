@@ -39,6 +39,14 @@
     animation: slide 1.15s ease-in-out infinite;
   }
   .foot { font-size: 10.5px; color: #5f6b7b; }
+  #retry {
+    display: block; margin: 16px auto 0; padding: 7px 14px;
+    border: 1px solid #2b3038; border-radius: 6px;
+    background: #16191d; color: #cfd4dc; font: inherit; font-size: 12px;
+    cursor: pointer;
+  }
+  #retry:hover { background: #1d2127; }
+  #retry[hidden] { display: none; }
   @keyframes slide { 0% { left: -35%; } 100% { left: 100%; } }
   @keyframes fade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
   @media (prefers-reduced-motion: reduce) { .bar i, .boot { animation: none; } }
@@ -46,11 +54,12 @@
 </head>
 <body>
   <div class="boot" role="status" aria-live="polite">
-    <div class="logo"><img src="favicon.svg" alt="" /></div>
+    <div class="logo"><img src="__FAVICON__" alt="" /></div>
     <h1 id="title">Starting Studio…</h1>
     <p id="status">Preparing local services</p>
     <div class="bar"><i></i></div>
     <div class="foot">Local only · everything runs on this PC</div>
+    <button id="retry" hidden>Try opening Studio again</button>
   </div>
 <script>
 (function () {
@@ -58,45 +67,73 @@
   const started = Date.now();
   const status = document.getElementById("status");
   const title = document.getElementById("title");
+  const retry = document.getElementById("retry");
 
-  // The launcher opens this page from file:// so it is available before the
-  // local API exists. The API base is passed as ?api=... by the launcher;
-  // when the page is served by the API itself, relative URLs are used instead.
-  const params = new URLSearchParams(location.search);
-  const api = (params.get("api") || "").replace(/\/+$/, "");
-  const fromFile = location.protocol === "file:";
+  // The launcher bakes the API base into a temporary copy of this page, so
+  // there is no query string or cross-origin fetch to rely on. When the page
+  // is served by the API itself, the placeholders stay literal and relative
+  // URLs are used instead.
+  const configured = "__API_BASE__";
+  // After the launcher bakes in the URL it starts with "http"; the literal
+  // placeholder (page served directly by the API) does not.
+  const api = configured.charAt(0) === "h" ? configured : "";
+  const studio = api ? api + "/" : "/";
+  let done = false;
 
-  function healthUrl() {
-    return (api || "") + "/api/health?t=" + Date.now();
-  }
-
-  function studioUrl() {
-    return api ? api + "/" : "/";
+  function go() {
+    if (done) return;
+    done = true;
+    location.replace(studio);
   }
 
   function openStudio() {
+    if (done) return;
     // Keep the screen visible briefly so it never looks like a blank flash.
     const remaining = Math.max(0, 650 - (Date.now() - started));
     title.textContent = "Ready — opening Studio…";
     status.textContent = "Local server is up";
-    setTimeout(function () { location.replace(studioUrl()); }, remaining);
+    setTimeout(go, remaining);
   }
 
-  async function poll() {
+  // Image loads are allowed from file:// in WebView2/Edge even where a
+  // cross-origin fetch would be blocked. A successful load means the loopback
+  // server answered from inside the browser process.
+  function probeImage() {
+    if (done) return;
+    const img = new Image();
+    img.onload = openStudio;
+    img.onerror = function () { setTimeout(probeImage, 250); };
+    img.src = api + "/favicon.svg?t=" + Date.now();
+  }
+
+  // Second chance for environments where image loading is restricted.
+  async function probeFetch() {
+    if (done) return;
     try {
-      // no-cors lets the file:// boot page call the loopback API without
-      // needing CORS headers. A rejected fetch means nothing is listening
-      // yet, so keep showing our own screen instead of a browser error page.
-      const response = await fetch(healthUrl(), {
+      const response = await fetch(api + "/api/health?t=" + Date.now(), {
         cache: "no-store",
-        mode: fromFile ? "no-cors" : "cors"
+        mode: api ? "no-cors" : "cors"
       });
-      if (fromFile || response.ok) { openStudio(); return; }
+      if (api || response.ok) { openStudio(); return; }
     } catch (_) { /* server still warming up */ }
-    setTimeout(poll, 250);
+    setTimeout(probeFetch, 500);
   }
 
-  poll();
+  probeImage();
+  setTimeout(probeFetch, 400);
+
+  // Never sit on this screen forever: after the probe window, open Studio
+  // anyway. The Python-side gate already confirmed the server is listening.
+  setTimeout(function () {
+    if (done) return;
+    status.textContent = "Opening Studio…";
+    go();
+  }, 8000);
+  setTimeout(function () {
+    if (!done) retry.hidden = false;
+  }, 3500);
+
+  retry.addEventListener("click", go);
 })();
 </script>
 </body>

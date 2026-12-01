@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*'
+    branches:
+      # Test builds get a downloadable artifact but never touch Releases.
+      - 'testing'
   workflow_dispatch:
 
 permissions:
@@ -97,7 +100,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish to Releases
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/testing'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

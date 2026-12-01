@@ -35,6 +35,7 @@ from gui.webapp.state import (
 from gui.webapp import stream as stream_mod
 from gui.webapp.updater import UPDATER
 from gui.webapp.paths import user_path
+from gui.webapp.cookie_import import CookieImport
 from utils.enums import Info
 from utils.request_metrics import snapshot as request_snapshot, reset as reset_request_metrics
 
@@ -98,6 +99,11 @@ _SENSITIVE_DIRS = {
 
 _SSE_LOCK = threading.Lock()
 _SSE_CONNECTIONS = 0
+
+# One guided cookie-import session at a time. It holds a browser process with
+# a temporary profile, so it must never be exposed outside this module.
+_COOKIE_IMPORT = CookieImport()
+_COOKIE_IMPORT_LOCK = threading.Lock()
 
 # One bounded executor + one semaphore caps every expensive operation
 # (optimise, repair, trim) instead of spawning an unbounded thread per request.
@@ -926,6 +932,18 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if path == "/api/cookie-profiles":
                 return self._json({"profiles": cookie_profiles_public()})
+            if path == "/api/cookie-import/status":
+                with _COOKIE_IMPORT_LOCK:
+                    if not _COOKIE_IMPORT.active:
+                        return self._json({"active": False, "logged_in": False, "count": 0})
+                    try:
+                        status = _COOKIE_IMPORT.read()
+                    except Exception as exc:
+                        return self._json({
+                            "active": True, "logged_in": False, "count": 0,
+                            "error": str(exc),
+                        })
+                return self._json({"active": True, **status})
             if path.startswith("/api/cookie-profiles/"):
                 try:
                     index = int(path.rsplit("/", 1)[-1])
@@ -1259,6 +1277,41 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     }
                 )
+            if path == "/api/cookie-import/start":
+                self._body()
+                with _COOKIE_IMPORT_LOCK:
+                    if _COOKIE_IMPORT.active:
+                        return self._json({"active": True, **_COOKIE_IMPORT.read()})
+                    try:
+                        info = _COOKIE_IMPORT.start()
+                    except Exception as exc:
+                        return self._error(str(exc), 500)
+                return self._json({"active": True, **info})
+            if path == "/api/cookie-import/finish":
+                data = self._body()
+                name = str(data.get("name") or "TikTok login").strip()[:60]
+                with _COOKIE_IMPORT_LOCK:
+                    if not _COOKIE_IMPORT.active:
+                        return self._error("The helper browser is not open")
+                    try:
+                        result = _COOKIE_IMPORT.read()
+                    except Exception as exc:
+                        return self._error(str(exc), 500)
+                    if not result.get("logged_in"):
+                        return self._error("Log in to TikTok in the helper window first")
+                    profiles = add_cookie_profile(name, result["cookies"])
+                    if profiles is None:
+                        return self._error("Could not save the cookies")
+                    index = len(profiles)  # 1-based profile index
+                    assigned = _state_api("assign_cookie_profile_to_all", index)
+                    _COOKIE_IMPORT.stop()
+                STATE.log("success", f"Imported TikTok cookies as '{name}' for {assigned} accounts.")
+                return self._json({"profiles": profiles, "assigned": assigned, "index": index})
+            if path == "/api/cookie-import/cancel":
+                self._body()
+                with _COOKIE_IMPORT_LOCK:
+                    _COOKIE_IMPORT.stop()
+                return self._json({"active": False})
             if path == "/api/cookie-profiles":
                 data = self._body()
                 profiles = add_cookie_profile(
@@ -1717,6 +1770,12 @@ def create_server(host="127.0.0.1", port=0):
         raise ValueError("Refusing to bind the web UI to a non-loopback address")
     httpd = _QuietServer((host, port), Handler)
     return httpd
+
+
+def stop_cookie_import():
+    """Close the guided cookie helper browser, if one is open."""
+    with _COOKIE_IMPORT_LOCK:
+        _COOKIE_IMPORT.stop()
 
 
 def serve_background(host="127.0.0.1", port=0):

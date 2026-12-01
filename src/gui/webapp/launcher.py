@@ -10,9 +10,8 @@ import time
 import urllib.request
 import webbrowser
 from pathlib import Path
-from urllib.parse import quote
 
-from gui.webapp.server import VERSION, serve_background
+from gui.webapp.server import VERSION, serve_background, stop_cookie_import
 from gui.webapp.updater import UPDATER
 from utils.logger_manager import logger
 
@@ -40,17 +39,29 @@ def _wait_for_server(base_url: str, timeout: float = 20.0) -> bool:
     return False
 
 
-def _boot_url(api_url: str) -> str:
-    """Build a local ``file://`` startup page that polls before navigating.
+def _boot_url(api_url: str) -> tuple[str, Path]:
+    """Write a self-contained local startup page and return its file URL.
 
     A failed top-level navigation makes Chromium render its own
     ``ERR_CONNECTION_REFUSED`` page, which has no retry and no way back into the
     app. Loading a local page instead keeps our own startup screen visible
-    until the loopback API answers *from the browser process itself*, closing
-    the gap left by the Python-side readiness probe in :func:`_wait_for_server`.
+    while the window probes the loopback API itself.
+
+    The API base and favicon are baked into a temporary copy of the page: some
+    WebView2 builds drop the query string from ``file://`` URLs, which left the
+    page polling ``file:///api/health`` forever. Plain image loads are also
+    permitted in more WebView2 configurations than cross-origin ``fetch``.
     """
-    boot_page = Path(__file__).resolve().parent / "web" / "loading.html"
-    return boot_page.as_uri() + "?api=" + quote(api_url.rstrip("/"), safe="")
+    web_dir = Path(__file__).resolve().parent / "web"
+    template = web_dir / "loading.html"
+    html = (template.read_text(encoding="utf-8")
+            .replace("__API_BASE__", api_url.rstrip("/"))
+            .replace("__FAVICON__", (web_dir / "favicon.svg").as_uri()))
+    fd, name = tempfile.mkstemp(prefix="tiktok-live-recorder-boot-", suffix=".html")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(html)
+    path = Path(name)
+    return path.as_uri(), path
 
 
 def _browser_fallback_disabled() -> bool:
@@ -113,8 +124,8 @@ def _open_default_browser(url: str) -> bool:
         return False
 
 
-def _shutdown(httpd, proc, profile: Path | None) -> None:
-    """Release state, HTTP server, browser process and temp profile.
+def _shutdown(httpd, proc, profile: Path | None, boot_file: Path | None = None) -> None:
+    """Release state, HTTP server, browser process and temp files.
 
     Every failure is logged rather than silently swallowed, and one failed
     step never prevents the remaining cleanup steps from running.
@@ -148,6 +159,17 @@ def _shutdown(httpd, proc, profile: Path | None) -> None:
             shutil.rmtree(profile, ignore_errors=True)
     except Exception as exc:
         logger.warning("Browser profile cleanup failed: %s", exc)
+
+    try:
+        if boot_file is not None:
+            boot_file.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.warning("Boot page cleanup failed: %s", exc)
+
+    try:
+        stop_cookie_import()
+    except Exception as exc:
+        logger.warning("Cookie helper cleanup failed: %s", exc)
 
 
 def _app_icon() -> str | None:
@@ -292,7 +314,7 @@ def launch() -> int:
     # Boot from a local file so a slow/raced server can never show Chromium's
     # own "127.0.0.1 refused to connect" page. The page polls the API and only
     # navigates to the Studio once it really answers in the browser process.
-    start_url = _boot_url(url)
+    start_url, boot_file = _boot_url(url)
     exit_code = 0
     profile: Path | None = None
     proc = None
@@ -309,7 +331,7 @@ def launch() -> int:
             print(f"    Set {BROWSER_FALLBACK_ENV}=0 to disable the automatic fallback.")
             exit_code = 1
     finally:
-        _shutdown(httpd, proc, profile)
+        _shutdown(httpd, proc, profile, boot_file)
 
     if exit_code:
         raise SystemExit(exit_code)

@@ -65,7 +65,7 @@
       <div class="engine-meta" id="engineMeta">0 recording · 0 live</div>
       <div class="engine-bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
     </div>
-    <div class="side-foot">Local only · v<span id="version">7.7.6</span></div>
+    <div class="side-foot">Local only · v<span id="version">7.7.8</span></div>
   </aside>
 
   <main class="main">
@@ -97,6 +97,17 @@
         <div class="update-banner-actions">
           <a class="btn btn-primary btn-sm" id="updateOpenBtn" href="https://github.com/fervids/TikTokLiveRecorderStudio/releases/latest" target="_blank" rel="noopener">Open release</a>
           <button class="btn btn-ghost btn-sm" id="updateDismissBtn">Later</button>
+        </div>
+      </div>
+      <div class="update-banner is-warn" id="cookieBanner" hidden role="status" aria-live="polite">
+        <div class="update-banner-icon" aria-hidden="true">!</div>
+        <div class="update-banner-copy">
+          <strong id="cookieBannerTitle">Cookies are needed for reliable live detection</strong>
+          <span>Without cookies TikTok challenges requests, so some live streams may be unavailable. Add a cookie profile on the Cookies page.</span>
+        </div>
+        <div class="update-banner-actions">
+          <button class="btn btn-primary btn-sm" id="cookieBannerSetup">Set up cookies</button>
+          <button class="btn btn-ghost btn-sm" id="cookieBannerLater">Continue without</button>
         </div>
       </div>
       <!-- ============================ STUDIO ============================ -->
@@ -217,6 +228,38 @@
 
       <!-- ============================= COOKIES ============================= -->
       <section class="page" id="page-cookies">
+        <div class="update-banner is-warn" id="cookiePageWarning" role="status">
+          <div class="update-banner-icon" aria-hidden="true">!</div>
+          <div class="update-banner-copy">
+            <strong>Cookies are effectively required</strong>
+            <span>Without them TikTok challenges requests and live checks report accounts as offline even while they are streaming. Use the automatic helper below — it takes about a minute.</span>
+          </div>
+        </div>
+        <div class="card cookie-easy">
+          <div class="card-head">
+            <h3>Easiest way: get cookies automatically</h3>
+            <span class="muted">No extension, no copying, no technical steps</span>
+          </div>
+          <div class="cookie-easy-body">
+            <div class="cookie-steps">
+              <div><b>1</b><span>We open a private TikTok window for you.</span></div>
+              <div><b>2</b><span>You log in like you normally do.</span></div>
+              <div><b>3</b><span>Come back here and press <b>I'm logged in</b>. We save the cookies and use them for all your accounts.</span></div>
+            </div>
+            <button class="btn btn-primary" id="cookieHelperStart">Start cookie helper</button>
+            <p class="muted">The helper window is temporary and separate from your browser. Cookies go straight into this app, are never displayed, and never leave your PC.</p>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h3>Already have cookies? Paste them here</h3>
+            <span class="muted">Manual option — the helper above is easier</span>
+          </div>
+          <div class="cookie-tutorial">
+            <p>In Edge or Chrome, install the <b>Cookie-Editor</b> extension, log in to <a href="https://www.tiktok.com" target="_blank" rel="noopener">tiktok.com</a>, click the extension, then <b>Export → JSON</b>. Paste the result in the form below.</p>
+            <p class="muted"><b>Never share this JSON.</b> It contains your login session. Profiles are stored locally, values are never shown in the app, and backups leave them out on purpose. Cookies expire, so repeat this if checks start failing again.</p>
+          </div>
+        </div>
         <div class="card">
           <div class="card-head">
             <h3>Cookie profiles</h3>
@@ -675,6 +718,43 @@
         <button class="btn btn-sm btn-primary" id="editSave">Save trimmed clip</button>
       </div>
     </div>
+  </div>
+</div>
+
+<div class="modal" id="cookieHelper" role="dialog" aria-modal="true" aria-labelledby="cookieHelperTitle" aria-hidden="true">
+  <div class="modal-backdrop" data-close-helper></div>
+  <div class="cookie-gate-dialog">
+    <div class="cookie-gate-icon" aria-hidden="true">🍪</div>
+    <h2 id="cookieHelperTitle">Get your cookies automatically</h2>
+    <ol class="cookie-helper-steps">
+      <li>A TikTok window opened. <b>Log in</b> there (phone, email or QR — whatever you normally use).</li>
+      <li>Come back to this window. We'll notice when you're logged in.</li>
+      <li>Press <b>Save cookies</b>. We'll set up your cookie profile and use it for every account.</li>
+    </ol>
+    <div class="cookie-helper-status" id="cookieHelperStatus" role="status" aria-live="polite">Starting the helper window…</div>
+    <label class="cookie-helper-name">Profile name
+      <input class="input" id="cookieHelperName" value="TikTok login" />
+    </label>
+    <div class="cookie-gate-actions">
+      <button class="btn btn-primary" id="cookieHelperSave" disabled>Save cookies</button>
+      <button class="btn btn-ghost" id="cookieHelperCancel">Cancel</button>
+    </div>
+    <p class="cookie-gate-fine">Your login stays in the temporary helper window. Nothing is shown in the app and nothing is uploaded.</p>
+  </div>
+</div>
+
+<div class="modal" id="cookieGate" role="dialog" aria-modal="true" aria-labelledby="cookieGateTitle" aria-hidden="true">
+  <div class="modal-backdrop"></div>
+  <div class="cookie-gate-dialog">
+    <div class="cookie-gate-icon" aria-hidden="true">!</div>
+    <h2 id="cookieGateTitle">Set up cookies to detect live streams</h2>
+    <p>TikTok challenges requests that have no cookies. Without a cookie profile, live checks will usually report your accounts as <b>offline even while they are streaming</b>, and some streams cannot be previewed or recorded at all.</p>
+    <p class="muted">The easiest way takes about a minute: we open a TikTok window, you log in, and we save the cookies automatically. No copying or technical steps.</p>
+    <div class="cookie-gate-actions">
+      <button class="btn btn-primary" id="cookieGateSetup">Get cookies automatically</button>
+      <button class="btn btn-ghost" id="cookieGateContinue">Continue without cookies</button>
+    </div>
+    <p class="cookie-gate-fine">Without cookies, some live streams may be unavailable.</p>
   </div>
 </div>
 

@@ -48,6 +48,7 @@ const state = {
   tileControllers: {},
   toastHistory: [],
   cookieToken: 0,
+  cookieProfiles: [],
   requestStatsToken: 0,
   lastHoverTime: -1,
   // Video editor (separate from the player so the two scrub videos never share
@@ -155,6 +156,139 @@ function toast(msg, kind = "info") {
     el.style.transition = "all .2s ease";
     setTimeout(() => el.remove(), 220);
   }, 3200);
+}
+
+/* --------------------------------------------------------------- cookies */
+const COOKIE_GATE_KEY = "tlr_cookie_gate_ack";
+let cookieWarningDismissed = false;
+
+function cookieWarningNeeded() {
+  const profiles = state.cookieProfiles || [];
+  const accounts = state.accounts || [];
+  // No profile at all, or tracked accounts with none assigned: live checks
+  // will hit TikTok's WAF challenge and report streams as offline.
+  return !profiles.length || accounts.some((a) => !a.cookie_profile);
+}
+
+function applyCookieWarning() {
+  const banner = $("#cookieBanner");
+  if (!banner) return;
+  const needed = cookieWarningNeeded() && !cookieWarningDismissed;
+  banner.hidden = !needed;
+  const title = $("#cookieBannerTitle");
+  if (title) {
+    title.textContent = !state.cookieProfiles || !state.cookieProfiles.length
+      ? "Cookies are needed for reliable live detection"
+      : "Assign a cookie profile to every tracked account";
+  }
+}
+
+function openCookieGate() {
+  const modal = $("#cookieGate");
+  if (!modal) return;
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  $("#cookieGateSetup")?.focus();
+}
+
+function closeCookieGate() {
+  const modal = $("#cookieGate");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+function maybeShowCookieGate() {
+  try {
+    if (localStorage.getItem(COOKIE_GATE_KEY)) return;
+  } catch (_) {}
+  openCookieGate();
+}
+
+let cookieHelperTimer = 0;
+
+async function openCookieHelper() {
+  const modal = $("#cookieHelper");
+  if (!modal) return;
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+  setCookieHelperStatus("Starting the helper window…", "");
+  $("#cookieHelperSave").disabled = true;
+  $("#cookieHelperName").value = "TikTok login";
+  try {
+    const res = await api("/api/cookie-import/start", { method: "POST", body: "{}" });
+    if (res.logged_in) onCookieHelperReady(res);
+    else pollCookieHelper();
+  } catch (e) {
+    setCookieHelperStatus(`Could not open the helper: ${e.message}`, "err");
+  }
+}
+
+function setCookieHelperStatus(text, cls) {
+  const el = $("#cookieHelperStatus");
+  if (!el) return;
+  el.textContent = text;
+  el.className = "cookie-helper-status" + (cls ? ` ${cls}` : "");
+}
+
+function onCookieHelperReady(status) {
+  setCookieHelperStatus(`Logged in! Found ${status.count} TikTok cookies. Press Save cookies.`, "ok");
+  $("#cookieHelperSave").disabled = false;
+}
+
+function pollCookieHelper() {
+  clearTimeout(cookieHelperTimer);
+  cookieHelperTimer = setTimeout(async () => {
+    const modal = $("#cookieHelper");
+    if (!modal || !modal.classList.contains("open")) return;
+    try {
+      const status = await api("/api/cookie-import/status");
+      if (!status.active) {
+        setCookieHelperStatus("The helper window closed. Start it again.", "err");
+        return;
+      }
+      if (status.logged_in) {
+        onCookieHelperReady(status);
+        return;
+      }
+      setCookieHelperStatus(status.error
+        ? `Waiting for login… (${status.error})`
+        : "Waiting for you to log in to TikTok in the helper window…", "");
+      pollCookieHelper();
+    } catch (e) {
+      setCookieHelperStatus(`Helper check failed: ${e.message}`, "err");
+    }
+  }, 1500);
+}
+
+function closeCookieHelper() {
+  clearTimeout(cookieHelperTimer);
+  const modal = $("#cookieHelper");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+}
+
+function ackCookieGateForHelper() {
+  try { localStorage.setItem(COOKIE_GATE_KEY, "1"); } catch (_) {}
+  closeCookieGate();
+  cookieWarningDismissed = false;
+  applyCookieWarning();
+  openCookieHelper();
+}
+
+function ackCookieGate(setup) {
+  try { localStorage.setItem(COOKIE_GATE_KEY, "1"); } catch (_) {}
+  closeCookieGate();
+  if (setup) {
+    cookieWarningDismissed = false;
+    applyCookieWarning();
+    go("cookies");
+  } else {
+    cookieWarningDismissed = true;
+    applyCookieWarning();
+    toast("Continuing without cookies — some live streams may be unavailable.", "warn");
+  }
 }
 
 /* --------------------------------------------------------------- updates */
@@ -1294,7 +1428,9 @@ async function loadCookieProfiles() {
   try {
     const data = await api("/api/cookie-profiles");
     if (token !== state.cookieToken) return;  // a newer navigation superseded this load
-    renderCookieProfiles(data.profiles || []);
+    state.cookieProfiles = data.profiles || [];
+    renderCookieProfiles(state.cookieProfiles);
+    applyCookieWarning();
   } catch (e) { if (token === state.cookieToken) toast(e.message, "error"); }
 }
 
@@ -1358,7 +1494,9 @@ function renderCookieProfiles(profiles) {
       if (!confirm(`Delete cookie profile "${p.name}"? Accounts using it will move to profile 0.`)) return;
       try {
         const res = await api(`/api/cookie-profiles/${p.index}`, { method: "DELETE" });
-        renderCookieProfiles(res.profiles);
+        state.cookieProfiles = res.profiles || [];
+        renderCookieProfiles(state.cookieProfiles);
+        applyCookieWarning();
         const accounts = await api("/api/accounts");
         state.accounts = accounts.accounts || [];
         renderAccounts();
@@ -3106,14 +3244,16 @@ async function bootstrap() {
     state.recordings = data.recordings || [];
     state.storageBytes = data.storage_bytes;
     state.logs = data.logs || [];
-    $("#version").textContent = data.version || "7.7.6";
+    $("#version").textContent = data.version || "7.7.8";
     applyUpdateStatus(data.update);
     fillSettings();
     renderAll();
     renderLogs();
     loadCookieProfiles();  // keep the nav badge accurate before the page is visited
+    applyCookieWarning();
     setView(state.view);
     connectSSE();
+    maybeShowCookieGate();
     const firstLive = state.accounts.find((a) => a.live);
     // setView("grid") tears the hero down (styles.css hides it in multiview),
     // so starting a hidden stream here would waste bandwidth. Grid tiles own
@@ -3386,8 +3526,10 @@ $("#cookieAdd").addEventListener("click", async () => {
       body: JSON.stringify({ name, cookies }),
     });
     resetCookieForm();
-    renderCookieProfiles(res.profiles);
-    toast(`Profile "${name}" ${idx ? "updated" : "added"}`, "success");
+    state.cookieProfiles = res.profiles || [];
+    renderCookieProfiles(state.cookieProfiles);
+    applyCookieWarning();
+    toast(`Profile "${name}" ${idx ? "updated" : "added"} — assign it to your accounts on the Accounts page`, "success");
   } catch (e) { toast(e.message, "error"); }
 });
 
@@ -3703,6 +3845,47 @@ $("#updateDismissBtn").addEventListener("click", () => {
   updateDismissed = true;
   $("#updateBanner").hidden = true;
 });
+$("#cookieBannerSetup").addEventListener("click", openCookieHelper);
+$("#cookieBannerLater").addEventListener("click", () => {
+  cookieWarningDismissed = true;
+  applyCookieWarning();
+  toast("Without cookies, some live streams may be unavailable.", "warn");
+});
+$("#cookieHelperStart").addEventListener("click", openCookieHelper);
+$("#cookieHelperCancel").addEventListener("click", async () => {
+  closeCookieHelper();
+  try { await api("/api/cookie-import/cancel", { method: "POST", body: "{}" }); } catch (_) {}
+});
+$("#cookieHelperSave").addEventListener("click", async () => {
+  const btn = $("#cookieHelperSave");
+  btn.disabled = true;
+  setCookieHelperStatus("Saving cookies…", "");
+  try {
+    const res = await api("/api/cookie-import/finish", {
+      method: "POST",
+      body: JSON.stringify({ name: ($("#cookieHelperName").value || "TikTok login").trim() }),
+    });
+    state.cookieProfiles = res.profiles || [];
+    renderCookieProfiles(state.cookieProfiles);
+    state.accounts = await api("/api/accounts").then((d) => d.accounts || []);
+    renderAccounts();
+    applyCookieWarning();
+    closeCookieHelper();
+    cookieWarningDismissed = true;
+    applyCookieWarning();
+    toast(`Cookies saved and applied to ${res.assigned} account(s). Re-checking them now…`, "success");
+    $$('[data-act="check"]').forEach((b) => b.click());
+  } catch (e) {
+    setCookieHelperStatus(`Could not save cookies: ${e.message}`, "err");
+    btn.disabled = false;
+  }
+});
+$("[data-close-helper]")?.addEventListener("click", () => {
+  closeCookieHelper();
+  api("/api/cookie-import/cancel", { method: "POST", body: "{}" }).catch(() => {});
+});
+$("#cookieGateSetup").addEventListener("click", ackCookieGateForHelper);
+$("#cookieGateContinue").addEventListener("click", () => ackCookieGate(false));
 document.addEventListener("keydown", (e) => {
   if ($("#playerModal").classList.contains("open") || $("#editorModal").classList.contains("open")) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")
@@ -3719,6 +3902,7 @@ document.addEventListener("keydown", (e) => {
     document.activeElement?.blur();
   }
   if (e.altKey && e.key >= "1" && e.key <= "7") {
+    if ($("#cookieGate")?.classList.contains("open") || $("#cookieHelper")?.classList.contains("open")) return;
     // Keep in sync with the nav order in index.html (Alt+3 = Cookies).
     const pages = ["studio", "accounts", "cookies", "recordings", "stats", "activity", "settings"];
     go(pages[Number(e.key) - 1]);
@@ -3729,7 +3913,9 @@ document.addEventListener("keydown", (e) => {
 // behind the overlay.
 document.addEventListener("keydown", (ev) => {
   if (ev.key !== "Tab") return;
-  const modal = $("#playerModal").classList.contains("open") ? $("#playerModal")
+  const modal = $("#cookieHelper")?.classList.contains("open") ? $("#cookieHelper")
+    : $("#cookieGate")?.classList.contains("open") ? $("#cookieGate")
+    : $("#playerModal").classList.contains("open") ? $("#playerModal")
     : $("#editorModal").classList.contains("open") ? $("#editorModal") : null;
   if (!modal) return;
   const focusable = $$('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])', modal)
