@@ -52,7 +52,7 @@ if defined TLR_TEST_BUILD (
 if /I "%TLR_TEST_BUILD%"=="1" (
   echo [i] Test build: the packaged app will show an explicit TEST BUILD notice.
 ) else (
-  echo [i] Release build (set TLR_TEST_BUILD=1 or build from the "testing" branch for a test build).
+  echo [i] Release build: set TLR_TEST_BUILD=1 or build from the testing branch.
 )
 
 rem --- PyInstaller is an optional dependency, not a runtime requirement ---
