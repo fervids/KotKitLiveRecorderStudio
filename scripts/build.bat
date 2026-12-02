@@ -77,32 +77,32 @@ if errorlevel 1 (
 )
 
 rem --- preflight: run the unit tests unless SKIP_TESTS=1 ---
-if /I "%SKIP_TESTS%"=="1" (
-  echo [i] SKIP_TESTS=1 - skipping the unit-test preflight.
-) else (
-  echo [1/3] Running unit tests...
-  if exist "%BUILD_TEST_LOG%" del /q "%BUILD_TEST_LOG%" >nul 2>nul
-  set "UNITTEST_RC=0"
-  %PY% -m unittest discover -s tests -t . >"%BUILD_TEST_LOG%" 2>&1
-  set "UNITTEST_RC=%ERRORLEVEL%"
-  rem Interpreter teardown can drag a passing run up: some Windows Pythons
-  rem close a stdio fd during shutdown long after the suite finished, which
-  rem makes the process report failure even though unittest said "OK". When
-  rem the exit code disagrees, trust the unittest verdict line.
-  if %UNITTEST_RC% NEQ 0 (
-    findstr /B /C:"OK (" "%BUILD_TEST_LOG%" >nul
-    if not errorlevel 1 set "UNITTEST_RC=0"
-    findstr /B /C:"FAILED (" "%BUILD_TEST_LOG%" >nul
-    if not errorlevel 1 set "UNITTEST_RC=1"
-  )
-  if %UNITTEST_RC% NEQ 0 (
-    echo [!] Unit tests failed; build aborted.
-    echo     Full log: %BUILD_TEST_LOG%
-    powershell -NoProfile -Command "Get-Content -LiteralPath '%BUILD_TEST_LOG%' -Tail 50"
-    goto :fail
-  )
-  echo [i] Unit tests passed.
-)
+if /I "%SKIP_TESTS%"=="1" goto :skip_tests
+echo [1/3] Running unit tests...
+if exist "%BUILD_TEST_LOG%" del /q "%BUILD_TEST_LOG%" >nul 2>nul
+set "UNITTEST_RC=0"
+%PY% -m unittest discover -s tests -t . >"%BUILD_TEST_LOG%" 2>&1
+set "UNITTEST_RC=%ERRORLEVEL%"
+rem Interpreter teardown can drag a passing run up: some Windows Pythons
+rem close a stdio fd during shutdown long after the suite finished, which
+rem makes the process report failure even though unittest said "OK". When
+rem the exit code disagrees, trust the unittest verdict line. Written as
+rem &&-chained single lines on purpose: inside a parenthesized cmd block the
+rem %VAR% expansions are fixed at parse time, so this gate must stay
+rem block-free.
+if %UNITTEST_RC% NEQ 0 findstr /B /C:"OK (" "%BUILD_TEST_LOG%" >nul && set "UNITTEST_RC=0"
+if %UNITTEST_RC% NEQ 0 findstr /B /C:"FAILED (" "%BUILD_TEST_LOG%" >nul && set "UNITTEST_RC=1"
+if %UNITTEST_RC% NEQ 0 goto :tests_failed
+echo [i] Unit tests passed.
+goto :skip_tests
+
+:tests_failed
+echo [!] Unit tests failed; build aborted.
+echo     Full log: %BUILD_TEST_LOG%
+powershell -NoProfile -Command "Get-Content -LiteralPath '%BUILD_TEST_LOG%' -Tail 50"
+goto :fail
+
+:skip_tests
 
 echo [2/3] Building the windowed one-folder app with PyInstaller...
 if exist "%BUILD_PYI_LOG%" del /q "%BUILD_PYI_LOG%" >nul 2>nul
