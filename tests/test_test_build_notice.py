@@ -159,5 +159,57 @@ class TestBuildUiTests(unittest.TestCase):
         self.assertIn(f'TEST_BUILD_MARKER = "{server_mod.TEST_BUILD_MARKER}"', spec)
 
 
+class BuildScriptReleaseContractTests(unittest.TestCase):
+    """scripts/build.bat must never let the tag reach an official build.
+
+    Official main/tag builds stage under the release name and bake no
+    marker; only testing-branch builds (or an explicit
+    TLR_TEST_BUILD=1/true/yes/on) produce a labeled test package under a
+    name that can never be mistaken for a release.
+    """
+
+    @staticmethod
+    def _build_script() -> str:
+        return (Path(ROOT) / "scripts" / "build.bat").read_text(encoding="utf-8")
+
+    def test_env_var_follows_the_same_truthy_contract_as_the_app(self):
+        bat = self._build_script()
+        # Snapshot first, default to OFF: a stray value a previous
+        # test run left exported in the shell must not flag main builds.
+        self.assertIn('set "TLR_REQUEST=%TLR_TEST_BUILD%"', bat)
+        self.assertIn('set "TLR_TEST_BUILD=0"', bat)
+        # Truthy exactly like build.spec / server.test_build().
+        self.assertIn("for %%V in (1 true yes on) do", bat)
+
+    def test_junk_env_value_cannot_flag_an_official_build(self):
+        bat = self._build_script()
+        # No "anything unrecognized becomes 1" coercion remains.
+        self.assertNotIn('if /I not "%TLR_TEST_BUILD%"=="1"', bat)
+
+    def test_testing_branch_still_defaults_to_a_test_build(self):
+        bat = self._build_script()
+        # No explicit request -> the testing branch announces itself.
+        self.assertIn(
+            'if not defined TLR_REQUEST if /I "%TLR_BUILD_BRANCH%"=="testing" set '
+            '"TLR_TEST_BUILD=1"',
+            bat,
+        )
+
+    def test_test_build_stages_a_distinct_folder_name(self):
+        bat = self._build_script()
+        # A testing output must never look like the official release folder.
+        self.assertIn("dist\\TikTokLiveRecorder-TESTING-v%APP_VERSION%-win64", bat)
+        self.assertIn(
+            'set "STAGE=dist\\TikTokLiveRecorder-v%APP_VERSION%-win64"',
+            bat,
+        )
+
+    def test_build_verifies_the_marker_before_packaging(self):
+        bat = self._build_script()
+        # Fail the build instead of shipping an official build wearing the tag.
+        self.assertIn("_internal\\gui\\webapp\\test_build", bat)
+        self.assertIn("refusing to ship", bat)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -542,7 +542,10 @@ def _open_native_window(url: str, title: str = WINDOW_TITLE):
             resizable=True,
         )
 
-        global _main_window
+        global _quitting, _main_window
+        # A freshly created window is never mid-quit: a previous tray "Quit"
+        # lives only for that window's destruction and must not carry over.
+        _quitting = False
         _main_window = window
 
         def on_closing():

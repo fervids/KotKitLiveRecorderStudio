@@ -980,7 +980,13 @@ class TikTokAPI:
         status_code = payload.get("status_code", 0)
         streams = self.parse_room_streams(payload)
         room_data = payload.get("data") or {}
+        if not isinstance(room_data, dict):
+            # A list/string in `data` is not room state: treat it as no data
+            # instead of crashing the whole resolve with AttributeError.
+            room_data = {}
         owner = room_data.get("owner") or {}
+        if not isinstance(owner, dict):
+            owner = {}
 
         if status_code == 4003110:
             # 4003110 can mean a restricted room or a stale room id. The
@@ -1380,7 +1386,14 @@ class TikTokAPI:
             finally:
                 _close_response(response)
 
-            room_id = (data.get("data") or {}).get("user", {}).get("roomId")
+            # The signer can report a missing/private user as `null` (or even
+            # return a non-object body). Fall through to the legacy resolvers
+            # instead of raising AttributeError out of the lookup chain.
+            signed_data = data.get("data") if isinstance(data, dict) else None
+            signed_user = signed_data.get("user") if isinstance(signed_data, dict) else None
+            room_id = (
+                signed_user.get("roomId") if isinstance(signed_user, dict) else None
+            )
             if room_id:
                 return str(room_id)
 
@@ -1433,10 +1446,21 @@ class TikTokAPI:
             if refreshed and refreshed != ms_token:
                 ms_token = refreshed
 
-            user_list = data.get("userList", [])
+            if not isinstance(data, dict):
+                raise TikTokRecorderError("Invalid response from TikTok followers API.")
+
+            user_list = data.get("userList") or []
+            if not isinstance(user_list, list):
+                # TikTok may send null here when the list is unavailable.
+                user_list = []
 
             for user in user_list:
-                username = user.get("user", {}).get("uniqueId")
+                if not isinstance(user, dict):
+                    continue
+                details = user.get("user") or {}
+                if not isinstance(details, dict):
+                    continue
+                username = details.get("uniqueId")
                 if username:
                     followers.append(username)
 

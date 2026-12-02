@@ -134,7 +134,7 @@ class Telegram:
                         "The file is too large to be uploaded "
                         "with this type of account."
                     )
-                    return
+                    return False
 
                 logger.info(
                     "Uploading video on Telegram... "

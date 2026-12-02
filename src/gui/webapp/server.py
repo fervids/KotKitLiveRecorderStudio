@@ -1107,7 +1107,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if path == "/api/accounts/reorder":
                 data = self._body()
-                STATE.reorder(data.get("order") or [])
+                order = data.get("order")
+                if not isinstance(order, list) or any(not isinstance(who, str) for who in order):
+                    return self._error("order must be a list of usernames")
+                STATE.reorder(order)
                 return self._json({"ok": True})
             if path == "/api/check-all":
                 if not STATE.check_all():
@@ -1386,7 +1389,7 @@ class Handler(BaseHTTPRequestHandler):
                     profiles = add_cookie_profile(name, result["cookies"])
                     if profiles is None:
                         return self._error("Could not save the cookies")
-                    index = len(profiles)  # 1-based profile index
+                    index = len(profiles) - 1  # 0-based, like every other profile route
                     assigned = _state_api("assign_cookie_profile_to_all", index)
                     _COOKIE_IMPORT.stop()
                 STATE.log("success", f"Imported TikTok cookies as '{name}' for {assigned} accounts.")
@@ -1477,8 +1480,14 @@ class Handler(BaseHTTPRequestHandler):
                     except (TypeError, ValueError):
                         raise _RequestError("priority must be an integer")
                 if "auto_record" in data:
-                    STATE.set_auto_record(name, bool(data["auto_record"]))
+                    raw = data["auto_record"]
+                    if not isinstance(raw, bool):
+                        # Same string-boolean contract PUT /api/settings adopts.
+                        raw = str(raw).lower() in ("1", "true", "yes", "on")
+                    STATE.set_auto_record(name, raw)
                 account = STATE.update_account(name, data)
+                if account is None:
+                    return self._error("Account not found", 404)
                 return self._json({"ok": True, "account": account})
             return self._error("Not found", 404)
         except _RequestError as e:

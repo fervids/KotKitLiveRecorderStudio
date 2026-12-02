@@ -2662,12 +2662,16 @@ class AppState:
             if path.name.endswith(".tmp.mp4") or str(path) in active:
                 continue
             sidecar = self._read_sidecar(path.with_suffix(".json"))
-            age = self._recording_age(path, recording, sidecar)
-            if age <= 0 or age >= cutoff:
-                continue  # unknown age: never guess and delete user media
+            # Only trust an age from a sidecar that actually describes this
+            # recording: an unrelated ``old.json`` must never supply its age.
             valid_sidecar = isinstance(sidecar, dict) and (
                 str(sidecar.get("file") or "") == path.name
             )
+            if not valid_sidecar:
+                sidecar = {}
+            age = self._recording_age(path, recording, sidecar)
+            if age <= 0 or age >= cutoff:
+                continue  # unknown age: never guess and delete user media
             # Re-check ownership immediately before unlink: a recording may
             # have started while this scan was in progress (TOCTOU).
             if str(path) in self.active_recording_paths():
@@ -2675,7 +2679,7 @@ class AppState:
             try:
                 path.unlink(missing_ok=True)
                 # Only remove sidecars that provably belong to this recording.
-                unlink_recording_sidecars(path, sidecar if valid_sidecar else {})
+                unlink_recording_sidecars(path, sidecar)
                 deleted += 1
             except OSError as exc:
                 _LOG.warning("Could not remove expired recording %s: %s", path, exc)

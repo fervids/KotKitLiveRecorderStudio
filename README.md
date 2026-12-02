@@ -283,15 +283,15 @@ python -m venv .venv
 .venv\Scripts\python.exe gui.py
 ```
 
-Tests (557 tests):
+Tests (653 tests):
 
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests -t .
 ```
 
-**Building:** `scripts\build.bat` makes `dist\TikTokLiveRecorder-vX.Y.Z-win64\`, a matching zip and a `.zip.sha256`. It's a one-folder PyInstaller build, so ship the whole folder.
+**Building:** `scripts\build.bat` makes `dist\TikTokLiveRecorder-vX.Y.Z-win64\`, a matching zip and a `.zip.sha256`. It's a one-folder PyInstaller build, so ship the whole folder. A build gains the test-build marker only from the `testing` branch or an explicit `TLR_TEST_BUILD=1`, and between staging the bundle the script verifies the marker agrees with the build kind, so an official release can never pick the notice up by accident.
 
-**Test builds:** builds made from the `testing` branch, and anything built with `TLR_TEST_BUILD=1`, say so explicitly inside the app: the window title, the boot screen, a sidebar badge and a persistent banner all read **TEST BUILD**. CI ships `testing`-branch output as download artifacts only; those builds never reach Releases. Set `TLR_TEST_BUILD=0` to keep the notice off a `testing`-branch build.
+**Test builds:** builds made from the `testing` branch, and anything built with `TLR_TEST_BUILD=1`, say so explicitly inside the app: the window title, the boot screen, a sidebar badge and a persistent banner all read **TEST BUILD**. They are staged under `dist\TikTokLiveRecorder-TESTING-vX.Y.Z-win64\` and CI ships `testing`-branch output as download artifacts only; those builds never reach Releases. Set `TLR_TEST_BUILD=0` to keep the notice off a `testing`-branch build.
 
 **Releasing:** bump the version in `pyproject.toml`, `version_info.txt`, `src/utils/enums.py`, `scripts/build.bat`, `src/gui/webapp/web/index.html`, and `src/gui/webapp/web/app.js`, update `README.md` and add `docs/releases/vX.Y.Z.md`, commit, and push a `vX.Y.Z` tag. CI checks the checksum and attaches the zip, checksum, and Sigstore attestation to the release. You can set the `FFMPEG_SHA256` repo variable to pin the FFmpeg bundle CI uses.
 
@@ -307,7 +307,17 @@ Tests (557 tests):
 
 ## Changelog
 
-**7.7.10** (current)
+**7.7.11** (current)
+- Cookie import now assigns the profile the importer actually filled, so imports stop "succeeding" while every account keeps its old cookies.
+- Editing accounts parses string booleans properly (`"false"` really turns auto-record off), reorders reject malformed payloads with 400, and patching a nonexistent account 404s instead of returning 200 with a null account.
+- A fresh window no longer inherits the "quitting" flag left by a previous tray Quit, so closing it hides to the tray again instead of quitting the app.
+- Retention cleanup ignores unrelated `.json` sidecars instead of deleting a fresh video because of an ancient timestamp next to it.
+- Auto-record survives transient API refusals (e.g. rate limits) instead of the whole job dying, and an explicit stop (Ctrl+C, duration limit, fatal stream error) ends the job instead of silently hopping to the next CDN and carrying on recording.
+- Missing/private account lookups and null follower-list bodies no longer crash room resolution and followers pagination.
+- Telegram upload reports oversized files as a failure (`False`) instead of `None`.
+- Official builds can no longer carry the TEST BUILD tag, boot notice, or window-title suffix: fixing a build now requires an explicit `TLR_TEST_BUILD=1` or the `testing` branch, junk shell values clear to OFF (they used to force a test build), test builds are staged under a distinct `TikTokLiveRecorder-TESTING-vX.Y.Z-win64` name, and the build aborts if the marker disagrees with the build kind.
+
+**7.7.10**
 - Closing the app window now minimizes to the system tray instead of quitting: the tray icon restores the window and is the only way to fully exit (X no longer kills the app), and the notice balloon tells you the app is still running.
 - Multiview autoplay is capped by a new `grid_max_tiles` setting (default 4, clamped 1–9) so six simultaneous live decoders can't crash the WebView2 window; extra live feeds stay click-to-play, and playing/paused tiles stay stable.
 - Account avatars are cached on disk so the Accounts panel renders without waiting for each image.

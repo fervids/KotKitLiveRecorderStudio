@@ -168,6 +168,12 @@ class TikTokRecorder:
                 logger.error(Error.CONNECTION_CLOSED_AUTOMATIC)
                 time.sleep(TimeOut.CONNECTION_CLOSED * TimeOut.ONE_MINUTE)
 
+            except TikTokRecorderError as ex:
+                # A rate limit or other API refusal is transient: back off and
+                # keep monitoring instead of killing the automatic job.
+                logger.error(f"Error while checking liveness: {ex}")
+                time.sleep(self.automatic_interval * TimeOut.ONE_MINUTE)
+
     def followers_mode(self):
         active_recordings = {}  # follower -> Thread
 
@@ -385,6 +391,12 @@ class TikTokRecorder:
                             out_file.write(buffer)
                             buffer.clear()
                         out_file.flush()
+
+            # A stop request (Ctrl+C, duration limit, fatal stream error) ends
+            # the whole job. Otherwise a short capture would silently move on
+            # to the next CDN and keep recording after the user asked it to stop.
+            if stop_recording:
+                break
 
             avc_config_changed = avc_config_changed or normalizer.avc_config_changed
             if bytes_written >= min_stream_bytes:

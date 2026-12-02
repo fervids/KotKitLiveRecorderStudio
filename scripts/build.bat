@@ -38,25 +38,32 @@ if exist "%VERSION_FILE%" del /q "%VERSION_FILE%" >nul 2>nul
 %PY% -c "import tomllib,pathlib;pathlib.Path(r'%VERSION_FILE%').write_text(tomllib.load(open('pyproject.toml','rb'))['project']['version'])" >nul 2>nul
 if exist "%VERSION_FILE%" set /p APP_VERSION=<"%VERSION_FILE%"
 if exist "%VERSION_FILE%" del /q "%VERSION_FILE%" >nul 2>nul
-if not defined APP_VERSION set "APP_VERSION=7.7.10"
+if not defined APP_VERSION set "APP_VERSION=7.7.11"
 
 rem --- test builds say so in the app --------------------------------------
 rem A build made from the "testing" branch is a test build: CI ships those as
 rem download artifacts only, never to Releases. When that happens the build
 rem bakes a marker into the bundle (build.spec watches TLR_TEST_BUILD) and
-rem the app shows an explicit TEST BUILD notice. Set TLR_TEST_BUILD=1 to
-rem force a test build from any branch, or 0/false/no/off to disable it even
-rem on the testing branch.
+rem the app shows an explicit TEST BUILD notice. The variable follows the
+rem same truthy contract as build.spec and server.test_build(): only
+rem 1/true/yes/on enable the tag. Every other value — including leftovers an
+rem earlier test run may have left in the shell — disables it, so an official
+rem main/release build can never inherit the notice by accident.
 set "TLR_BUILD_BRANCH="
 for /f "delims=" %%B in ('git rev-parse --abbrev-ref HEAD 2^>nul') do set "TLR_BUILD_BRANCH=%%B"
-if /I "%TLR_BUILD_BRANCH%"=="testing" if not defined TLR_TEST_BUILD set "TLR_TEST_BUILD=1"
-if defined TLR_TEST_BUILD (
-  if /I not "%TLR_TEST_BUILD%"=="1" if /I not "%TLR_TEST_BUILD%"=="0" if /I not "%TLR_TEST_BUILD%"=="false" if /I not "%TLR_TEST_BUILD%"=="no" if /I not "%TLR_TEST_BUILD%"=="off" set "TLR_TEST_BUILD=1"
-)
+rem Snapshot the request before this script rewrites the variable.
+set "TLR_REQUEST=%TLR_TEST_BUILD%"
+set "TLR_TEST_BUILD=0"
+rem A testing-branch build announces itself only when no explicit request
+rem was given: an explicit value — 0/false/no/off or plain junk left in the
+rem shell — must keep the notice off.
+if not defined TLR_REQUEST if /I "%TLR_BUILD_BRANCH%"=="testing" set "TLR_TEST_BUILD=1"
+rem An explicit truthy request wins on any branch; everything else stays OFF.
+for %%V in (1 true yes on) do if /I "%TLR_REQUEST%"=="%%V" set "TLR_TEST_BUILD=1"
 if /I "%TLR_TEST_BUILD%"=="1" (
   echo [i] Test build: the packaged app will show an explicit TEST BUILD notice.
 ) else (
-  echo [i] Release build: set TLR_TEST_BUILD=1 or build from the testing branch.
+  echo [i] Official build: no test-build notice will be baked into the package.
 )
 
 rem --- PyInstaller is an optional dependency, not a runtime requirement ---
@@ -124,9 +131,15 @@ echo [!] Authenticode signing failed; refusing to publish an unverified build.
 goto :fail
 :sign_done
 
-rem --- stage the release folder ---
-echo [3/3] Staging the release folder...
-set "STAGE=dist\TikTokLiveRecorder-v%APP_VERSION%-win64"
+rem --- stage the package ----------------------------------------------------
+echo [3/3] Staging the package...
+rem Test output goes into a folder name that can never be mistaken for an
+rem official release: official main/tag builds never carry the TEST BUILD tag.
+if /I "%TLR_TEST_BUILD%"=="1" (
+  set "STAGE=dist\TikTokLiveRecorder-TESTING-v%APP_VERSION%-win64"
+) else (
+  set "STAGE=dist\TikTokLiveRecorder-v%APP_VERSION%-win64"
+)
 if exist "%STAGE%" rmdir /s /q "%STAGE%"
 if errorlevel 1 goto :fail
 mkdir "%STAGE%"
@@ -141,6 +154,23 @@ copy /y "assets\live-recorder-studio-logo.png" "%STAGE%\live-recorder-studio-log
 if errorlevel 1 goto :fail
 copy /y "assets\live-recorder-studio-logo.svg" "%STAGE%\live-recorder-studio-logo.svg" >nul
 if errorlevel 1 goto :fail
+
+rem --- refuse mislabeled output ---------------------------------------------
+rem The marker is baked into _internal only for flagged builds. Stop before
+rem packaging if the staged bundle disagrees: an official release carrying
+rem the notice, or a test build missing it, is worse than a failed build.
+if /I "%TLR_TEST_BUILD%"=="1" (
+  if not exist "%STAGE%\_internal\gui\webapp\test_build" (
+    echo [!] Test build finished without its test_build marker; refusing to stage it.
+    goto :fail
+  )
+) else (
+  if exist "%STAGE%\_internal\gui\webapp\test_build" (
+    echo [!] The official package picked up a test_build marker; refusing to ship it.
+    echo     Unset TLR_TEST_BUILD in this shell and rebuild.
+    goto :fail
+  )
+)
 
 rem FFmpeg is optional in the bundle; copy its license when the binaries and
 rem their license file are available next to the configured bin directory.
