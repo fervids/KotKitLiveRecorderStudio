@@ -210,6 +210,15 @@ class BuildScriptReleaseContractTests(unittest.TestCase):
         self.assertIn("_internal\\gui\\webapp\\test_build", bat)
         self.assertIn("refusing to ship", bat)
 
+    def test_preflight_judges_the_unittest_verdict_line(self):
+        # Some Windows Pythons close a stdio fd during interpreter teardown on
+        # CI, so the process exits 1 even when unittest printed "OK". The
+        # build gates on the verdict line in that case.
+        bat = self._build_script()
+        self.assertIn('findstr /B /C:"FAILED ("', bat)
+        self.assertIn('findstr /B /C:"OK ("', bat)
+        self.assertIn("set \"UNITTEST_RC=%ERRORLEVEL%\"", bat)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,8 +82,20 @@ if /I "%SKIP_TESTS%"=="1" (
 ) else (
   echo [1/3] Running unit tests...
   if exist "%BUILD_TEST_LOG%" del /q "%BUILD_TEST_LOG%" >nul 2>nul
+  set "UNITTEST_RC=0"
   %PY% -m unittest discover -s tests -t . >"%BUILD_TEST_LOG%" 2>&1
-  if errorlevel 1 (
+  set "UNITTEST_RC=%ERRORLEVEL%"
+  rem Interpreter teardown can drag a passing run up: some Windows Pythons
+  rem close a stdio fd during shutdown long after the suite finished, which
+  rem makes the process report failure even though unittest said "OK". When
+  rem the exit code disagrees, trust the unittest verdict line.
+  if %UNITTEST_RC% NEQ 0 (
+    findstr /B /C:"OK (" "%BUILD_TEST_LOG%" >nul
+    if not errorlevel 1 set "UNITTEST_RC=0"
+    findstr /B /C:"FAILED (" "%BUILD_TEST_LOG%" >nul
+    if not errorlevel 1 set "UNITTEST_RC=1"
+  )
+  if %UNITTEST_RC% NEQ 0 (
     echo [!] Unit tests failed; build aborted.
     echo     Full log: %BUILD_TEST_LOG%
     powershell -NoProfile -Command "Get-Content -LiteralPath '%BUILD_TEST_LOG%' -Tail 50"
